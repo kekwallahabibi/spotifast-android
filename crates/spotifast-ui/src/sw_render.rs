@@ -1,6 +1,7 @@
 //! CPU rasterizer for [`DrawList`]s: exact SDF rounded rectangles,
-//! vertical gradients, circles, vector SDF icons, textured album art, crisp
-//! glyph blitting, source-over alpha blending and scissor clipping.
+//! vertical gradients, circles, vector SDF icons, textured album art,
+//! anti-aliased glyph blitting, source-over alpha blending and scissor
+//! clipping.
 //!
 //! This backend powers headless visual verification and PNG screenshot
 //! generation on Linux; the Android GLES 3.0 backend consumes the same command
@@ -134,7 +135,9 @@ impl SoftwareRenderer {
                         (cov, modulate(tex, base))
                     }
                     k if k == DrawKind::GlyphRect.as_u32() => {
-                        let tex = sample_nearest(
+                        // Bilinear sampling keeps the anti-aliased atlas smooth
+                        // at any UI scale.
+                        let tex = sample_bilinear(
                             texture.expect("checked above"),
                             cmd.uv_x + (lx / cmd.w) * cmd.uv_w,
                             cmd.uv_y + (ly / cmd.h) * cmd.uv_h,
@@ -258,19 +261,6 @@ fn sample_bilinear(tex: &RgbaImage, u: f32, v: f32) -> Color {
     lerp_color(top, bottom, fy)
 }
 
-/// Nearest-neighbor texture sample; `u`/`v` are normalized.
-fn sample_nearest(tex: &RgbaImage, u: f32, v: f32) -> [f32; 4] {
-    let x = ((u.clamp(0.0, 0.999_999) * tex.width as f32) as u32).min(tex.width - 1);
-    let y = ((v.clamp(0.0, 0.999_999) * tex.height as f32) as u32).min(tex.height - 1);
-    let i = (y as usize * tex.width as usize + x as usize) * 4;
-    [
-        tex.pixels[i] as f32 / 255.0,
-        tex.pixels[i + 1] as f32 / 255.0,
-        tex.pixels[i + 2] as f32 / 255.0,
-        tex.pixels[i + 3] as f32 / 255.0,
-    ]
-}
-
 /// Multiplies a texture sample by a tint color.
 fn modulate(tex: Color, tint: Color) -> Color {
     [
@@ -342,74 +332,143 @@ fn icon_distance(kind: u32, p: (f32, f32)) -> f32 {
     let (x, y) = p;
     let k = |name: DrawKind| kind == name.as_u32();
     if k(DrawKind::IconPlay) {
-        return sd_triangle(x, y, (-0.55, -0.8), (-0.55, 0.8), (0.9, 0.0));
+        return sd_triangle(x, y, (-0.42, -0.66), (-0.42, 0.66), (0.76, 0.0)) - 0.07;
     }
     if k(DrawKind::IconPause) {
-        return sd_capsule(x, y, -0.38, -0.7, -0.38, 0.7, 0.17)
-            .min(sd_capsule(x, y, 0.38, -0.7, 0.38, 0.7, 0.17));
+        return sd_round_box(x + 0.34, y, 0.17, 0.66, 0.07).min(sd_round_box(
+            x - 0.34,
+            y,
+            0.17,
+            0.66,
+            0.07,
+        ));
     }
     if k(DrawKind::IconNext) {
-        return sd_triangle(x, y, (-0.8, -0.7), (-0.8, 0.7), (0.35, 0.0))
-            .min(sd_capsule(x, y, 0.62, -0.7, 0.62, 0.7, 0.12));
+        let tri = sd_triangle(x, y, (-0.68, -0.58), (-0.68, 0.58), (0.34, 0.0)) - 0.06;
+        let bar = sd_round_box(x - 0.56, y, 0.11, 0.62, 0.05);
+        return tri.min(bar);
     }
     if k(DrawKind::IconPrev) {
-        return sd_triangle(x, y, (0.8, -0.7), (0.8, 0.7), (-0.35, 0.0))
-            .min(sd_capsule(x, y, -0.62, -0.7, -0.62, 0.7, 0.12));
+        let tri = sd_triangle(x, y, (0.68, -0.58), (0.68, 0.58), (-0.34, 0.0)) - 0.06;
+        let bar = sd_round_box(x + 0.56, y, 0.11, 0.62, 0.05);
+        return tri.min(bar);
     }
     if k(DrawKind::IconHeart) || k(DrawKind::IconHeartFilled) {
-        let lobes = sd_circle(x, y, -0.34, -0.28, 0.45).min(sd_circle(x, y, 0.34, -0.28, 0.45));
-        let tip = sd_triangle(x, y, (-0.75, -0.06), (0.75, -0.06), (0.0, 0.85));
-        let filled = lobes.min(tip);
+        // Exact continuous analytic heart SDF (zero internal overlap artifacts).
+        let px = x.abs() * 0.86;
+        let py = (0.76 - y) * 0.86;
+        let filled = if py + px > 1.0 {
+            ((px - 0.25).hypot(py - 0.75) - core::f32::consts::SQRT_2 * 0.25) / 0.86
+        } else {
+            let a = px.hypot(py - 1.0);
+            let t = 0.5 * (px + py).max(0.0);
+            let b = (px - t).hypot(py - t);
+            let d = a.min(b) / 0.86;
+            if px - py < 0.0 {
+                -d
+            } else {
+                d
+            }
+        };
         return if k(DrawKind::IconHeartFilled) {
             filled
         } else {
-            filled.abs() - 0.11
+            filled.abs() - 0.085
         };
     }
     if k(DrawKind::IconHome) {
-        let roof = sd_triangle(x, y, (-0.85, 0.08), (0.85, 0.08), (0.0, -0.85));
-        let body = sd_round_box(x, y - 0.42, 0.55, 0.42, 0.06);
-        return roof.min(body).abs() - 0.1;
+        // Spotify-style rounded pentagon house with clean doorway cutout.
+        let s = 0.085;
+        let roof_l = sd_capsule(x, y, 0.0, -0.78, -0.74, -0.18, s);
+        let roof_r = sd_capsule(x, y, 0.0, -0.78, 0.74, -0.18, s);
+        let wall_l = sd_capsule(x, y, -0.74, -0.18, -0.74, 0.74, s);
+        let wall_r = sd_capsule(x, y, 0.74, -0.18, 0.74, 0.74, s);
+        let bot_l = sd_capsule(x, y, -0.74, 0.74, -0.24, 0.74, s);
+        let bot_r = sd_capsule(x, y, 0.24, 0.74, 0.74, 0.74, s);
+        let door_l = sd_capsule(x, y, -0.24, 0.74, -0.24, 0.22, s);
+        let door_r = sd_capsule(x, y, 0.24, 0.74, 0.24, 0.22, s);
+        let door_t = sd_capsule(x, y, -0.24, 0.22, 0.24, 0.22, s);
+        return roof_l
+            .min(roof_r)
+            .min(wall_l)
+            .min(wall_r)
+            .min(bot_l)
+            .min(bot_r)
+            .min(door_l)
+            .min(door_r)
+            .min(door_t);
     }
     if k(DrawKind::IconSearch) {
-        let ring = sd_circle(x, y, -0.15, 0.15, 0.5).abs() - 0.13;
-        let handle = sd_capsule(x, y, 0.25, -0.25, 0.75, -0.75, 0.14);
+        // Crisp Spotify magnifying glass: top-left lens, bottom-right handle.
+        let ring = sd_circle(x, y, -0.15, -0.15, 0.50).abs() - 0.085;
+        let handle = sd_capsule(x, y, 0.23, 0.23, 0.76, 0.76, 0.095);
         return ring.min(handle);
     }
     if k(DrawKind::IconLibrary) {
-        return sd_round_box(x + 0.55, y, 0.1, 0.7, 0.05)
-            .min(sd_round_box(x + 0.1, y, 0.1, 0.7, 0.05))
-            .min(sd_round_box(x - 0.42, y - 0.08, 0.14, 0.62, 0.05));
+        // Spotify's iconic 2 upright spines + 1 tilted leaning spine on the right.
+        let s1 = sd_capsule(x, y, -0.62, -0.68, -0.62, 0.68, 0.09);
+        let s2 = sd_capsule(x, y, -0.20, -0.68, -0.20, 0.68, 0.09);
+        let s3 = sd_capsule(x, y, 0.16, -0.62, 0.68, 0.66, 0.09);
+        return s1.min(s2).min(s3);
     }
     if k(DrawKind::IconSettings) {
-        let rail = sd_capsule(x, y, -0.8, -0.5, 0.8, -0.5, 0.08)
-            .min(sd_capsule(x, y, -0.8, 0.0, 0.8, 0.0, 0.08))
-            .min(sd_capsule(x, y, -0.8, 0.5, 0.8, 0.5, 0.08));
-        let knobs = sd_circle(x, y, 0.3, -0.5, 0.2)
-            .min(sd_circle(x, y, -0.3, 0.0, 0.2))
-            .min(sd_circle(x, y, 0.15, 0.5, 0.2));
-        return rail.min(knobs);
+        // Minimal Spotify-style 6-tooth hollow gear.
+        let ring = sd_circle(x, y, 0.0, 0.0, 0.44).abs() - 0.13;
+        let mut d = ring;
+        let mut i = 0;
+        while i < 6 {
+            let a = (i as f32) * (core::f32::consts::PI / 3.0);
+            let (ca, sa) = (a.cos(), a.sin());
+            d = d.min(sd_capsule(
+                x,
+                y,
+                ca * 0.48,
+                sa * 0.48,
+                ca * 0.72,
+                sa * 0.72,
+                0.11,
+            ));
+            i += 1;
+        }
+        return d;
     }
     if k(DrawKind::IconBack) {
-        return sd_capsule(x, y, -0.15, -0.75, -0.75, 0.0, 0.13)
-            .min(sd_capsule(x, y, -0.75, 0.0, -0.15, 0.75, 0.13));
+        return sd_capsule(x, y, 0.22, -0.66, -0.44, 0.0, 0.095)
+            .min(sd_capsule(x, y, -0.44, 0.0, 0.22, 0.66, 0.095));
     }
     if k(DrawKind::IconShuffle) {
-        let lines = sd_capsule(x, y, -0.8, -0.5, 0.55, -0.5, 0.09)
-            .min(sd_capsule(x, y, -0.8, 0.5, 0.55, 0.5, 0.09))
-            .min(sd_capsule(x, y, -0.2, 0.5, 0.55, -0.5, 0.09));
-        let head_top = sd_triangle(x, y, (0.35, -0.8), (0.9, -0.5), (0.35, -0.2));
-        let head_bottom = sd_triangle(x, y, (0.35, 0.2), (0.9, 0.5), (0.35, 0.8));
-        return lines.min(head_top).min(head_bottom);
+        // Sleek crossing X-path shuffle arrows with open chevrons.
+        let s = 0.075;
+        let p1 = sd_capsule(x, y, -0.78, -0.44, -0.34, -0.44, s)
+            .min(sd_capsule(x, y, -0.34, -0.44, 0.26, 0.44, s))
+            .min(sd_capsule(x, y, 0.26, 0.44, 0.68, 0.44, s));
+        let p2 = sd_capsule(x, y, -0.78, 0.44, -0.34, 0.44, s)
+            .min(sd_capsule(x, y, -0.34, 0.44, 0.26, -0.44, s))
+            .min(sd_capsule(x, y, 0.26, -0.44, 0.68, -0.44, s));
+        let h1 = sd_capsule(x, y, 0.46, -0.68, 0.74, -0.44, s)
+            .min(sd_capsule(x, y, 0.46, -0.20, 0.74, -0.44, s));
+        let h2 = sd_capsule(x, y, 0.46, 0.20, 0.74, 0.44, s)
+            .min(sd_capsule(x, y, 0.46, 0.68, 0.74, 0.44, s));
+        return p1.min(p2).min(h1).min(h2);
     }
     if k(DrawKind::IconRepeat) {
-        let ring = sd_round_box(x, y, 0.72, 0.45, 0.22).abs() - 0.1;
-        let arrow = sd_triangle(x, y, (0.25, -0.75), (0.75, -0.75), (0.5, -0.3));
-        return ring.min(arrow);
+        // Clean two-part Spotify repeat loop with opposing chevrons.
+        let s = 0.075;
+        let top = sd_capsule(x, y, -0.68, -0.08, -0.68, -0.32, s)
+            .min(sd_capsule(x, y, -0.68, -0.32, -0.48, -0.50, s))
+            .min(sd_capsule(x, y, -0.48, -0.50, 0.64, -0.50, s))
+            .min(sd_capsule(x, y, 0.42, -0.72, 0.68, -0.50, s))
+            .min(sd_capsule(x, y, 0.42, -0.28, 0.68, -0.50, s));
+        let bot = sd_capsule(x, y, 0.68, 0.08, 0.68, 0.32, s)
+            .min(sd_capsule(x, y, 0.68, 0.32, 0.48, 0.50, s))
+            .min(sd_capsule(x, y, 0.48, 0.50, -0.64, 0.50, s))
+            .min(sd_capsule(x, y, -0.42, 0.28, -0.68, 0.50, s))
+            .min(sd_capsule(x, y, -0.42, 0.72, -0.68, 0.50, s));
+        return top.min(bot);
     }
     if k(DrawKind::IconCheck) {
-        return sd_capsule(x, y, -0.7, 0.05, -0.15, 0.6, 0.14)
-            .min(sd_capsule(x, y, -0.15, 0.6, 0.75, -0.55, 0.14));
+        return sd_capsule(x, y, -0.64, 0.06, -0.16, 0.54, 0.11)
+            .min(sd_capsule(x, y, -0.16, 0.54, 0.68, -0.48, 0.11));
     }
     // Unknown icon kind: draw nothing.
     1.0

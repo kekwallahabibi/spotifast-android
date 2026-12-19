@@ -985,6 +985,19 @@ impl SpotifastApp {
         font::push_text(&mut self.draw_list, x, y, text, scale, color, max_w);
     }
 
+    fn text_bold(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32) {
+        font::push_text_bold(&mut self.draw_list, x, y, text, scale, color, 0.0);
+    }
+
+    fn text_max_bold(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32, max_w: f32) {
+        font::push_text_bold(&mut self.draw_list, x, y, text, scale, color, max_w);
+    }
+
+    fn text_center_bold(&mut self, cx: f32, y: f32, text: &str, scale: f32, color: u32) {
+        let width = font::measure_text_bold(text, scale);
+        self.text_bold(cx - width * 0.5, y, text, scale, color);
+    }
+
     fn text_center(&mut self, cx: f32, y: f32, text: &str, scale: f32, color: u32) {
         let width = font::measure_text(text, scale);
         self.text(cx - width * 0.5, y, text, scale, color);
@@ -1076,7 +1089,7 @@ impl SpotifastApp {
             Screen::NowPlaying => "Now Playing".to_string(),
             Screen::Settings => "Settings".to_string(),
         };
-        self.text(if back { 48.0 } else { PAD }, 18.0, &title, 1.9, COLOR_TEXT);
+        self.text_bold(if back { 48.0 } else { PAD }, 18.0, &title, 1.9, COLOR_TEXT);
         if matches!(self.screen, Screen::Home) {
             let gear = Rect::new(width - 44.0, 12.0, 28.0, 28.0);
             self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
@@ -1133,7 +1146,7 @@ impl SpotifastApp {
         self.art(texture, art, 6.0);
         let text_x = art.right() + 10.0;
         let text_w = width - text_x - 92.0;
-        self.text_max(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
+        self.text_max_bold(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
         self.text_max(
             text_x,
             top + 29.0,
@@ -1187,7 +1200,7 @@ impl SpotifastApp {
         self.art(texture, art, 6.0);
         let text_x = art.right() + 10.0;
         let text_w = (row.right() - text_x - 44.0).max(24.0);
-        self.text_max(
+        self.text_max_bold(
             text_x,
             row.y + 9.0,
             &track.title,
@@ -1250,7 +1263,7 @@ impl SpotifastApp {
         let width = self.vw() - PAD * 2.0;
         let mut y = content.y + 12.0 - offset;
         let greeting = self.home.greeting.clone();
-        self.text(x, y, &greeting, 2.2, COLOR_TEXT);
+        self.text_bold(x, y, &greeting, 2.2, COLOR_TEXT);
         y += 38.0;
 
         let hero = Rect::new(x, y, width, 128.0);
@@ -1262,14 +1275,14 @@ impl SpotifastApp {
                 Rect::new(hero.right() - 112.0, y + 14.0, 100.0, 100.0),
                 10.0,
             );
-            self.text(x + 16.0, y + 22.0, "Discover Weekly", 1.9, COLOR_TEXT);
+            self.text_bold(x + 16.0, y + 22.0, "Discover Weekly", 1.9, COLOR_TEXT);
             self.text(x + 16.0, y + 50.0, "Your weekly mixtape", 1.0, 0xCCFF_FFFF);
             self.text(x + 16.0, y + 88.0, "Tap to open", 1.0, 0xAAFF_FFFF);
             self.tap(hero, TapAction::OpenPlaylist(6));
         }
         y += 128.0 + 20.0;
 
-        self.text(x, y, "Made for you", 1.8, COLOR_TEXT);
+        self.text_bold(x, y, "Made for you", 1.8, COLOR_TEXT);
         y += 26.0;
         let tile_w = (width - 10.0) * 0.5;
         for index in 0..6 {
@@ -1295,19 +1308,19 @@ impl SpotifastApp {
                 Rect::new(tile.x + 4.0, tile.y + 4.0, 48.0, 48.0),
                 6.0,
             );
-            self.text_max(
-                tile.x + 60.0,
-                tile.y + 20.0,
+            self.text_max_bold(
+                tile.x + 58.0,
+                tile.y + 21.0,
                 &name,
-                1.15,
+                1.05,
                 COLOR_TEXT,
-                tile_w - 66.0,
+                tile_w - 64.0,
             );
             self.tap(tile, TapAction::OpenPlaylist(index));
         }
         y += 3.0 * 66.0 + 14.0;
 
-        self.text(x, y, "Recently played", 1.8, COLOR_TEXT);
+        self.text_bold(x, y, "Recently played", 1.8, COLOR_TEXT);
         y += 26.0;
         for index in 0..4 {
             let row = Rect::new(x, y + index as f32 * ROW_H, width, ROW_H - 4.0);
@@ -1321,7 +1334,7 @@ impl SpotifastApp {
         }
         y += 4.0 * ROW_H + 14.0;
 
-        self.text(x, y, "New releases", 1.8, COLOR_TEXT);
+        self.text_bold(x, y, "New releases", 1.8, COLOR_TEXT);
         y += 26.0;
         let release_w = (width - 30.0) / 4.0;
         for index in 0..4 {
@@ -1373,7 +1386,7 @@ impl SpotifastApp {
                 Rect::new(banner.x + 18.0, banner.y + 26.0, 36.0, 36.0),
                 COLOR_TEXT,
             );
-            self.text(
+            self.text_bold(
                 banner.x + 68.0,
                 banner.y + 20.0,
                 "Liked Songs",
@@ -1443,7 +1456,7 @@ impl SpotifastApp {
         y += SEARCH_FIELD_H + 12.0;
 
         if self.search_query.is_empty() {
-            self.text(x, y, "Browse all", 1.8, COLOR_TEXT);
+            self.text_bold(x, y, "Browse all", 1.8, COLOR_TEXT);
             y += 26.0;
             let tile_w = (width - 10.0) * 0.5;
             let palette = [
@@ -1470,7 +1483,7 @@ impl SpotifastApp {
                     lerp_color(palette[index], 0xFF00_0000, 0.45),
                     10.0,
                 );
-                self.text(tile.x + 12.0, tile.y + 12.0, labels[index], 1.6, COLOR_TEXT);
+                self.text_bold(tile.x + 12.0, tile.y + 12.0, labels[index], 1.6, COLOR_TEXT);
                 self.tap(tile, TapAction::Tab(Screen::Library));
             }
         } else if self.search_filtered.is_empty() {
@@ -1523,7 +1536,7 @@ impl SpotifastApp {
         if top + 130.0 > content.y && top < content.bottom() {
             let texture = self.textures.get_or_create(seed);
             self.art(texture, Rect::new(x, top, 110.0, 110.0), 12.0);
-            self.text_max(x + 122.0, top + 8.0, &name, 1.9, COLOR_TEXT, width - 122.0);
+            self.text_max_bold(x + 122.0, top + 8.0, &name, 1.9, COLOR_TEXT, width - 122.0);
             self.text_max(
                 x + 122.0,
                 top + 38.0,
@@ -1552,7 +1565,7 @@ impl SpotifastApp {
                 Rect::new(play_button.x + 12.0, play_button.y + 10.0, 20.0, 20.0),
                 0xFF00_0000,
             );
-            self.text(
+            self.text_bold(
                 play_button.x + 40.0,
                 play_button.y + 12.0,
                 "Play",
@@ -1585,7 +1598,7 @@ impl SpotifastApp {
         let content = self.content_rect();
         let width = self.vw();
         let Some(track) = self.now_playing.clone() else {
-            self.text_center(
+            self.text_center_bold(
                 width * 0.5,
                 content.y + 60.0,
                 "Nothing playing",
@@ -1604,8 +1617,8 @@ impl SpotifastApp {
         let title_w = width - 64.0;
         let title = &track.title;
         let title_scale = 2.0;
-        let title_x = (width - font::measure_text(title, title_scale).min(title_w)) * 0.5;
-        self.text_max(
+        let title_x = (width - font::measure_text_bold(title, title_scale).min(title_w)) * 0.5;
+        self.text_max_bold(
             title_x.max(32.0),
             y,
             title,
@@ -1805,7 +1818,7 @@ impl SpotifastApp {
         // Live cache + telemetry block.
         let stats = Rect::new(x, y + 4.0, width, 96.0);
         self.rect(stats, COLOR_SURFACE, 10.0);
-        self.text(stats.x + 14.0, stats.y + 12.0, "Telemetry", 1.3, COLOR_TEXT);
+        self.text_bold(stats.x + 14.0, stats.y + 12.0, "Telemetry", 1.3, COLOR_TEXT);
         let lines = [
             format!(
                 "frame {:.0} us · avg {:.0} us",
@@ -2075,7 +2088,10 @@ mod tests {
         let mut app = test_app();
         let uploads = app.take_pending_texture_uploads();
         assert_eq!(uploads[0].0, font::ATLAS_TEXTURE_ID);
-        assert_eq!((uploads[0].1.width, uploads[0].1.height), (128, 192));
+        assert_eq!(
+            (uploads[0].1.width, uploads[0].1.height),
+            (font::atlas_image().width, font::atlas_image().height)
+        );
         assert!(uploads.iter().any(|(id, _)| *id >= 2));
         assert!(app.take_pending_texture_uploads().is_empty());
 

@@ -3,7 +3,7 @@
 //!
 //! One shader program renders every [`DrawKind`](spotifast_ui::draw_list::DrawKind)
 //! variant (0..=18): SDF rounded rectangles with anti-aliasing, vertical
-//! gradients, textured album art, nearest-sampled glyph-atlas quads,
+//! gradients, textured album art, bilinear-filtered glyph-atlas quads,
 //! circles, and the same vector SDF icons as the software renderer in
 //! `spotifast-ui` (identical distance constants). Commands are batched
 //! into one dynamic vertex buffer; contiguous runs sharing a texture and
@@ -26,7 +26,7 @@ use spotifast_ui::font::ATLAS_TEXTURE_ID;
 
 use crate::ffi::*;
 
-/// Texture id reserved for the glyph atlas (nearest-neighbor sampled).
+/// Texture id reserved for the glyph atlas (bilinearly filtered).
 pub const GLYPH_TEXTURE_ID: u32 = ATLAS_TEXTURE_ID;
 
 /// GLES 3.0 vertex shader (`#version 300 es`).
@@ -109,71 +109,106 @@ float sdTriangle(vec2 p, vec2 a, vec2 b, vec2 c) {
 }
 float iconDistance(int k, vec2 p) {
   if (k == 5) {
-    return sdTriangle(p, vec2(-0.55, -0.8), vec2(-0.55, 0.8), vec2(0.9, 0.0));
+    return sdTriangle(p, vec2(-0.42, -0.66), vec2(-0.42, 0.66), vec2(0.76, 0.0)) - 0.07;
   }
   if (k == 6) {
-    return min(sdCapsule(p, vec2(-0.38, -0.7), vec2(-0.38, 0.7), 0.17),
-               sdCapsule(p, vec2(0.38, -0.7), vec2(0.38, 0.7), 0.17));
+    return min(sdRoundBox(p + vec2(0.34, 0.0), vec2(0.17, 0.66), 0.07),
+               sdRoundBox(p - vec2(0.34, 0.0), vec2(0.17, 0.66), 0.07));
   }
   if (k == 7) {
-    return min(sdTriangle(p, vec2(-0.8, -0.7), vec2(-0.8, 0.7), vec2(0.35, 0.0)),
-               sdCapsule(p, vec2(0.62, -0.7), vec2(0.62, 0.7), 0.12));
+    float tri = sdTriangle(p, vec2(-0.68, -0.58), vec2(-0.68, 0.58), vec2(0.34, 0.0)) - 0.06;
+    float bar = sdRoundBox(p - vec2(0.56, 0.0), vec2(0.11, 0.62), 0.05);
+    return min(tri, bar);
   }
   if (k == 8) {
-    return min(sdTriangle(p, vec2(0.8, -0.7), vec2(0.8, 0.7), vec2(-0.35, 0.0)),
-               sdCapsule(p, vec2(-0.62, -0.7), vec2(-0.62, 0.7), 0.12));
+    float tri = sdTriangle(p, vec2(0.68, -0.58), vec2(0.68, 0.58), vec2(-0.34, 0.0)) - 0.06;
+    float bar = sdRoundBox(p + vec2(0.56, 0.0), vec2(0.11, 0.62), 0.05);
+    return min(tri, bar);
   }
   if (k == 9 || k == 10) {
-    float lobes = min(sdCircle(p, vec2(-0.34, -0.28), 0.45),
-                      sdCircle(p, vec2(0.34, -0.28), 0.45));
-    float tip = sdTriangle(p, vec2(-0.75, -0.06), vec2(0.75, -0.06), vec2(0.0, 0.85));
-    float filled = min(lobes, tip);
-    return (k == 10) ? filled : (abs(filled) - 0.11);
+    float px = abs(p.x) * 0.86;
+    float py = (0.76 - p.y) * 0.86;
+    float filled;
+    if (py + px > 1.0) {
+      filled = (length(vec2(px - 0.25, py - 0.75)) - 0.35355339) / 0.86;
+    } else {
+      float a = length(vec2(px, py - 1.0));
+      float t = 0.5 * max(px + py, 0.0);
+      float b = length(vec2(px - t, py - t));
+      float d = min(a, b) / 0.86;
+      filled = (px - py < 0.0) ? -d : d;
+    }
+    return (k == 10) ? filled : (abs(filled) - 0.085);
   }
   if (k == 11) {
-    float roof = sdTriangle(p, vec2(-0.85, 0.08), vec2(0.85, 0.08), vec2(0.0, -0.85));
-    float body = sdRoundBox(p - vec2(0.0, 0.42), vec2(0.55, 0.42), 0.06);
-    return abs(min(roof, body)) - 0.1;
+    float s = 0.085;
+    float d = sdCapsule(p, vec2(0.0, -0.78), vec2(-0.74, -0.18), s);
+    d = min(d, sdCapsule(p, vec2(0.0, -0.78), vec2(0.74, -0.18), s));
+    d = min(d, sdCapsule(p, vec2(-0.74, -0.18), vec2(-0.74, 0.74), s));
+    d = min(d, sdCapsule(p, vec2(0.74, -0.18), vec2(0.74, 0.74), s));
+    d = min(d, sdCapsule(p, vec2(-0.74, 0.74), vec2(-0.24, 0.74), s));
+    d = min(d, sdCapsule(p, vec2(0.24, 0.74), vec2(0.74, 0.74), s));
+    d = min(d, sdCapsule(p, vec2(-0.24, 0.74), vec2(-0.24, 0.22), s));
+    d = min(d, sdCapsule(p, vec2(0.24, 0.74), vec2(0.24, 0.22), s));
+    d = min(d, sdCapsule(p, vec2(-0.24, 0.22), vec2(0.24, 0.22), s));
+    return d;
   }
   if (k == 12) {
-    float ring = abs(sdCircle(p, vec2(-0.15, 0.15), 0.5)) - 0.13;
-    float handle = sdCapsule(p, vec2(0.25, -0.25), vec2(0.75, -0.75), 0.14);
+    float ring = abs(sdCircle(p, vec2(-0.15, -0.15), 0.50)) - 0.085;
+    float handle = sdCapsule(p, vec2(0.23, 0.23), vec2(0.76, 0.76), 0.095);
     return min(ring, handle);
   }
   if (k == 13) {
-    return min(sdRoundBox(p + vec2(0.55, 0.0), vec2(0.1, 0.7), 0.05),
-               min(sdRoundBox(p + vec2(0.1, 0.0), vec2(0.1, 0.7), 0.05),
-                   sdRoundBox(p - vec2(0.42, 0.08), vec2(0.14, 0.62), 0.05)));
+    float s1 = sdCapsule(p, vec2(-0.62, -0.68), vec2(-0.62, 0.68), 0.09);
+    float s2 = sdCapsule(p, vec2(-0.20, -0.68), vec2(-0.20, 0.68), 0.09);
+    float s3 = sdCapsule(p, vec2(0.16, -0.62), vec2(0.68, 0.66), 0.09);
+    return min(s1, min(s2, s3));
   }
   if (k == 14) {
-    float rail = min(sdCapsule(p, vec2(-0.8, -0.5), vec2(0.8, -0.5), 0.08),
-                     min(sdCapsule(p, vec2(-0.8, 0.0), vec2(0.8, 0.0), 0.08),
-                         sdCapsule(p, vec2(-0.8, 0.5), vec2(0.8, 0.5), 0.08)));
-    float knobs = min(sdCircle(p, vec2(0.3, -0.5), 0.2),
-                      min(sdCircle(p, vec2(-0.3, 0.0), 0.2),
-                          sdCircle(p, vec2(0.15, 0.5), 0.2)));
-    return min(rail, knobs);
+    float d = abs(sdCircle(p, vec2(0.0, 0.0), 0.44)) - 0.13;
+    d = min(d, sdCapsule(p, vec2(0.48, 0.0), vec2(0.72, 0.0), 0.11));
+    d = min(d, sdCapsule(p, vec2(-0.48, 0.0), vec2(-0.72, 0.0), 0.11));
+    d = min(d, sdCapsule(p, vec2(0.24, 0.4157), vec2(0.36, 0.6235), 0.11));
+    d = min(d, sdCapsule(p, vec2(-0.24, 0.4157), vec2(-0.36, 0.6235), 0.11));
+    d = min(d, sdCapsule(p, vec2(0.24, -0.4157), vec2(0.36, -0.6235), 0.11));
+    d = min(d, sdCapsule(p, vec2(-0.24, -0.4157), vec2(-0.36, -0.6235), 0.11));
+    return d;
   }
   if (k == 15) {
-    return min(sdCapsule(p, vec2(-0.15, -0.75), vec2(-0.75, 0.0), 0.13),
-               sdCapsule(p, vec2(-0.75, 0.0), vec2(-0.15, 0.75), 0.13));
+    return min(sdCapsule(p, vec2(0.22, -0.66), vec2(-0.44, 0.0), 0.095),
+               sdCapsule(p, vec2(-0.44, 0.0), vec2(0.22, 0.66), 0.095));
   }
   if (k == 16) {
-    float lines = min(sdCapsule(p, vec2(-0.8, -0.5), vec2(0.55, -0.5), 0.09),
-                      min(sdCapsule(p, vec2(-0.8, 0.5), vec2(0.55, 0.5), 0.09),
-                          sdCapsule(p, vec2(-0.2, 0.5), vec2(0.55, -0.5), 0.09)));
-    float headTop = sdTriangle(p, vec2(0.35, -0.8), vec2(0.9, -0.5), vec2(0.35, -0.2));
-    float headBottom = sdTriangle(p, vec2(0.35, 0.2), vec2(0.9, 0.5), vec2(0.35, 0.8));
-    return min(lines, min(headTop, headBottom));
+    float s = 0.075;
+    float p1 = min(sdCapsule(p, vec2(-0.78, -0.44), vec2(-0.34, -0.44), s),
+                   min(sdCapsule(p, vec2(-0.34, -0.44), vec2(0.26, 0.44), s),
+                       sdCapsule(p, vec2(0.26, 0.44), vec2(0.68, 0.44), s)));
+    float p2 = min(sdCapsule(p, vec2(-0.78, 0.44), vec2(-0.34, 0.44), s),
+                   min(sdCapsule(p, vec2(-0.34, 0.44), vec2(0.26, -0.44), s),
+                       sdCapsule(p, vec2(0.26, -0.44), vec2(0.68, -0.44), s)));
+    float h1 = min(sdCapsule(p, vec2(0.46, -0.68), vec2(0.74, -0.44), s),
+                   sdCapsule(p, vec2(0.46, -0.20), vec2(0.74, -0.44), s));
+    float h2 = min(sdCapsule(p, vec2(0.46, 0.20), vec2(0.74, 0.44), s),
+                   sdCapsule(p, vec2(0.46, 0.68), vec2(0.74, 0.44), s));
+    return min(min(p1, p2), min(h1, h2));
   }
   if (k == 17) {
-    float ring = abs(sdRoundBox(p, vec2(0.72, 0.45), 0.22)) - 0.1;
-    float arrow = sdTriangle(p, vec2(0.25, -0.75), vec2(0.75, -0.75), vec2(0.5, -0.3));
-    return min(ring, arrow);
+    float s = 0.075;
+    float top = min(sdCapsule(p, vec2(-0.68, -0.08), vec2(-0.68, -0.32), s),
+                    min(sdCapsule(p, vec2(-0.68, -0.32), vec2(-0.48, -0.50), s),
+                        min(sdCapsule(p, vec2(-0.48, -0.50), vec2(0.64, -0.50), s),
+                            min(sdCapsule(p, vec2(0.42, -0.72), vec2(0.68, -0.50), s),
+                                sdCapsule(p, vec2(0.42, -0.28), vec2(0.68, -0.50), s)))));
+    float bot = min(sdCapsule(p, vec2(0.68, 0.08), vec2(0.68, 0.32), s),
+                    min(sdCapsule(p, vec2(0.68, 0.32), vec2(0.48, 0.50), s),
+                        min(sdCapsule(p, vec2(0.48, 0.50), vec2(-0.64, 0.50), s),
+                            min(sdCapsule(p, vec2(-0.42, 0.28), vec2(-0.68, 0.50), s),
+                                sdCapsule(p, vec2(-0.42, 0.72), vec2(-0.68, 0.50), s)))));
+    return min(top, bot);
   }
   if (k == 18) {
-    return min(sdCapsule(p, vec2(-0.7, 0.05), vec2(-0.15, 0.6), 0.14),
-               sdCapsule(p, vec2(-0.15, 0.6), vec2(0.75, -0.55), 0.14));
+    return min(sdCapsule(p, vec2(-0.64, 0.06), vec2(-0.16, 0.54), 0.11),
+               sdCapsule(p, vec2(-0.16, 0.54), vec2(0.68, -0.48), 0.11));
   }
   return 1.0;
 }
@@ -263,14 +298,15 @@ pub fn unpack_argb(color: u32) -> [f32; 4] {
     ]
 }
 
-/// GL texture filter for a registry id: the glyph atlas is sampled
-/// nearest-neighbor (crisp bitmap font), album art linearly.
-pub fn texture_filter_for_id(texture_id: u32) -> GlUint {
-    if texture_id == ATLAS_TEXTURE_ID {
-        GL_NEAREST
-    } else {
-        GL_LINEAR
-    }
+/// GL texture filter for a registry id.
+///
+/// Every texture is sampled bilinearly: the glyph atlas is baked with
+/// anti-aliased coverage, so smooth filtering is what keeps it sharp at any
+/// UI scale (nearest-neighbour would re-introduce jaggies), and album art is
+/// scaled down from 96 px anyway. The id parameter is kept so individual
+/// textures can override the default later.
+pub fn texture_filter_for_id(_texture_id: u32) -> GlUint {
+    GL_LINEAR
 }
 
 /// Converts a draw-list clip (top-left origin, y down) into a
@@ -921,8 +957,8 @@ mod tests {
     }
 
     #[test]
-    fn texture_filters_glyph_atlas_nearest() {
-        assert_eq!(texture_filter_for_id(ATLAS_TEXTURE_ID), GL_NEAREST);
+    fn texture_filters_glyph_atlas_linear() {
+        assert_eq!(texture_filter_for_id(ATLAS_TEXTURE_ID), GL_LINEAR);
         assert_eq!(texture_filter_for_id(2), GL_LINEAR);
         assert_eq!(GLYPH_TEXTURE_ID, 1);
     }
