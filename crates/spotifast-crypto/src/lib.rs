@@ -1,30 +1,73 @@
 #![forbid(unsafe_code)]
 
-pub mod crc32 {
-    pub fn crc32_ieee(data: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in data {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-            }
+pub mod aes;
+pub mod base64;
+pub mod bigint;
+pub mod chacha20;
+pub mod crc32;
+pub mod p256;
+pub mod rand;
+pub mod rsa;
+pub mod sha1;
+pub mod sha256;
+pub mod shannon;
+pub mod x25519;
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    InvalidTag,
+    InvalidKey,
+    InvalidInput,
+    RngError(String),
+}
+
+impl fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CryptoError::InvalidTag => write!(f, "invalid authentication tag"),
+            CryptoError::InvalidKey => write!(f, "invalid cryptographic key"),
+            CryptoError::InvalidInput => write!(f, "invalid cryptographic input"),
+            CryptoError::RngError(msg) => write!(f, "CSPRNG error: {msg}"),
         }
-        !crc
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+#[inline]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"spotifast", b"spotifast"));
+        assert!(!constant_time_eq(b"spotifast", b"spotifasu"));
+        assert!(!constant_time_eq(b"spotifast", b"spotifas"));
+        assert!(!constant_time_eq(b"short", b"longer"));
     }
 
-    pub fn crc32_ogg(data: &[u8]) -> u32 {
-        let mut crc = 0u32;
-        for &b in data {
-            crc ^= u32::from(b) << 24;
-            for _ in 0..8 {
-                if (crc & 0x8000_0000) != 0 {
-                    crc = (crc << 1) ^ 0x04C1_1DB7;
-                } else {
-                    crc <<= 1;
-                }
-            }
-        }
-        crc
+    #[test]
+    fn test_crypto_error_display() {
+        assert!(!CryptoError::InvalidTag.to_string().is_empty());
+        assert!(!CryptoError::InvalidKey.to_string().is_empty());
+        assert!(!CryptoError::InvalidInput.to_string().is_empty());
+        assert!(CryptoError::RngError("boom".into())
+            .to_string()
+            .contains("boom"));
     }
 }
