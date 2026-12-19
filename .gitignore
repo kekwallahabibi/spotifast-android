@@ -1,0 +1,6 @@
+/target/
+**/*.apk
+**/*.idsig
+**/*.keystore
+*.tmp
+.DS_Store

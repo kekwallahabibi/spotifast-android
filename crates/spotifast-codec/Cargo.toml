@@ -1,0 +1,8 @@
+[package]
+name = "spotifast-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spotifast-crypto = { path = "../spotifast-crypto" }

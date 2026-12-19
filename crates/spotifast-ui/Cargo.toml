@@ -1,0 +1,11 @@
+[package]
+name = "spotifast-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spotifast-codec = { path = "../spotifast-codec" }
+spotifast-store = { path = "../spotifast-store" }
+spotifast-audio = { path = "../spotifast-audio" }
+spotifast-spotify = { path = "../spotifast-spotify" }

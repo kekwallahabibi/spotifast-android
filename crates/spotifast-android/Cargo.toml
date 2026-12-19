@@ -1,0 +1,14 @@
+[package]
+name = "spotifast-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "spotifast"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+spotifast-ui = { path = "../spotifast-ui" }
+spotifast-audio = { path = "../spotifast-audio" }
+spotifast-store = { path = "../spotifast-store" }

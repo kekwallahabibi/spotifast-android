@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spotifast-crypto",
+    "crates/spotifast-codec",
+    "crates/spotifast-net",
+    "crates/spotifast-store",
+    "crates/spotifast-spotify",
+    "crates/spotifast-audio",
+    "crates/spotifast-ui",
+    "crates/spotifast-android",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
