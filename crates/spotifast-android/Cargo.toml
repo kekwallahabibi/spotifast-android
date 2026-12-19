@@ -12,3 +12,4 @@ crate-type = ["cdylib", "rlib"]
 spotifast-ui = { path = "../spotifast-ui" }
 spotifast-audio = { path = "../spotifast-audio" }
 spotifast-store = { path = "../spotifast-store" }
+spotifast-codec = { path = "../spotifast-codec" }

@@ -357,8 +357,8 @@ fn icon_distance(kind: u32, p: (f32, f32)) -> f32 {
             .min(sd_capsule(x, y, -0.62, -0.7, -0.62, 0.7, 0.12));
     }
     if k(DrawKind::IconHeart) || k(DrawKind::IconHeartFilled) {
-        let lobes = sd_circle(x, y, -0.33, 0.28, 0.47).min(sd_circle(x, y, 0.33, 0.28, 0.47));
-        let tip = sd_triangle(x, y, (-0.78, 0.28), (0.78, 0.28), (0.0, -0.85));
+        let lobes = sd_circle(x, y, -0.34, -0.28, 0.45).min(sd_circle(x, y, 0.34, -0.28, 0.45));
+        let tip = sd_triangle(x, y, (-0.75, -0.06), (0.75, -0.06), (0.0, 0.85));
         let filled = lobes.min(tip);
         return if k(DrawKind::IconHeartFilled) {
             filled

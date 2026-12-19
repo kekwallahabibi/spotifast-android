@@ -1,1 +1,1088 @@
-// Android NativeActivity, EGL/GLES3 renderer, AAudio sink, and raw JNI bridge.
+//! Spotifast Android native entry point (`libspotifast.so`).
+//!
+//! Pure-Rust `android.app.NativeActivity` host with zero Java/Kotlin:
+//! raw NDK FFI ([`ffi`]), an EGL/GLES 3.0 batched renderer
+//! ([`egl_gles3`]), a low-latency AAudio sink ([`aaudio_sink`]), and raw
+//! JNI helpers ([`jni`]) for browser intents and the soft keyboard.
+//!
+//! On Android this crate exports `ANativeActivity_onCreate`, spawns a
+//! dedicated event/render thread driven by `ALooper_pollOnce`, and routes
+//! framework lifecycle/input callbacks (main thread) into that thread via
+//! a command channel + self-pipe wakeup. On the Linux host only the pure
+//! helpers and the ABI layout tests in [`ffi`] are compiled, and they run
+//! cleanly under `cargo test`.
+
+pub mod aaudio_sink;
+pub mod egl_gles3;
+pub mod ffi;
+pub mod jni;
+
+use spotifast_ui::app::InputEvent;
+
+use ffi::{
+    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
+    AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS, AKEYCODE_PERIOD,
+    AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE,
+    AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
+    AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+    AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
+    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
+};
+
+/// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
+/// it can appear in match patterns.
+const KEYCODE_DIGIT_END: i32 = AKEYCODE_0 + 9;
+/// Last letter keycode (`AKEYCODE_Z` = `AKEYCODE_A + 25`).
+const KEYCODE_LETTER_END: i32 = AKEYCODE_A + 25;
+
+/// Converts an Android keycode to the character it types, honoring the
+/// shift meta state. Returns `None` for non-text keys (back, enter, ...).
+pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
+    match keycode {
+        AKEYCODE_SPACE => Some(' '),
+        AKEYCODE_0..=KEYCODE_DIGIT_END => {
+            let digit = (keycode - AKEYCODE_0) as u32;
+            let unshifted = char::from_digit(digit, 10)?;
+            Some(if shift {
+                match unshifted {
+                    '1' => '!',
+                    '2' => '@',
+                    '3' => '#',
+                    '4' => '$',
+                    '5' => '%',
+                    '6' => '^',
+                    '7' => '&',
+                    '8' => '*',
+                    '9' => '(',
+                    '0' => ')',
+                    _ => unshifted,
+                }
+            } else {
+                unshifted
+            })
+        }
+        AKEYCODE_A..=KEYCODE_LETTER_END => {
+            let offset = (keycode - AKEYCODE_A) as u8;
+            let lower = b'a' + offset;
+            if shift {
+                Some((lower - 32) as char)
+            } else {
+                Some(lower as char)
+            }
+        }
+        AKEYCODE_MINUS => Some(if shift { '_' } else { '-' }),
+        AKEYCODE_EQUALS => Some(if shift { '+' } else { '=' }),
+        AKEYCODE_LEFT_BRACKET => Some(if shift { '{' } else { '[' }),
+        AKEYCODE_RIGHT_BRACKET => Some(if shift { '}' } else { ']' }),
+        AKEYCODE_SEMICOLON => Some(if shift { ':' } else { ';' }),
+        AKEYCODE_APOSTROPHE => Some(if shift { '"' } else { '\'' }),
+        AKEYCODE_COMMA => Some(if shift { '<' } else { ',' }),
+        AKEYCODE_PERIOD => Some(if shift { '>' } else { '.' }),
+        AKEYCODE_SLASH => Some(if shift { '?' } else { '/' }),
+        AKEYCODE_GRAVE => Some(if shift { '~' } else { '`' }),
+        _ => None,
+    }
+}
+
+/// Converts a key event (action + keycode + meta state) into a UI input
+/// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
+/// [`InputEvent::Backspace`], printable keycodes → [`InputEvent::TextInput`].
+/// Key-up events produce nothing.
+pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
+    if action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_MULTIPLE {
+        return None;
+    }
+    let shift = meta_state & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON) != 0;
+    match keycode {
+        AKEYCODE_BACK => Some(InputEvent::BackKey),
+        AKEYCODE_DEL => Some(InputEvent::Backspace),
+        _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
+    }
+}
+
+/// Converts a (masked) motion action plus pointer position into a UI input
+/// event. `CANCEL` maps to [`InputEvent::PointerUp`] because the app has no
+/// cancel variant and the gesture stream is over either way.
+pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
+    match action & AMOTION_EVENT_ACTION_MASK {
+        AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
+            Some(InputEvent::PointerDown { x, y, time_ms })
+        }
+        AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
+        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP | AMOTION_EVENT_ACTION_CANCEL => {
+            Some(InputEvent::PointerUp { x, y, time_ms })
+        }
+        _ => None,
+    }
+}
+
+/// Converts a vertical-scroll axis value into a UI scroll event
+/// (zero deltas produce nothing).
+pub fn scroll_delta_to_input(delta_y: f32) -> Option<InputEvent> {
+    if delta_y == 0.0 || !delta_y.is_finite() {
+        None
+    } else {
+        Some(InputEvent::Scroll { delta_y })
+    }
+}
+
+/// Converts an `AMotionEvent`/`AKeyEvent` timestamp (nanoseconds in the
+/// `System.nanoTime()` base, per the NDK headers) to milliseconds.
+pub fn nanos_to_ms(time_ns: i64) -> u64 {
+    if time_ns <= 0 {
+        0
+    } else {
+        (time_ns / 1_000_000) as u64
+    }
+}
+
+/// Android entry point invoked by `android.app.NativeActivity` when the
+/// `.so` named by `android.app.lib_name` ("spotifast") is loaded.
+///
+/// # Safety
+/// `act` must be the framework-provided `ANativeActivity` (or null);
+/// `saved_instance_state`/`saved_instance_state_len` describe the saved
+/// state buffer exactly as delivered by the framework.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "C" fn ANativeActivity_onCreate(
+    act: *mut ffi::ANativeActivity,
+    saved_instance_state: *mut std::os::raw::c_void,
+    saved_instance_state_len: usize,
+) {
+    // SAFETY: act/saved pointers come from the framework per the
+    // NativeActivity contract; on_create validates nulls before use.
+    unsafe {
+        platform::on_create(act, saved_instance_state, saved_instance_state_len);
+    }
+}
+
+#[cfg(target_os = "android")]
+mod platform {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::path::PathBuf;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use spotifast_ui::app::{InputEvent, PlatformAction, SpotifastApp};
+
+    use crate::aaudio_sink::AAudioSink;
+    use crate::egl_gles3::EglGlesRenderer;
+    use crate::ffi::*;
+    #[cfg(target_os = "android")]
+    use crate::jni as jni_helpers;
+    use crate::{key_event_to_input, motion_action_to_input, nanos_to_ms, scroll_delta_to_input};
+
+    /// Self-pipe looper ident ('SWAK').
+    const IDENT_WAKE: c_int = 0x5357_414b;
+    /// Input-queue looper ident ('SWIN'; value is caller-chosen).
+    const IDENT_INPUT: c_int = 0x5357_494e;
+    /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
+    /// for commands/input.
+    const POLL_TIMEOUT_MS: c_int = 16;
+
+    #[derive(Debug)]
+    enum Command {
+        WindowCreated(usize),
+        WindowResized(usize),
+        RedrawNeeded,
+        WindowDestroyed,
+        Pause,
+        Resume,
+        Destroy,
+        Input(InputEvent),
+    }
+
+    struct SharedInner {
+        window: usize,
+    }
+
+    /// Main-thread-owned application state, leaked into
+    /// `ANativeActivity.instance`. The event thread never touches this
+    /// struct directly (it receives copies), so all fields are only
+    /// accessed on the framework main thread.
+    struct AppState {
+        activity_global: JObject,
+        wake_write: c_int,
+        wake_read: c_int,
+        cmd_tx: Sender<Command>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        shared: Arc<Mutex<SharedInner>>,
+        input_queue: *mut AInputQueue,
+    }
+
+    impl AppState {
+        fn send(&self, command: Command) {
+            let _ = self.cmd_tx.send(command);
+            wake_pipe(self.wake_write);
+        }
+    }
+
+    /// Arguments handed to the event thread. Raw pointers travel as
+    /// `usize` (they are only dereferenced on the event thread, which
+    /// owns the activity for its whole lifetime).
+    struct EventArgs {
+        act: usize,
+        vm: usize,
+        activity_global: usize,
+        api_level: i32,
+        cache_dir: PathBuf,
+        wake_read: c_int,
+        rx: Receiver<Command>,
+        shared: Arc<Mutex<SharedInner>>,
+    }
+
+    fn wake_pipe(write_fd: c_int) {
+        if write_fd < 0 {
+            return;
+        }
+        let byte = [1u8; 1];
+        // SAFETY: wake_write is the write end of our O_NONBLOCK pipe.
+        unsafe {
+            write(write_fd, byte.as_ptr() as *const c_void, 1);
+        }
+    }
+
+    fn log_info(message: &str) {
+        log_line(ANDROID_LOG_INFO, message);
+    }
+
+    fn log_error(message: &str) {
+        log_line(ANDROID_LOG_ERROR, message);
+    }
+
+    fn log_line(priority: c_int, message: &str) {
+        let tag = CString::new("spotifast").unwrap_or_default();
+        let text = CString::new(message).unwrap_or_default();
+        // SAFETY: both CStrings outlive the call.
+        unsafe {
+            __android_log_write(priority, tag.as_ptr(), text.as_ptr());
+        }
+    }
+
+    fn cstr_to_path(ptr: *const c_char) -> Option<PathBuf> {
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: NDK paths are NUL-terminated strings owned by the framework.
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy();
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text.into_owned()))
+        }
+    }
+
+    /// # Safety
+    /// `act` must be the framework-provided `ANativeActivity` (or null).
+    pub unsafe fn on_create(act: *mut ANativeActivity, _saved: *mut c_void, _saved_len: usize) {
+        // SAFETY: act validity is the caller's (framework) contract.
+        unsafe {
+            if act.is_null() {
+                return;
+            }
+            let callbacks = (*act).callbacks;
+            if !callbacks.is_null() {
+                (*callbacks).on_start = Some(cb_on_start);
+                (*callbacks).on_resume = Some(cb_on_resume);
+                (*callbacks).on_save_instance_state = Some(cb_on_save_instance_state);
+                (*callbacks).on_pause = Some(cb_on_pause);
+                (*callbacks).on_stop = Some(cb_on_stop);
+                (*callbacks).on_destroy = Some(cb_on_destroy);
+                (*callbacks).on_window_focus_changed = Some(cb_on_window_focus_changed);
+                (*callbacks).on_native_window_created = Some(cb_on_native_window_created);
+                (*callbacks).on_native_window_resized = Some(cb_on_native_window_resized);
+                (*callbacks).on_native_window_redraw_needed =
+                    Some(cb_on_native_window_redraw_needed);
+                (*callbacks).on_native_window_destroyed = Some(cb_on_native_window_destroyed);
+                (*callbacks).on_input_queue_created = Some(cb_on_input_queue_created);
+                (*callbacks).on_input_queue_destroyed = Some(cb_on_input_queue_destroyed);
+                (*callbacks).on_content_rect_changed = Some(cb_on_content_rect_changed);
+                (*callbacks).on_configuration_changed = Some(cb_on_configuration_changed);
+                (*callbacks).on_low_memory = Some(cb_on_low_memory);
+            }
+
+            let api_level = (*act).sdk_version;
+            let env = (*act).env;
+            let activity_global = if env.is_null() {
+                std::ptr::null_mut()
+            } else {
+                jni_helpers::new_global_ref(env, (*act).clazz)
+            };
+            if let Some(uri) = jni_helpers::get_activity_intent_data_uri(env, (*act).clazz) {
+                log_info(&format!("launch intent data: {uri}"));
+            }
+            let cache_dir =
+                cstr_to_path((*act).internal_data_path).unwrap_or_else(|| PathBuf::from("."));
+
+            let mut fds: [c_int; 2] = [-1, -1];
+            if pipe2(fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) != 0 {
+                log_error("pipe2 failed; event thread will poll on timeout only");
+                fds = [-1, -1];
+            }
+
+            let (tx, rx) = channel::<Command>();
+            let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
+            let vm = (*act).vm;
+            let activity_global_copy = activity_global;
+            let mut state = Box::new(AppState {
+                activity_global,
+                wake_write: fds[1],
+                wake_read: fds[0],
+                cmd_tx: tx,
+                thread: None,
+                shared: Arc::clone(&shared),
+                input_queue: std::ptr::null_mut(),
+            });
+            let state_ptr: *mut AppState = &mut *state;
+            (*act).instance = state_ptr as *mut c_void;
+
+            let args = EventArgs {
+                act: act as usize,
+                vm: vm as usize,
+                activity_global: activity_global_copy as usize,
+                api_level,
+                cache_dir,
+                wake_read: fds[0],
+                rx,
+                shared,
+            };
+            match std::thread::Builder::new()
+                .name("spotifast-event".to_string())
+                .spawn(move || event_loop(args))
+            {
+                Ok(handle) => state.thread = Some(handle),
+                Err(e) => log_error(&format!("failed to spawn event thread: {e}")),
+            }
+            log_info("ANativeActivity_onCreate complete");
+        }
+    }
+
+    /// # Safety
+    /// `act.instance` must point at our `AppState` (set in `on_create`).
+    unsafe fn state_from<'a>(act: *mut ANativeActivity) -> Option<&'a mut AppState> {
+        if act.is_null() {
+            return None;
+        }
+        // SAFETY: instance validity is the caller's contract (framework
+        // passes back the act we registered in on_create).
+        unsafe {
+            let instance = (*act).instance;
+            if instance.is_null() {
+                None
+            } else {
+                Some(&mut *(instance as *mut AppState))
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_start(_act: *mut ANativeActivity) {
+        log_info("onStart");
+    }
+
+    unsafe extern "C" fn cb_on_resume(act: *mut ANativeActivity) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::Resume);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_save_instance_state(
+        _act: *mut ANativeActivity,
+        out_size: *mut usize,
+    ) -> *mut c_void {
+        if !out_size.is_null() {
+            // SAFETY: out_size is a valid framework-provided pointer.
+            unsafe {
+                *out_size = 0;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn cb_on_pause(act: *mut ANativeActivity) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::Pause);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_stop(act: *mut ANativeActivity) {
+        log_info("onStop");
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::Pause);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_destroy(act: *mut ANativeActivity) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            let Some(state) = state_from(act) else {
+                return;
+            };
+            state.send(Command::Destroy);
+            if let Some(handle) = state.thread.take() {
+                let _ = handle.join();
+            }
+            let env = (*act).env;
+            if !env.is_null() {
+                jni_helpers::delete_global_ref(env, state.activity_global);
+            }
+            // Event thread has exited: now it is safe to close the pipe and
+            // reclaim the leaked AppState box exactly once.
+            if state.wake_read >= 0 {
+                close(state.wake_read);
+            }
+            if state.wake_write >= 0 {
+                close(state.wake_write);
+            }
+            let raw = (*act).instance as *mut AppState;
+            (*act).instance = std::ptr::null_mut();
+            if !raw.is_null() {
+                drop(Box::from_raw(raw));
+            }
+            log_info("onDestroy complete");
+        }
+    }
+
+    unsafe extern "C" fn cb_on_window_focus_changed(act: *mut ANativeActivity, has_focus: c_int) {
+        if has_focus != 0 {
+            // SAFETY: act is framework-provided with our instance attached.
+            unsafe {
+                if let Some(state) = state_from(act) {
+                    state.send(Command::RedrawNeeded);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_native_window_created(
+        act: *mut ANativeActivity,
+        window: *mut ANativeWindow,
+    ) {
+        // SAFETY: act/window are framework-provided.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                if let Ok(mut inner) = state.shared.lock() {
+                    inner.window = window as usize;
+                }
+                state.send(Command::WindowCreated(window as usize));
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_native_window_resized(
+        act: *mut ANativeActivity,
+        window: *mut ANativeWindow,
+    ) {
+        // SAFETY: act/window are framework-provided.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::WindowResized(window as usize));
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_native_window_redraw_needed(
+        act: *mut ANativeActivity,
+        _window: *mut ANativeWindow,
+    ) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::RedrawNeeded);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_native_window_destroyed(
+        act: *mut ANativeActivity,
+        _window: *mut ANativeWindow,
+    ) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::WindowDestroyed);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_input_queue_created(
+        act: *mut ANativeActivity,
+        queue: *mut AInputQueue,
+    ) {
+        // SAFETY: act/queue are framework-provided; the main thread owns a
+        // looper, and input_callback runs on that same thread.
+        unsafe {
+            if queue.is_null() {
+                return;
+            }
+            let Some(state) = state_from(act) else {
+                return;
+            };
+            state.input_queue = queue;
+            let looper = ALooper_forThread();
+            if looper.is_null() {
+                return;
+            }
+            let data = state as *mut AppState as *mut c_void;
+            AInputQueue_attachLooper(queue, looper, IDENT_INPUT, Some(input_callback), data);
+        }
+    }
+
+    unsafe extern "C" fn cb_on_input_queue_destroyed(
+        act: *mut ANativeActivity,
+        queue: *mut AInputQueue,
+    ) {
+        // SAFETY: act/queue are framework-provided; detach runs on the same
+        // main thread that would invoke input_callback.
+        unsafe {
+            if !queue.is_null() {
+                AInputQueue_detachLooper(queue);
+            }
+            if let Some(state) = state_from(act) {
+                if state.input_queue == queue {
+                    state.input_queue = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_content_rect_changed(act: *mut ANativeActivity, rect: *const ARect) {
+        let _ = act;
+        if !rect.is_null() {
+            // SAFETY: rect is a valid framework-provided pointer.
+            let rect = unsafe { &*rect };
+            log_info(&format!(
+                "onContentRectChanged: ({},{})-({},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            ));
+        }
+    }
+
+    unsafe extern "C" fn cb_on_configuration_changed(act: *mut ANativeActivity) {
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::RedrawNeeded);
+            }
+        }
+    }
+
+    unsafe extern "C" fn cb_on_low_memory(act: *mut ANativeActivity) {
+        log_info("onLowMemory");
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                state.send(Command::RedrawNeeded);
+            }
+        }
+    }
+
+    /// ALooper callback for the input queue, invoked on the MAIN thread
+    /// (the queue is attached to the main looper). Drains every pending
+    /// event, converts it, forwards it to the event thread, and finishes
+    /// each event. Returns 1 to stay registered.
+    unsafe extern "C" fn input_callback(_fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
+        if data.is_null() {
+            return 0;
+        }
+        // SAFETY: data is our AppState (installed in cb_on_input_queue_created);
+        // both this callback and queue creation/destruction run on the main
+        // thread, and the queue is detached before AppState is reclaimed.
+        unsafe {
+            let state = &*(data as *const AppState);
+            let queue = state.input_queue;
+            if queue.is_null() {
+                return 0;
+            }
+            loop {
+                let mut event: *mut AInputEvent = std::ptr::null_mut();
+                let rc = AInputQueue_getEvent(queue, &mut event);
+                if rc != 0 || event.is_null() {
+                    break;
+                }
+                let handled = process_input_event(state, event);
+                AInputQueue_finishEvent(queue, event, handled);
+            }
+        }
+        1
+    }
+
+    /// Converts one `AInputEvent` and forwards it (if any) to the event
+    /// thread. Returns the `handled` flag for `finishEvent`.
+    ///
+    /// # Safety
+    /// `event` must be a live event from `state.input_queue` on the main thread.
+    unsafe fn process_input_event(state: &AppState, event: *mut AInputEvent) -> c_int {
+        // SAFETY: event validity is the caller's contract; accessors below
+        // are only called with the matching event type.
+        unsafe {
+            let event_type = AInputEvent_getType(event);
+            match event_type {
+                AINPUT_EVENT_TYPE_KEY => {
+                    let action = AKeyEvent_getAction(event);
+                    let keycode = AKeyEvent_getKeyCode(event);
+                    let meta = AKeyEvent_getMetaState(event);
+                    match key_event_to_input(action, keycode, meta) {
+                        Some(input) => {
+                            state.send(Command::Input(input));
+                            1
+                        }
+                        None => 0,
+                    }
+                }
+                AINPUT_EVENT_TYPE_MOTION => {
+                    let raw_action = AMotionEvent_getAction(event);
+                    let masked = raw_action & AMOTION_EVENT_ACTION_MASK;
+                    let time_ms = nanos_to_ms(AMotionEvent_getEventTime(event));
+                    if masked == AMOTION_EVENT_ACTION_SCROLL {
+                        let vscroll =
+                            AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, 0);
+                        return match scroll_delta_to_input(vscroll) {
+                            Some(input) => {
+                                state.send(Command::Input(input));
+                                1
+                            }
+                            None => 0,
+                        };
+                    }
+                    if AMotionEvent_getPointerCount(event) == 0 {
+                        return 0;
+                    }
+                    let x = AMotionEvent_getX(event, 0);
+                    let y = AMotionEvent_getY(event, 0);
+                    match motion_action_to_input(raw_action, x, y, time_ms) {
+                        Some(input) => {
+                            state.send(Command::Input(input));
+                            1
+                        }
+                        None => 0,
+                    }
+                }
+                _ => 0,
+            }
+        }
+    }
+
+    /// Dispatches platform actions returned by `SpotifastApp::handle_input`.
+    /// JNI browser/keyboard-fallback actions need a thread-local env; it is
+    /// attached once per batch and detached afterwards.
+    fn dispatch_actions(
+        actions: &[PlatformAction],
+        act: *mut ANativeActivity,
+        vm: *mut JavaVm,
+        activity_global: JObject,
+    ) {
+        let mut env: Option<*mut JEnv> = None;
+        let mut attach = |vm: *mut JavaVm| -> Option<*mut JEnv> {
+            if let Some(existing) = env {
+                return Some(existing);
+            }
+            // SAFETY: vm is the framework JavaVM recorded at onCreate.
+            let attached = unsafe { jni_helpers::attach_current_thread(vm) };
+            env = attached;
+            attached
+        };
+
+        for action in actions {
+            match action {
+                PlatformAction::OpenBrowser(url) => {
+                    if let Some(env_ptr) = attach(vm) {
+                        // SAFETY: env is this thread's attached JNIEnv and
+                        // activity_global is a global ref usable from any thread.
+                        let ok =
+                            unsafe { jni_helpers::open_browser(env_ptr, activity_global, url) };
+                        if !ok {
+                            log_error("open_browser (ACTION_VIEW) failed");
+                        }
+                    }
+                }
+                PlatformAction::ShowSoftKeyboard => {
+                    // SAFETY: act is the framework activity recorded at onCreate.
+                    let shown = unsafe { jni_helpers::show_soft_keyboard(act) };
+                    if !shown {
+                        if let Some(env_ptr) = attach(vm) {
+                            // SAFETY: see OpenBrowser above.
+                            let ok = unsafe {
+                                jni_helpers::set_soft_keyboard_visible_jni(
+                                    env_ptr,
+                                    activity_global,
+                                    true,
+                                )
+                            };
+                            if !ok {
+                                log_error("show soft keyboard (JNI fallback) failed");
+                            }
+                        }
+                    }
+                }
+                PlatformAction::HideSoftKeyboard => {
+                    // SAFETY: act is the framework activity recorded at onCreate.
+                    let hidden = unsafe { jni_helpers::hide_soft_keyboard(act) };
+                    if !hidden {
+                        if let Some(env_ptr) = attach(vm) {
+                            // SAFETY: see OpenBrowser above.
+                            let ok = unsafe {
+                                jni_helpers::set_soft_keyboard_visible_jni(
+                                    env_ptr,
+                                    activity_global,
+                                    false,
+                                )
+                            };
+                            if !ok {
+                                log_error("hide soft keyboard (JNI fallback) failed");
+                            }
+                        }
+                    }
+                }
+                PlatformAction::RequestExit => {
+                    // SAFETY: act is the framework activity recorded at onCreate.
+                    unsafe {
+                        if !act.is_null() {
+                            ANativeActivity_finish(act);
+                        }
+                    }
+                }
+            }
+        }
+        if env.is_some() {
+            // SAFETY: this thread attached above and has not detached yet.
+            unsafe {
+                jni_helpers::detach_current_thread(vm);
+            }
+        }
+    }
+
+    /// Display density via JNI (`DisplayMetrics.density`), falling back to
+    /// a width-derived scale so layout stays phone-proportioned.
+    fn query_density(vm: *mut JavaVm, activity_global: JObject, width_px: u32) -> f32 {
+        // SAFETY: vm/activity_global come from onCreate; attach is balanced.
+        unsafe {
+            if let Some(env) = jni_helpers::attach_current_thread(vm) {
+                let density = jni_helpers::get_display_density(env, activity_global);
+                jni_helpers::detach_current_thread(vm);
+                if let Some(density) = density {
+                    return density.clamp(0.5, 4.0);
+                }
+            }
+        }
+        (width_px as f32 / 405.0).clamp(1.0, 3.0)
+    }
+
+    fn drain_wake_pipe(read_fd: c_int) {
+        if read_fd < 0 {
+            return;
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: buf is a valid writable stack buffer; pipe is NONBLOCK.
+            let n = unsafe { read(read_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn release_shared_window(shared: &Arc<Mutex<SharedInner>>) {
+        let window = match shared.lock() {
+            Ok(mut inner) => {
+                let w = inner.window;
+                inner.window = 0;
+                w
+            }
+            Err(_) => 0,
+        };
+        if window != 0 {
+            // SAFETY: the reference was acquired in event_loop at creation.
+            unsafe {
+                ANativeWindow_release(window as *mut ANativeWindow);
+            }
+        }
+    }
+
+    /// Dedicated event/render thread body: owns the `SpotifastApp`, the
+    /// EGL renderer and the AAudio sink; consumes commands, dispatches
+    /// inputs/actions, renders frames, and cleans up on `Destroy`.
+    fn event_loop(args: EventArgs) {
+        let EventArgs {
+            act,
+            vm,
+            activity_global,
+            api_level,
+            cache_dir,
+            wake_read,
+            rx,
+            shared,
+        } = args;
+        let act = act as *mut ANativeActivity;
+        let vm = vm as *mut JavaVm;
+        let activity_global = activity_global as JObject;
+
+        // SAFETY: all FFI calls in this thread follow the NDK contracts
+        // documented at each call site.
+        unsafe {
+            let looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+            if !looper.is_null() && wake_read >= 0 {
+                ALooper_addFd(
+                    looper,
+                    wake_read,
+                    IDENT_WAKE,
+                    ALOOPER_EVENT_INPUT,
+                    None,
+                    std::ptr::null_mut(),
+                );
+            }
+
+            let mut app = SpotifastApp::new(cache_dir);
+            let mut renderer: Option<EglGlesRenderer> = None;
+            let mut sink = AAudioSink::new(app.audio_engine(), api_level);
+            if let Err(e) = sink.open() {
+                log_error(&format!("AAudio sink unavailable: {e}"));
+            }
+
+            let mut paused = false;
+            let mut destroyed = false;
+            let mut force_frame = false;
+            let mut last_tick = Instant::now();
+
+            while !destroyed {
+                if let Err(e) = sink.reopen_if_disconnected() {
+                    log_error(&format!("AAudio reopen failed: {e}"));
+                }
+
+                let mut actions: Vec<PlatformAction> = Vec::new();
+                let mut commands: Vec<Command> = Vec::new();
+                while let Ok(command) = rx.try_recv() {
+                    commands.push(command);
+                }
+                for command in commands {
+                    match command {
+                        Command::WindowCreated(window) | Command::WindowResized(window) => {
+                            force_frame = true;
+                            let win = window as *mut ANativeWindow;
+                            if renderer.is_none() && !win.is_null() {
+                                ANativeWindow_acquire(win);
+                                match EglGlesRenderer::new(win) {
+                                    Ok(new_renderer) => renderer = Some(new_renderer),
+                                    Err(e) => {
+                                        log_error(&format!("EGL renderer creation failed: {e}"));
+                                        ANativeWindow_release(win);
+                                        // Balance the acquire above so the
+                                        // shared-window release stays exactly-once.
+                                        if let Ok(mut inner) = shared.lock() {
+                                            if inner.window == window {
+                                                inner.window = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(active) = &renderer {
+                                if let Some((w, h)) = active.query_size() {
+                                    let dpi = query_density(vm, activity_global, w);
+                                    app.resize(w, h, dpi);
+                                }
+                            }
+                        }
+                        Command::RedrawNeeded => {
+                            force_frame = true;
+                        }
+                        Command::WindowDestroyed => {
+                            if let Some(mut active) = renderer.take() {
+                                active.teardown();
+                            }
+                            release_shared_window(&shared);
+                        }
+                        Command::Pause => {
+                            paused = true;
+                            let _ = sink.pause_stream();
+                        }
+                        Command::Resume => {
+                            paused = false;
+                            force_frame = true;
+                            if let Err(e) = sink.start_stream() {
+                                log_error(&format!("AAudio start on resume failed: {e}"));
+                            }
+                        }
+                        Command::Destroy => {
+                            destroyed = true;
+                        }
+                        Command::Input(event) => {
+                            actions.extend(app.handle_input(event));
+                        }
+                    }
+                }
+
+                if !actions.is_empty() {
+                    dispatch_actions(&actions, act, vm, activity_global);
+                }
+
+                if !destroyed && !paused {
+                    if let Some(active) = &mut renderer {
+                        let uploads = app.take_pending_texture_uploads();
+                        let has_uploads = !uploads.is_empty();
+                        if has_uploads {
+                            active.upload_textures(&uploads);
+                        }
+                        let dt = last_tick.elapsed().as_secs_f32();
+                        let (draw_list, needs_redraw) = app.tick_and_build_frame(dt);
+                        if needs_redraw || has_uploads || force_frame {
+                            active.render_frame(draw_list);
+                        }
+                        force_frame = false;
+                    }
+                }
+                last_tick = Instant::now();
+
+                if looper.is_null() {
+                    std::thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
+                } else {
+                    let mut fd: c_int = -1;
+                    let mut events: c_int = 0;
+                    let mut data: *mut c_void = std::ptr::null_mut();
+                    let rc = ALooper_pollOnce(POLL_TIMEOUT_MS, &mut fd, &mut events, &mut data);
+                    if rc == IDENT_WAKE || (rc >= 0 && fd == wake_read) {
+                        drain_wake_pipe(wake_read);
+                    }
+                }
+            }
+
+            if let Some(mut active) = renderer.take() {
+                active.teardown();
+            }
+            sink.close();
+            release_shared_window(&shared);
+            if !looper.is_null() {
+                if wake_read >= 0 {
+                    ALooper_removeFd(looper, wake_read);
+                }
+                ALooper_release(looper);
+            }
+            log_info("event thread exited");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::{
+        AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_SPACE, AKEY_EVENT_ACTION_DOWN,
+        AKEY_EVENT_ACTION_UP, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL,
+        AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL,
+        AMOTION_EVENT_ACTION_UP,
+    };
+
+    #[test]
+    fn keycode_to_char_maps_letters_digits_and_punct() {
+        assert_eq!(keycode_to_char(29, false), Some('a')); // AKEYCODE_A
+        assert_eq!(keycode_to_char(29, true), Some('A'));
+        assert_eq!(keycode_to_char(54, false), Some('z')); // AKEYCODE_Z
+        assert_eq!(keycode_to_char(AKEYCODE_0, false), Some('0'));
+        assert_eq!(keycode_to_char(AKEYCODE_0 + 1, true), Some('!'));
+        assert_eq!(keycode_to_char(AKEYCODE_0 + 9, true), Some('('));
+        assert_eq!(keycode_to_char(AKEYCODE_SPACE, false), Some(' '));
+        assert_eq!(keycode_to_char(69, false), Some('-')); // MINUS
+        assert_eq!(keycode_to_char(69, true), Some('_'));
+        assert_eq!(keycode_to_char(56, true), Some('>')); // PERIOD shifted
+        assert_eq!(keycode_to_char(AKEYCODE_ENTER, false), None);
+        assert_eq!(keycode_to_char(AKEYCODE_BACK, false), None);
+    }
+
+    #[test]
+    fn key_event_maps_back_backspace_and_text() {
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_BACK, 0),
+            Some(InputEvent::BackKey)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DEL, 0),
+            Some(InputEvent::Backspace)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, 30, 0), // 'B'
+            Some(InputEvent::TextInput('b'))
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, 30, AMETA_SHIFT_ON),
+            Some(InputEvent::TextInput('B'))
+        );
+        // Key-up never produces input.
+        assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_UP, 30, 0), None);
+    }
+
+    #[test]
+    fn motion_actions_map_to_pointer_events() {
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_DOWN, 10.0, 20.0, 42),
+            Some(InputEvent::PointerDown {
+                x: 10.0,
+                y: 20.0,
+                time_ms: 42
+            })
+        );
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_MOVE, 1.0, 2.0, 3),
+            Some(InputEvent::PointerMove {
+                x: 1.0,
+                y: 2.0,
+                time_ms: 3
+            })
+        );
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_UP, 5.0, 6.0, 7),
+            Some(InputEvent::PointerUp {
+                x: 5.0,
+                y: 6.0,
+                time_ms: 7
+            })
+        );
+        // CANCEL ends the gesture exactly like UP.
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_CANCEL, 5.0, 6.0, 7),
+            Some(InputEvent::PointerUp {
+                x: 5.0,
+                y: 6.0,
+                time_ms: 7
+            })
+        );
+        // Pointer-index bits are masked off the action.
+        let pointer_down_second = AMOTION_EVENT_ACTION_DOWN | (1 << 8) | 5; // POINTER_DOWN with index 1
+        assert_eq!(
+            motion_action_to_input(pointer_down_second, 0.0, 0.0, 0),
+            Some(InputEvent::PointerDown {
+                x: 0.0,
+                y: 0.0,
+                time_ms: 0
+            })
+        );
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_SCROLL, 0.0, 0.0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn scroll_and_time_conversions() {
+        assert_eq!(
+            scroll_delta_to_input(1.5),
+            Some(InputEvent::Scroll { delta_y: 1.5 })
+        );
+        assert_eq!(scroll_delta_to_input(0.0), None);
+        assert_eq!(scroll_delta_to_input(f32::NAN), None);
+        assert_eq!(nanos_to_ms(1_500_000), 1);
+        assert_eq!(nanos_to_ms(1_999_999_999), 1999);
+        assert_eq!(nanos_to_ms(-5), 0);
+        assert_eq!(nanos_to_ms(0), 0);
+    }
+}

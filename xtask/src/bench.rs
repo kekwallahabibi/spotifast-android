@@ -10,12 +10,15 @@ use spotifast_codec::json;
 use spotifast_crypto::aes::aes128_ctr_apply;
 use spotifast_crypto::sha256::sha256;
 use spotifast_crypto::shannon::Shannon;
+use spotifast_net::http::HttpClient;
 use spotifast_store::demo_data::{
     build_demo_home, build_stress_liked_tracks, generate_procedural_album_art,
 };
 use spotifast_store::l1_cache::L1Cache;
 use spotifast_store::l2_disk::L2DiskCache;
 use spotifast_store::model::HomeFeed;
+use spotifast_ui::app::{InputEvent, Screen, SpotifastApp};
+use spotifast_ui::sw_render::SoftwareRenderer;
 use std::fs;
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -50,10 +53,8 @@ pub fn run() -> Result<(), String> {
     bench_codec(&mut rows);
     bench_store(&mut rows)?;
     bench_audio(&mut rows);
-    // TODO(ui): once `spotifast-ui` lands, benchmark 10k-track virtualized
-    // frames (p50/p99) and software-rendered screenshot PNGs here.
-    // TODO(net): once `spotifast-net` lands, benchmark TLS 1.3 handshakes and
-    // pooled keep-alive HTTP round-trips here.
+    bench_ui(&mut rows);
+    bench_net(&mut rows);
     print_table(&rows);
     Ok(())
 }
@@ -328,6 +329,113 @@ fn bench_wav() -> Row {
 }
 
 // ---------------------------------------------------------------------------
+// ui
+// ---------------------------------------------------------------------------
+
+fn bench_ui(rows: &mut Vec<Row>) {
+    let dir = bench_dir("ui");
+    let _ = fs::remove_dir_all(&dir);
+
+    let boot_start = Instant::now();
+    let mut app = SpotifastApp::new(dir.clone());
+    let cold_ms = boot_start.elapsed().as_secs_f64() * 1_000.0;
+    app.resize(1080, 2400, 2.75);
+    app.set_screen(Screen::Library);
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+
+    // Measure 200 virtualized scroll frames over the 10,000-track library.
+    let iterations = 200;
+    let mut samples_us = Vec::with_capacity(iterations);
+    let mut cmd_count = 0usize;
+    for step in 0..iterations {
+        let delta = if step % 2 == 0 { 180.0 } else { 120.0 };
+        let _ = app.handle_input(InputEvent::Scroll { delta_y: delta });
+        let t0 = Instant::now();
+        let (dl, _) = app.tick_and_build_frame(1.0 / 60.0);
+        samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        cmd_count = dl.cmds.len();
+    }
+    samples_us.sort_by(|a, b| a.total_cmp(b));
+    let p50 = samples_us[samples_us.len() / 2];
+    let p99 = samples_us[(samples_us.len() * 99) / 100];
+
+    rows.push(Row::new(
+        "App cold start",
+        format!("{cold_ms:.2} ms"),
+        "10k tracks + home + playlists + art pool + font atlas",
+    ));
+    rows.push(Row::new(
+        "UI 10k-track frame build",
+        format!("p50 {p50:.1} us / p99 {p99:.1} us"),
+        format!("{cmd_count} draw cmds (virtualized O(visible))"),
+    ));
+
+    // Software render one 540x1200 portrait frame.
+    app.resize(540, 1200, 1.35);
+    let mut renderer = SoftwareRenderer::new(540, 1200);
+    for (id, tex) in app.take_pending_texture_uploads() {
+        renderer.upload_texture(id, &tex);
+    }
+    let (dl, _) = app.tick_and_build_frame(0.0);
+    let t0 = Instant::now();
+    let img = renderer.render(dl);
+    let render_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    black_box(img);
+    rows.push(Row::new(
+        "UI SW render (540x1200)",
+        format!("{render_ms:.2} ms"),
+        "full SDF rounded rects + glyphs + textures",
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// net
+// ---------------------------------------------------------------------------
+
+fn bench_net(rows: &mut Vec<Row>) {
+    let client = HttpClient::new();
+    let url = "https://apresolve.spotify.com/?type=accesspoint";
+
+    let t1 = Instant::now();
+    let first = client.get(url, &[]);
+    let cold_elapsed = t1.elapsed();
+    if let Ok(resp) = first {
+        let t2 = Instant::now();
+        let second = client.get(url, &[]);
+        let warm_elapsed = t2.elapsed();
+        rows.push(Row::new(
+            "TLS 1.3 + HTTPS cold GET",
+            millis(cold_elapsed),
+            format!(
+                "apresolve.spotify.com HTTP {} ({} B)",
+                resp.status,
+                resp.body.len()
+            ),
+        ));
+        if let Ok(r2) = second {
+            rows.push(Row::new(
+                "HTTP keep-alive warm GET",
+                millis(warm_elapsed),
+                format!(
+                    "HTTP {} | pool hits={} misses={}",
+                    r2.status,
+                    client.pool_hits(),
+                    client.pool_misses()
+                ),
+            ));
+        }
+    } else {
+        rows.push(Row::new(
+            "TLS 1.3 + HTTPS cold GET",
+            "skipped",
+            "offline or DNS unavailable",
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
 
@@ -377,7 +485,7 @@ fn realtime_factor(seconds: f64, elapsed: Duration) -> String {
 
 fn print_table(rows: &[Row]) {
     println!();
-    println!("## Spotifast foundation benchmarks");
+    println!("## Spotifast full-stack benchmarks");
     println!();
     println!("| Benchmark | Result | Notes |");
     println!("|---|---|---|");

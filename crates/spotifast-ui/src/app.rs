@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use spotifast_audio::engine::{AudioEngine, PlaybackSnapshot};
@@ -362,7 +363,7 @@ pub struct SpotifastApp {
     repeat_mode: RepeatMode,
     shuffle: bool,
     settings: AppSettings,
-    audio: AudioEngine,
+    audio: Arc<AudioEngine>,
     spotify: SpotifyClient,
     snapshot: PlaybackSnapshot,
     textures: TextureRegistry,
@@ -390,7 +391,7 @@ impl SpotifastApp {
         let home = spotify.load_home_feed();
         let playlists = spotify.load_playlists();
         let liked_tracks = build_stress_liked_tracks(10_000);
-        let audio = AudioEngine::new();
+        let audio = Arc::new(AudioEngine::new());
         let width = 1080u32;
         let height = 1920u32;
         let mut draw_list = DrawList::new(width, height);
@@ -444,6 +445,12 @@ impl SpotifastApp {
     }
 
     // -- public API --------------------------------------------------------
+
+    /// Returns a shared handle to the app's audio engine so platform sinks
+    /// (e.g. Android AAudio) can pull directly from the real-time callback.
+    pub fn audio_engine(&self) -> Arc<AudioEngine> {
+        Arc::clone(&self.audio)
+    }
 
     /// Updates the surface size (physical pixels) and DPI scale.
     pub fn resize(&mut self, width: u32, height: u32, dpi_scale: f32) {
