@@ -2336,7 +2336,8 @@ impl SpotifastApp {
         let recent = self.live_home.recently_played.len().min(HOME_RECENT_MAX);
         let playlists = self.live_home.made_for_you.len().min(HOME_PLAYLIST_MAX);
         let albums = self.live_home.new_releases.len().min(HOME_ALBUM_MAX);
-        let release_w = (self.vw() - PAD * 2.0 - 30.0) / 4.0;
+        let (_, band) = self.content_band();
+        let release_w = (band - 30.0) / 4.0;
         12.0 + 38.0
             + 26.0
             + recent as f32 * ROW_H
@@ -4120,13 +4121,16 @@ impl SpotifastApp {
         self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
         y += 30.0;
 
-        // Transport controls of the remote device.
+        // Transport controls of the remote device. The fixed 296 dp layout
+        // is compressed uniformly when the inset-adjusted band is narrower,
+        // so every control and its tap target stays inside the usable area.
         let center = cx;
-        let shuffle_rect = Rect::new(center - 148.0, y + 4.0, 28.0, 28.0);
-        let prev = Rect::new(center - 98.0, y, 34.0, 34.0);
-        let play = Rect::new(center - 36.0, y - 14.0, 72.0, 72.0);
-        let next = Rect::new(center + 64.0, y, 34.0, 34.0);
-        let repeat_rect = Rect::new(center + 120.0, y + 4.0, 28.0, 28.0);
+        let span = (width / 296.0).min(1.0);
+        let shuffle_rect = Rect::new(center - 148.0 * span, y + 4.0, 28.0, 28.0);
+        let prev = Rect::new(center - 98.0 * span, y, 34.0, 34.0);
+        let play = Rect::new(center - 36.0 * span, y - 14.0, 72.0, 72.0);
+        let next = Rect::new(center + 64.0 * span, y, 34.0, 34.0);
+        let repeat_rect = Rect::new(center + 120.0 * span, y + 4.0, 28.0, 28.0);
         self.icon(
             DrawKind::IconShuffle,
             shuffle_rect,
@@ -5190,21 +5194,8 @@ mod tests {
             .all(|target| target.rect.y >= insets.top));
     }
 
-    #[test]
-    fn content_tap_targets_stay_inside_asymmetric_horizontal_insets() {
-        let (_dir, mut app) = seeded_app();
-        app.resize(1080, 1920, 1.0);
-        app.live_liked_tracks = build_stress_liked_tracks(20);
-        // A landscape cutout/nav inset wider than PAD on one side.
-        let insets = Insets {
-            left: 48.0,
-            top: 24.0,
-            right: 12.0,
-            bottom: 30.0,
-        };
-        app.set_insets(insets);
-        app.set_screen(Screen::Library);
-        let _ = app.tick_and_build_frame(0.016);
+    /// Every tap target stays inside the horizontal system/cutout insets.
+    fn assert_targets_within_insets(app: &SpotifastApp, insets: Insets) {
         assert!(!app.tap_targets.is_empty());
         for target in &app.tap_targets {
             assert!(
@@ -5222,6 +5213,40 @@ mod tests {
                 insets.right
             );
         }
+    }
+
+    #[test]
+    fn content_tap_targets_stay_inside_asymmetric_horizontal_insets() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(1080, 1920, 1.0);
+        app.live_liked_tracks = build_stress_liked_tracks(20);
+        // A landscape cutout/nav inset wider than PAD on one side.
+        let insets = Insets {
+            left: 48.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        app.set_screen(Screen::Library);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_targets_within_insets(&app, insets);
+    }
+
+    #[test]
+    fn now_playing_transport_fits_a_narrow_inset_band() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(360, 640, 1.0);
+        let insets = Insets {
+            left: 48.0,
+            top: 24.0,
+            right: 24.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        app.set_screen(Screen::NowPlaying);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_targets_within_insets(&app, insets);
     }
 
     #[test]
