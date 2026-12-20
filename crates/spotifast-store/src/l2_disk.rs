@@ -146,6 +146,16 @@ impl L2DiskCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Rebuilds the in-memory index from the directory.
+    ///
+    /// Needed when another instance changed the shared cache: files it wrote
+    /// become visible and files it removed leave the budget accounting.
+    pub fn rescan(&self) {
+        let mut state = self.lock();
+        *state = DiskState::default();
+        state.load_from_disk(&self.dir, self.max_bytes);
+    }
+
     /// Cache directory.
     pub fn dir(&self) -> &Path {
         &self.dir

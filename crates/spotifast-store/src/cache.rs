@@ -143,6 +143,9 @@ impl TieredCache {
         if *namespace != persisted {
             *namespace = persisted;
             self.l1.clear();
+            // Rebuild the L2 index: the other instance may have written or
+            // removed files while this one held a stale view.
+            self.l2.rescan();
         }
     }
 
@@ -272,6 +275,12 @@ mod tests {
             None,
             "an instance must observe another instance's retirement"
         );
+
+        // Entries the other instance wrote under the new namespace are
+        // visible after the rescan, not silently missing from the index.
+        first.insert("fresh".to_string(), vec![9], 60);
+        second.refresh_namespace();
+        assert_eq!(second.get("fresh"), Some(vec![9]));
     }
 
     #[test]
