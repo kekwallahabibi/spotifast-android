@@ -20,9 +20,8 @@ pub mod draw_list;
 pub mod font;
 pub mod sw_render;
 pub mod ttf;
-pub mod worker;
+pub(crate) mod worker;
 
 pub use app::{InputEvent, PerfSummary, PlatformAction, Screen, SpotifastApp};
 pub use draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
 pub use sw_render::SoftwareRenderer;
-pub use worker::{DataWorker, WorkError, WorkKind, WorkResult};

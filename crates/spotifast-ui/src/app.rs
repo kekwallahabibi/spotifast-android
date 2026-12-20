@@ -492,6 +492,12 @@ impl TextureRegistry {
     fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
         std::mem::take(&mut self.pending)
     }
+
+    /// Forgets queued artwork requests: results of a retired session are
+    /// discarded, so their URLs must be requestable again by the new one.
+    fn clear_in_flight(&mut self) {
+        self.in_flight.clear();
+    }
 }
 
 /// Stable FNV-1a hash for turning ids/names into texture seeds.
@@ -641,6 +647,9 @@ pub struct SpotifastApp {
     /// State of the PKCE attempt whose browser launch is outstanding, so a
     /// launch failure cancels exactly that attempt.
     pending_login_state: Option<String>,
+    /// A `CompleteLogin` request is queued or running on the worker: resume
+    /// must not downgrade its `AuthInProgress` state to a failure.
+    login_in_flight: bool,
     audio: Arc<AudioEngine>,
     spotify: Arc<SpotifyClient>,
     /// Session generation: requests and results of an older generation are
@@ -743,7 +752,13 @@ impl SpotifastApp {
         } else {
             (HomeFeed::default(), Vec::new())
         };
-        let liked_tracks = build_stress_liked_tracks(10_000);
+        let liked_tracks = if spotify.demo_mode() {
+            build_stress_liked_tracks(10_000)
+        } else {
+            // The synthetic library is demo-only; live lists come from the
+            // worker (built on demand when demo mode is switched back on).
+            Vec::new()
+        };
         let audio = Arc::new(AudioEngine::new());
         let width = 1080u32;
         let height = 1920u32;
@@ -775,6 +790,7 @@ impl SpotifastApp {
             profile_warning: false,
             content_stale: false,
             pending_login_state: None,
+            login_in_flight: false,
             audio,
             spotify,
             session_gen,
@@ -934,6 +950,9 @@ impl SpotifastApp {
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if let Some(previous) = self.history.pop() {
                     self.screen = previous;
+                    // The restored screen's data may have been replaced while
+                    // another screen owned the shared detail slots.
+                    self.request_screen_data();
                 } else {
                     actions.push(PlatformAction::RequestExit);
                 }
@@ -944,6 +963,7 @@ impl SpotifastApp {
                 // no network I/O on the event loop (R-UI-4).
                 self.bump_session_gen();
                 self.account_status = AccountStatus::AuthInProgress;
+                self.login_in_flight = true;
                 self.worker
                     .request(self.current_gen(), WorkKind::CompleteLogin(uri));
                 self.dirty = true;
@@ -975,6 +995,11 @@ impl SpotifastApp {
         // frame already renders the new data.
         if self.drain_worker_results() {
             self.dirty = true;
+            // New content can shrink the page under a stationary offset
+            // (album A -> shorter album B share one scroll slot).
+            let slot = self.screen.scroll_slot();
+            let max = self.max_scroll();
+            self.scroll[slot].offset = self.scroll[slot].offset.clamp(0.0, max);
         }
         self.maybe_dispatch_debounced_search();
 
@@ -1093,12 +1118,25 @@ impl SpotifastApp {
     /// callback or token text never reaches the screen (R-UI-1).
     fn apply_login_result(&mut self, result: Result<UserProfile, WorkError>) {
         self.pending_login_state = None;
+        self.login_in_flight = false;
         match result {
             Ok(profile) => {
                 self.account_status = AccountStatus::LoggedIn(profile);
                 self.settings_error = None;
                 self.session_warning = None;
                 self.profile_warning = false;
+                // A successful login switches to the account's real data:
+                // stop demo playback and let the next content screen replace
+                // the demo lists instead of relabelling them (R-UI-3).
+                if self.spotify.demo_mode() {
+                    self.spotify
+                        .update_settings(|settings| settings.demo_mode = false);
+                    self.audio.stop();
+                    self.now_playing = None;
+                    self.snapshot = self.audio.snapshot();
+                    self.persist_settings();
+                    self.content_stale = true;
+                }
                 // A new grant starts a new data session (R-AUTH-7).
                 self.clear_live_data();
                 self.request_screen_data();
@@ -1128,6 +1166,11 @@ impl SpotifastApp {
         if self.spotify.demo_mode() {
             self.home = build_demo_home();
             self.playlists = build_demo_playlists();
+            if self.liked_tracks.is_empty() {
+                // Built lazily: a live session never pays for the synthetic
+                // demo library, and switching back to demo restores it.
+                self.liked_tracks = build_stress_liked_tracks(10_000);
+            }
             for playlist in &self.playlists {
                 self.textures.demo_texture(seed_for(&playlist.id));
             }
@@ -1135,6 +1178,7 @@ impl SpotifastApp {
         } else {
             self.home = HomeFeed::default();
             self.playlists.clear();
+            self.liked_tracks.clear();
             self.search_filtered.clear();
         }
     }
@@ -1169,9 +1213,13 @@ impl SpotifastApp {
                 if self.spotify.is_logged_in() {
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
-                } else if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                } else if matches!(self.account_status, AccountStatus::AuthInProgress)
+                    && !self.login_in_flight
+                {
                     // A browser round-trip that produced no session (denied
                     // or malformed callback) must not leave the UI waiting.
+                    // While the worker is still exchanging the code, the
+                    // in-progress state is correct and its result resolves it.
                     self.account_status =
                         AccountStatus::AuthError("Login was not completed. Try again.".to_string());
                 } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
@@ -1227,6 +1275,7 @@ impl SpotifastApp {
         self.search_due = None;
         self.search_requested.clear();
         self.pending_likes.clear();
+        self.textures.clear_in_flight();
     }
 
     /// Applies every completed worker result of the current generation.
@@ -1237,6 +1286,14 @@ impl SpotifastApp {
         let mut changed = false;
         while let Some(result) = self.worker.try_recv() {
             if result.gen() != self.current_gen() {
+                continue;
+            }
+            // A dead grant must be handled even when the result belongs to a
+            // screen the user already left: otherwise the session error is
+            // silently filtered away with the obsolete content.
+            if let Some(err) = result.session_expired_error() {
+                self.report_work_error(err);
+                changed = true;
                 continue;
             }
             changed |= self.apply_work_result(result);
@@ -1405,6 +1462,9 @@ impl SpotifastApp {
 
     /// Surfaces a worker error as fixed text and handles a dead session.
     fn report_work_error(&mut self, err: WorkError) {
+        // The error is new UI content: a frame must be presented even when
+        // nothing else changed (the caller usually returns `false`).
+        self.dirty = true;
         if err.session_expired {
             // The client already discarded the grant; the UI must stop
             // showing account data and ask for a new login (R-AUTH-4).
@@ -1467,6 +1527,11 @@ impl SpotifastApp {
     /// Only content the current screen displays is requested (R-UI-4).
     fn request_screen_data(&mut self) {
         if self.spotify.demo_mode() || !self.spotify.is_logged_in() {
+            return;
+        }
+        if !self.worker.is_available() {
+            // Thread creation failed: say so instead of showing empty screens.
+            self.live_status = Some("Live data unavailable".to_string());
             return;
         }
         let gen = self.current_gen();
@@ -1923,6 +1988,8 @@ impl SpotifastApp {
             TapAction::Back => {
                 if let Some(previous) = self.history.pop() {
                     self.screen = previous;
+                    // Reload the restored screen: the detail slots are shared.
+                    self.request_screen_data();
                 }
             }
             TapAction::FocusSearch => {
@@ -4718,6 +4785,21 @@ mod tests {
     }
 
     #[test]
+    fn resume_does_not_fail_an_in_flight_login() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        // The callback activity queues the token exchange, then on_resume runs
+        // before the worker result arrives: the pending state must survive.
+        app.account_status = AccountStatus::AuthInProgress;
+        app.login_in_flight = true;
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+        app.login_in_flight = false;
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+    }
+
+    #[test]
     fn resume_does_not_undo_a_failed_logout() {
         let dir = TestDir::new("resume-logout");
         let tokens = spotifast_spotify::auth::AuthTokens {
@@ -4843,6 +4925,9 @@ mod tests {
         assert_eq!(profile.id, "user-1");
         assert_eq!(profile.display_name, "User One");
         assert!(app.spotify.is_logged_in());
+        // Logging in leaves demo mode: the screens show the account's data,
+        // never a relabelled demo list (R-UI-3).
+        assert!(!app.spotify.demo_mode());
         assert!(matches!(
             &app.account_status,
             AccountStatus::LoggedIn(profile) if profile.display_name == "User One"

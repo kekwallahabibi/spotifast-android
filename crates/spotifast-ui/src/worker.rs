@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use spotifast_codec::image::{decode_auto, resize_bilinear, RgbaImage};
+use spotifast_codec::image::{decode_auto, image_dimensions, resize_bilinear, RgbaImage};
 use spotifast_spotify::client::SpotifyClient;
 use spotifast_spotify::SpotifyError;
 use spotifast_store::model::{
@@ -22,7 +22,12 @@ use spotifast_store::model::{
 };
 
 /// Edge length of decoded artwork textures handed to the renderers.
-pub const ARTWORK_TEXTURE_SIZE: u32 = 128;
+pub(crate) const ARTWORK_TEXTURE_SIZE: u32 = 128;
+/// Largest artwork accepted before decoding (2048 x 2048 = 16 MiB RGBA).
+///
+/// The texture is 128 px; a 4 MiB compressed file must not be able to expand
+/// into the codec's 8192 x 8192 worst case (256 MiB) on a phone.
+const MAX_ARTWORK_PIXELS: u64 = 2048 * 2048;
 
 /// A failed worker request, already reduced to safe UI text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +54,12 @@ impl WorkError {
                 false,
             ),
             SpotifyError::Net(_) => ("Network unavailable".to_string(), false),
+            SpotifyError::Api { status: 403, .. } => (
+                // A grant saved before a scope was added cannot be widened by
+                // a refresh: only a new login grants it.
+                "Missing Spotify permission. Sign in again.".to_string(),
+                false,
+            ),
             SpotifyError::Api { .. } => ("Spotify API request failed".to_string(), false),
             SpotifyError::Codec(_) | SpotifyError::Protocol(_) | SpotifyError::Crypto(_) => {
                 ("Unexpected response from Spotify".to_string(), false)
@@ -106,9 +117,9 @@ pub enum WorkKind {
 
 /// A request tagged with the session generation that issued it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkRequest {
-    pub gen: u64,
-    pub kind: WorkKind,
+struct WorkRequest {
+    gen: u64,
+    kind: WorkKind,
 }
 
 /// Everything the Library tab shows, fetched in one worker pass.
@@ -200,6 +211,49 @@ impl WorkResult {
             | Self::LoginCompleted { gen, .. } => *gen,
         }
     }
+
+    /// The session-expired error this result carries, if any.
+    ///
+    /// Extracted before screen/query filtering: a dead grant must be reported
+    /// even when the result belongs to a screen the user already left.
+    pub fn session_expired_error(&self) -> Option<WorkError> {
+        let error = match self {
+            Self::Home {
+                result: Err(err), ..
+            }
+            | Self::Library {
+                result: Err(err), ..
+            }
+            | Self::PlaylistTracks {
+                result: Err(err), ..
+            }
+            | Self::Search {
+                result: Err(err), ..
+            }
+            | Self::Album {
+                result: Err(err), ..
+            }
+            | Self::Artist {
+                result: Err(err), ..
+            }
+            | Self::LikeToggled {
+                result: Err(err), ..
+            }
+            | Self::PlaylistCreated {
+                result: Err(err), ..
+            }
+            | Self::TrackAdded {
+                result: Err(err), ..
+            }
+            | Self::Artwork {
+                result: Err(err), ..
+            } => err,
+            // A failed login is resolved by `apply_login_result`, which also
+            // clears the pending-attempt state.
+            _ => return None,
+        };
+        error.session_expired.then(|| error.clone())
+    }
 }
 
 /// Handle to the single `spotifast-worker` thread.
@@ -249,6 +303,12 @@ impl DataWorker {
     /// Non-blocking drain of one completed result.
     pub fn try_recv(&self) -> Option<WorkResult> {
         self.results.try_recv().ok()
+    }
+
+    /// False when the worker thread could not be spawned: requests are
+    /// dropped, so the UI must say that live data is unavailable.
+    pub fn is_available(&self) -> bool {
+        self.handle.is_some()
     }
 }
 
@@ -413,6 +473,11 @@ fn fetch_artwork(client: &SpotifyClient, url: &str) -> Result<RgbaImage, WorkErr
     let bytes = client
         .fetch_artwork_live(url)
         .map_err(|err| WorkError::from_spotify(&err))?;
+    if let Some((width, height)) = image_dimensions(&bytes) {
+        if u64::from(width) * u64::from(height) > MAX_ARTWORK_PIXELS {
+            return Err(WorkError::artwork());
+        }
+    }
     let image = decode_auto(&bytes).map_err(|_| WorkError::artwork())?;
     Ok(resize_bilinear(
         &image,
