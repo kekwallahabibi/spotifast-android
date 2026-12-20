@@ -283,10 +283,12 @@ impl L2DiskCache {
         if let Ok(read_dir) = fs::read_dir(&self.dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
+                // Skip a concurrent writer's temporary file: it is not an
+                // entry yet (load_from_disk skips it for the same reason).
                 if path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(is_our_file_name)
+                    .is_some_and(|name| is_our_file_name(name) && !name.ends_with(TMP_SUFFIX))
                 {
                     candidates.insert(path);
                 }
@@ -301,14 +303,23 @@ impl L2DiskCache {
         }
         let mut state = self.lock();
         for path in victims {
-            if let Some(meta) = state.entries.remove(&path) {
-                state.used_bytes = state.used_bytes.saturating_sub(meta.size);
-            }
-            if fs::remove_file(&path).is_err() {
+            let purged = match fs::remove_file(&path) {
+                Ok(()) => true,
+                // Already gone (another instance) is success.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
                 // `get` reads the hashed path directly, so a surviving file
                 // would still be served. A zero-length file fails
                 // `decode_entry` and is treated (and retried) as a miss.
-                let _ = fs::write(&path, b"");
+                Err(_) => fs::write(&path, b"").is_ok(),
+            };
+            if let Some(meta) = state.entries.remove(&path) {
+                if purged {
+                    state.used_bytes = state.used_bytes.saturating_sub(meta.size);
+                } else {
+                    // Unpurgeable: keep it indexed so the accounting stays
+                    // truthful until eviction removes it.
+                    state.entries.insert(path, meta);
+                }
             }
         }
     }
