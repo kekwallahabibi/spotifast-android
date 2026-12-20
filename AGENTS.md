@@ -102,6 +102,7 @@ Playbook by task type (pstack): Investigation (read-only, cite `file:line`, no e
 - Long runs keep a decision log (decision, reason, evidence, result) so the next session resumes instead of redoing.
 - Reversible work proceeds without asking. Pause only for irreversible actions: force-push, deleting user/account data, anything that spends the user's Spotify account standing (Rule 8.2).
 - "No" is a valid review outcome. If a feature does not earn its place against Rules 1–9, say so; do not add scope to look productive (candour over sycophancy).
+- **Findings become rules.** `RULES.md` holds the `R-*` rules distilled from every review finding (any `$babysit` stage: self-review, CodeRabbit, cubic, human). When a finding is fixed, add or extend its rule in the same change; when it does not warrant one, close it with a one-line reason. Read the affected `R-*` sections before touching a subsystem and cite the IDs in PR replies.
 
 ## 11. Code and prose style
 

@@ -182,9 +182,17 @@ impl SpotifyClient {
         };
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
-        if let Some(profile) = load_profile(&self.data_dir)? {
-            self.set_username(&profile.id);
-            *self.lock(&self.profile) = Some(profile);
+        // The profile is a cache: a corrupt copy must never fail a valid
+        // login. Drop it and let the next `/v1/me` refill it.
+        match load_profile(&self.data_dir) {
+            Ok(Some(profile)) => {
+                self.set_username(&profile.id);
+                *self.lock(&self.profile) = Some(profile);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = delete_profile(&self.data_dir);
+            }
         }
         Ok(true)
     }
@@ -206,6 +214,7 @@ impl SpotifyClient {
         *self.lock(&self.pkce) = None;
         *self.lock(&self.profile) = None;
         *self.lock(&self.username) = None;
+        *self.lock(&self.country_code) = None;
         *self.lock(&self.ap_session) = None;
         // Cached responses belong to the account that just logged out.
         self.cache.clear();
@@ -293,6 +302,7 @@ impl SpotifyClient {
                 *self.lock(&self.profile) = None;
                 *self.lock(&self.ap_session) = None;
                 *self.lock(&self.username) = None;
+                *self.lock(&self.country_code) = None;
                 // Account-scoped responses must not outlive the grant.
                 self.cache.clear();
                 // `logged_in` is a `&mut self` mirror and cannot be updated

@@ -1,0 +1,42 @@
+# Spotifast rule book
+
+Every issue raised at any stage of `$babysit` (self-review, CodeRabbit, cubic, human review) becomes an `R-*` rule here so it cannot silently recur. A finding that does not warrant a rule is closed with a one-line reason instead ("not applicable: ..."). Rules are grouped by area; cite the ID in code comments, PR replies and commit messages.
+
+The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its review rounds (self-review, cubic, CodeRabbit).
+
+## Auth and secrets
+
+- **R-AUTH-1 Byte-for-byte redirect validation.** Compare the redirect URI exactly; never trim, lowercase or normalize it. A lookalike (`spotifast://callbackevil`, surrounding whitespace) is a mismatch.
+- **R-AUTH-2 Validate `state` before honoring `error`.** A spoofed error callback must not be able to burn a pending login or impersonate the real OAuth error.
+- **R-AUTH-3 Consume PKCE exactly once, atomically.** Claim the persisted verifier with an atomic rename before using it, and consume it even when decoding fails, so a replay can never redeem it twice.
+- **R-AUTH-4 `invalid_grant` is terminal.** Wipe the grant (tokens, profile, username, AP session, account-scoped cache, persisted files) and return the error once. Never retry it and never loop.
+- **R-AUTH-5 Serialize token refresh.** Concurrent callers must not rotate or erase each other's tokens; one refresh at a time behind a dedicated lock, re-reading state after acquiring it.
+- **R-AUTH-6 One authoritative login predicate.** `is_logged_in()` (derived from held tokens) is the source of truth. A boolean mirror may exist for UI, but no consumer may branch on it for security or data decisions.
+- **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B.
+- **R-AUTH-8 A cache never fails a login.** A corrupt cached profile is discarded, not propagated as a restore error; tokens and cached metadata must not end up in contradictory states.
+- **R-SEC-1 One-shot secrets never survive a failed claim.** If a claimed credential cannot be deleted, wipe its contents and report the exact path. Never rename it back (that can clobber a newer credential) and never leave the secret at an untracked temp location.
+- **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync`, rename.
+- **R-SEC-3 Redact secrets in `Debug`.** Every type carrying a token, verifier or code implements `Debug` by hand with `[REDACTED]`.
+- **R-SEC-4 Never log redirect URIs or token payloads.** They carry codes, states and credentials; log only a classification ("received spotifast://callback intent").
+
+## Storage
+
+- **R-STORE-1 Distinguish "absent/corrupt" from "I/O failed".** A missing or undecodable file may fall back to defaults; a permission or disk error must be surfaced, never silently treated as empty.
+
+## UI
+
+- **R-UI-1 Never render callback- or server-controlled text.** Map errors to fixed messages; raw `error_description` and token responses can carry attacker-chosen content.
+- **R-UI-2 Persist settings on focus loss, not per keystroke.** An `fsync` per character blocks the event loop.
+- **R-UI-3 Demo mode off means no demo anywhere.** Stop demo playback, clear `now_playing`, hide demo lists; the DEMO badge and the content must always agree.
+- **R-UI-4 No blocking network I/O on the event loop** once a worker exists. Until then, any blocking call on the UI thread must be named and justified in the PR.
+- **R-UI-5 Account state is never contradictory or stuck.** A pending login resolves to logged-in or an error on resume; a restored token is never paired with an auth-error status.
+
+## Android
+
+- **R-AND-1 `launchMode="standard"` requires resume resync.** A callback intent starts a new activity instance; the instance underneath must re-read the persisted session on resume instead of showing stale pre-login state.
+- **R-AND-2 A failed logout is not undone by resume.** When credential deletion fails, suppress automatic session restore until a new login starts.
+
+## Process
+
+- **R-PROC-1 Findings become rules.** Every issue from any `$babysit` stage is recorded as an `R-*` rule (or closed with a reason) in the same change that fixes it.
+- **R-PROC-2 Every security fix ships its regression test.** A fix without a test that fails before and passes after is not done.

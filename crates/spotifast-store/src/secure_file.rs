@@ -115,16 +115,12 @@ pub fn take_atomic(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            // Never leave a one-shot credential at an untracked temp path:
-            // when the read succeeded, put it back so a retry can consume it.
-            if bytes.is_ok() && fs::rename(&claimed, path).is_ok() {
-                return Err(StoreError::io(format!(
-                    "could not remove claimed credential, restored {}: {error}",
-                    path.display()
-                )));
-            }
+            // Never leave a one-shot credential at an untracked temp path.
+            // Renaming it back could clobber a newer challenge, so wipe the
+            // secret and report where the empty file is.
+            let wiped = fs::write(&claimed, b"").is_ok();
             return Err(StoreError::io(format!(
-                "could not remove claimed credential {}: {error}",
+                "could not remove claimed credential {} (wiped: {wiped}): {error}",
                 claimed.display()
             )));
         }
