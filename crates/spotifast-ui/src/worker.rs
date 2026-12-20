@@ -131,11 +131,8 @@ impl WorkError {
                 false,
                 WorkErrorKind::Other,
             ),
-            SpotifyError::RateLimited { .. } => Self::fixed(
-                "Rate limited — please wait",
-                false,
-                WorkErrorKind::RateLimited,
-            ),
+            // Rate limits keep the generic mapping: it carries the server's
+            // Retry-After and the RateLimited kind the poll pause keys on.
             SpotifyError::InvalidGrant(_) => Self::fixed(
                 "Session expired — please sign in again",
                 true,
@@ -810,7 +807,7 @@ mod tests {
             retry_after_secs: Some(30),
             quota_exceeded: false,
         });
-        assert_eq!(limited.message, "Rate limited — please wait");
+        assert_eq!(limited.message, "Rate limited. Wait 30s");
         assert_eq!(limited.kind, WorkErrorKind::RateLimited);
 
         let expired = WorkError::from_remote(&SpotifyError::InvalidGrant("revoked".into()));

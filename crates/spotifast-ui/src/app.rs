@@ -693,6 +693,11 @@ struct RemoteControlState {
     rate_limited_until: Option<Instant>,
     /// True once the device list arrived (distinguishes loading from empty).
     devices_loaded: bool,
+    /// The last device-list load failed: the list is empty for a reason.
+    devices_error: bool,
+    /// A command landed while a state load was in flight: reload afterwards,
+    /// because that answer may predate the command.
+    reload_pending: bool,
 }
 
 impl Default for RemoteControlState {
@@ -710,6 +715,8 @@ impl Default for RemoteControlState {
             devices_in_flight: false,
             rate_limited_until: None,
             devices_loaded: false,
+            devices_error: false,
+            reload_pending: false,
         }
     }
 }
@@ -1001,7 +1008,7 @@ impl SpotifastApp {
                 self.pointer.travel += (dx * dx + dy * dy).sqrt();
                 let dt =
                     ((time_ms.saturating_sub(self.pointer.last_time_ms)).max(1)) as f32 / 1_000.0;
-                if self.pointer.travel > 4.0 && self.can_scroll() {
+                if self.pointer.travel > 4.0 && self.is_scrollable() {
                     let max = self.max_scroll();
                     let state = self.scroll_mut();
                     state.offset = (state.offset - dy).clamp(0.0, max);
@@ -1022,7 +1029,7 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::Scroll { delta_y } => {
-                if self.can_scroll() {
+                if self.is_scrollable() {
                     let max = self.max_scroll();
                     let state = self.scroll_mut();
                     state.offset = (state.offset - delta_y * 48.0).clamp(0.0, max);
@@ -1085,6 +1092,9 @@ impl SpotifastApp {
                 // The token exchange and the `/me` fetch run on the worker:
                 // no network I/O on the event loop (R-UI-4).
                 self.bump_session_gen();
+                // Pending remote results of the old generation are dropped
+                // without an answer, so their in-flight flags would stick.
+                self.reset_remote_in_flight();
                 self.account_status = AccountStatus::AuthInProgress;
                 self.login_in_flight = true;
                 if !self
@@ -1623,10 +1633,16 @@ impl SpotifastApp {
                         if let Some(state) = self.remote_mut() {
                             state.devices = devices;
                             state.devices_loaded = true;
+                            state.devices_error = false;
                         }
                         true
                     }
                     Err(err) => {
+                        if let Some(state) = self.remote_mut() {
+                            // The load answered with an error: the list area
+                            // must stop claiming to be loading.
+                            state.devices_error = true;
+                        }
                         self.note_remote_error(&err);
                         self.report_work_error(err);
                         false
@@ -1640,9 +1656,22 @@ impl SpotifastApp {
                 match result {
                     Ok(playback) => {
                         self.apply_remote_playback(playback);
+                        // A command landed while this load was in flight: its
+                        // answer may predate the command, so reload now.
+                        let reload = self
+                            .remote_mut()
+                            .is_some_and(|state| std::mem::take(&mut state.reload_pending));
+                        if reload {
+                            self.dispatch_playback_state();
+                        }
                         true
                     }
                     Err(err) => {
+                        // The reload is moot once the load failed; the next
+                        // poll or command starts a fresh one.
+                        if let Some(state) = self.remote_mut() {
+                            state.reload_pending = false;
+                        }
                         self.note_remote_error(&err);
                         self.report_work_error(err);
                         false
@@ -1961,6 +1990,18 @@ impl SpotifastApp {
         }
     }
 
+    /// Clears the in-flight flags after a generation bump.
+    ///
+    /// A stale worker result is discarded before it is applied, so it can
+    /// never clear the flag it set; the flags are reset with the bump.
+    fn reset_remote_in_flight(&mut self) {
+        if let Some(state) = self.remote_mut() {
+            state.devices_in_flight = false;
+            state.state_in_flight = false;
+            state.reload_pending = false;
+        }
+    }
+
     /// Track the playback UI shows: the demo track or the remote device's.
     fn current_track(&self) -> Option<Track> {
         match &self.playback_mode {
@@ -2063,6 +2104,10 @@ impl SpotifastApp {
             let wants_state = !state.state_in_flight;
             state.devices_in_flight = wants_devices;
             state.state_in_flight = wants_state;
+            if wants_devices {
+                // A retry is in flight: show loading, not the old error.
+                state.devices_error = false;
+            }
             if wants_devices || wants_state {
                 state.last_poll = Some(Instant::now());
             }
@@ -2097,27 +2142,34 @@ impl SpotifastApp {
             return;
         }
         let now = Instant::now();
-        let dispatch = {
+        let due = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            !state.state_in_flight
+                && !state.rate_limited_until.is_some_and(|until| now < until)
+                && !state
+                    .last_poll
+                    .is_some_and(|last| now.duration_since(last) < REMOTE_POLL_INTERVAL)
+        };
+        if due {
+            self.dispatch_playback_state();
+        }
+    }
+
+    /// Queues one playback-state load unless one is already in flight.
+    fn dispatch_playback_state(&mut self) {
+        {
             let Some(state) = self.remote_mut() else {
                 return;
             };
             if state.state_in_flight {
                 return;
             }
-            if state.rate_limited_until.is_some_and(|until| now < until) {
-                return;
-            }
-            if state
-                .last_poll
-                .is_some_and(|last| now.duration_since(last) < REMOTE_POLL_INTERVAL)
-            {
-                return;
-            }
             state.state_in_flight = true;
-            state.last_poll = Some(now);
-            true
-        };
-        if dispatch && !self.request_work(WorkKind::LoadPlaybackState) {
+            state.last_poll = Some(Instant::now());
+        }
+        if !self.request_work(WorkKind::LoadPlaybackState) {
             if let Some(state) = self.remote_mut() {
                 state.state_in_flight = false;
             }
@@ -2196,30 +2248,39 @@ impl SpotifastApp {
 
     /// Reloads the state (and devices after a transfer) once a command landed.
     fn refresh_after_remote_command(&mut self, command: RemoteCommand) {
-        let now = Instant::now();
-        let (wants_devices, wants_state) = {
+        if matches!(command, RemoteCommand::Transfer) {
+            let dispatch = {
+                let Some(state) = self.remote_mut() else {
+                    return;
+                };
+                if state.devices_in_flight {
+                    false
+                } else {
+                    state.devices_in_flight = true;
+                    true
+                }
+            };
+            if dispatch && !self.send_remote_command(WorkKind::LoadDevices) {
+                if let Some(state) = self.remote_mut() {
+                    state.devices_in_flight = false;
+                }
+            }
+        }
+        let reload_now = {
             let Some(state) = self.remote_mut() else {
                 return;
             };
-            let wants_devices =
-                matches!(command, RemoteCommand::Transfer) && !state.devices_in_flight;
-            let wants_state = !state.state_in_flight;
-            state.devices_in_flight |= wants_devices;
-            if wants_state {
-                state.state_in_flight = true;
-                state.last_poll = Some(now);
+            if state.state_in_flight {
+                // The in-flight answer may predate the command: reload when
+                // it returns instead of stacking a second request.
+                state.reload_pending = true;
+                false
+            } else {
+                true
             }
-            (wants_devices, wants_state)
         };
-        if wants_devices && !self.send_remote_command(WorkKind::LoadDevices) {
-            if let Some(state) = self.remote_mut() {
-                state.devices_in_flight = false;
-            }
-        }
-        if wants_state && !self.send_remote_command(WorkKind::LoadPlaybackState) {
-            if let Some(state) = self.remote_mut() {
-                state.state_in_flight = false;
-            }
+        if reload_now {
+            self.dispatch_playback_state();
         }
     }
 
@@ -2264,11 +2325,6 @@ impl SpotifastApp {
 
     fn is_scrollable(&self) -> bool {
         self.max_scroll() > 0.5
-    }
-
-    fn can_scroll(&self) -> bool {
-        // Now Playing only has scrollable content in remote mode (device list).
-        self.is_scrollable()
     }
 
     fn scroll_mut(&mut self) -> &mut ScrollState {
@@ -2320,17 +2376,22 @@ impl SpotifastApp {
             return 0.0;
         };
         let art = self.remote_art_size(self.content_rect().h);
+        let has_track = state
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.track.is_some());
         let devices = state.devices.len() as f32;
-        26.0 // remote label
+        8.0 // top inset, same as the draw
+            + 26.0 // remote label
             + art
             + 14.0
-            + 58.0 // title + artist
+            + if has_track { 58.0 } else { 34.0 } // title + artist
             + 20.0 + 30.0 // seek bar + timestamps
             + 76.0 // transport
             + 48.0 // volume
             + 34.0 // Connect devices header
             + devices * ROW_H
-            + 20.0
+            + if devices > 0.0 { 20.0 } else { 0.0 }
     }
 
     fn playlist_detail_height(&self) -> f32 {
@@ -2518,13 +2579,15 @@ impl SpotifastApp {
                     let duration = self.playback_duration_ms();
                     if duration > 0 {
                         let target = (fraction * duration as f32) as u32;
-                        // Optimistic: the bar follows the finger at once; the
-                        // next state load corrects it.
-                        if let Some(state) = self.remote_mut() {
-                            state.progress_base_ms = target;
-                            state.progress_at = Some(Instant::now());
+                        // Optimistic only once the command was actually
+                        // queued: the bar follows the finger, the next state
+                        // load corrects it. A refused dispatch moves nothing.
+                        if self.send_remote_command(WorkKind::RemoteSeek(target)) {
+                            if let Some(state) = self.remote_mut() {
+                                state.progress_base_ms = target;
+                                state.progress_at = Some(Instant::now());
+                            }
                         }
-                        self.send_remote_command(WorkKind::RemoteSeek(target));
                     }
                 } else {
                     let duration = self
@@ -4729,7 +4792,18 @@ impl SpotifastApp {
         let content = self.content_rect();
         let width = self.vw();
         let offset = self.scroll[4].offset;
-        let (track, device, is_playing, position, shuffle, repeat, volume, devices, devices_loaded) = {
+        let (
+            track,
+            device,
+            is_playing,
+            position,
+            shuffle,
+            repeat,
+            volume,
+            devices,
+            devices_loaded,
+            devices_error,
+        ) = {
             let Some(state) = self.remote() else {
                 return;
             };
@@ -4752,6 +4826,7 @@ impl SpotifastApp {
                 state.volume_percent,
                 state.devices.clone(),
                 state.devices_loaded,
+                state.devices_error,
             )
         };
         let duration = self.playback_duration_ms();
@@ -4937,7 +5012,13 @@ impl SpotifastApp {
         y += 34.0;
 
         if devices.is_empty() {
-            let message = if devices_loaded {
+            // Distinguish the three empty cases: signed out, a failed load
+            // and a genuinely empty account. Only a pending load says so.
+            let message = if !self.spotify.is_logged_in() {
+                "Sign in to control devices"
+            } else if devices_error {
+                "Devices unavailable"
+            } else if devices_loaded {
                 "No devices available"
             } else {
                 "Loading devices..."

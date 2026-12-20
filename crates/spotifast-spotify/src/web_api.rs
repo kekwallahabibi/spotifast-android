@@ -726,11 +726,17 @@ impl SpotifyWebApi {
         let response = self.send(Method::Get, "/me/player/devices", None)?;
         let text = String::from_utf8_lossy(&response.body);
         let value = json::parse(&text)?;
-        Ok(value
+        // A 2xx body without the array is malformed, not an empty account:
+        // reporting it as "no devices" would hide a broken response.
+        let devices = value
             .get("devices")
             .and_then(JsonValue::as_array)
-            .map(|devices| devices.iter().filter_map(parse_device).collect())
-            .unwrap_or_default())
+            .ok_or_else(|| {
+                SpotifyError::Codec(CodecError::Json(
+                    "devices response is missing its devices array".to_string(),
+                ))
+            })?;
+        Ok(devices.iter().filter_map(parse_device).collect())
     }
 
     /// Playback state of the active device (`GET /me/player`).
@@ -1452,6 +1458,18 @@ mod tests {
         api.get_devices().unwrap();
         api.get_playback_state().unwrap();
         assert_eq!(server.requests(), 4);
+    }
+
+    #[test]
+    fn devices_body_without_the_array_is_a_codec_error_not_an_empty_list() {
+        let server = TestHttpServer::spawn(move |_head| (200, Vec::new(), br#"{}"#.to_vec()));
+        let dir = TempDir::new("webapi-devices-malformed");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        assert!(matches!(
+            api.get_devices().unwrap_err(),
+            SpotifyError::Codec(_)
+        ));
     }
 
     #[test]
