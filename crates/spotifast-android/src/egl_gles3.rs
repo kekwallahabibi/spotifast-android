@@ -663,33 +663,37 @@ impl EglGlesRenderer {
             return;
         }
         // GL deletions need a current context. After `destroy_surface`
-        // the context is detached; bind it surfaceless (best effort: on
-        // context loss the deletions are no-ops and handle destruction
-        // below still proceeds).
-        if self.context != EGL_NO_CONTEXT {
-            if self.surface != EGL_NO_SURFACE {
-                eglMakeCurrent(self.display, self.surface, self.surface, self.context);
-            } else {
-                eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, self.context);
+        // the context is detached; bind it (surfaceless when no surface is
+        // left). EGL 1.4 does not guarantee a surfaceless context, so when
+        // the bind fails the deletions are skipped: destroying the context
+        // below frees its objects anyway and deleting without a current
+        // context is undefined.
+        let context_current = if self.context == EGL_NO_CONTEXT {
+            false
+        } else if self.surface != EGL_NO_SURFACE {
+            eglMakeCurrent(self.display, self.surface, self.surface, self.context) == EGL_TRUE
+        } else {
+            eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, self.context) == EGL_TRUE
+        };
+        if context_current {
+            let names: Vec<GlUint> = self.textures.values().copied().collect();
+            if !names.is_empty() {
+                glDeleteTextures(names.len() as GlInt, names.as_ptr());
+            }
+            if self.vao != 0 {
+                glDeleteVertexArrays(1, &self.vao);
+            }
+            if self.vbo != 0 {
+                glDeleteBuffers(1, &self.vbo);
+            }
+            if self.program != 0 {
+                glDeleteProgram(self.program);
             }
         }
-        let names: Vec<GlUint> = self.textures.values().copied().collect();
-        if !names.is_empty() {
-            glDeleteTextures(names.len() as GlInt, names.as_ptr());
-            self.textures.clear();
-        }
-        if self.vao != 0 {
-            glDeleteVertexArrays(1, &self.vao);
-            self.vao = 0;
-        }
-        if self.vbo != 0 {
-            glDeleteBuffers(1, &self.vbo);
-            self.vbo = 0;
-        }
-        if self.program != 0 {
-            glDeleteProgram(self.program);
-            self.program = 0;
-        }
+        self.textures.clear();
+        self.vao = 0;
+        self.vbo = 0;
+        self.program = 0;
         eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if self.surface != EGL_NO_SURFACE {
             eglDestroySurface(self.display, self.surface);
@@ -803,8 +807,8 @@ impl EglGlesRenderer {
     /// Renders one complete [`DrawList`] and swaps buffers.
     ///
     /// Returns [`FrameOutcome::Skipped`] without touching GL when no surface
-    /// is bound or the viewport is zero-sized (the caller keeps its forced
-    /// frame), [`FrameOutcome::Drawn`] after a successful swap, and
+    /// is bound or the surface reports no valid size (the caller keeps its
+    /// forced frame), [`FrameOutcome::Drawn`] after a successful swap, and
     /// [`FrameOutcome::ContextLost`] when EGL cannot make the surface current
     /// or loses the context (the caller must tear down and rebuild).
     ///
@@ -820,12 +824,13 @@ impl EglGlesRenderer {
             log_error(&format!("eglMakeCurrent failed (0x{err:x})"));
             return FrameOutcome::ContextLost;
         }
-        let (vw, vh) = self
-            .query_size()
-            .unwrap_or((dl.width.max(1), dl.height.max(1)));
-        if vw == 0 || vh == 0 {
-            return FrameOutcome::Skipped;
-        }
+        // A surface that reports no valid size (minimized/zero-sized window)
+        // must not be drawn with stale draw-list dimensions and swapped: keep
+        // the frame pending and retry once the surface has a size.
+        let (vw, vh) = match self.query_size() {
+            Some(size) => size,
+            None => return FrameOutcome::Skipped,
+        };
         let clear = unpack_argb(dl.clear_color);
         glViewport(0, 0, vw as GlInt, vh as GlInt);
         glClearColor(clear[0], clear[1], clear[2], clear[3]);
