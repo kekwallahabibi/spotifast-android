@@ -466,8 +466,13 @@ impl SpotifastApp {
                 AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"))
             }
         };
-        let home = spotify.load_home_feed();
-        let playlists = spotify.load_playlists();
+        // P0 only renders demo content; live content would be a blocking
+        // network call for screens that show a placeholder.
+        let (home, playlists) = if spotify.settings.demo_mode {
+            (spotify.load_home_feed(), spotify.load_playlists())
+        } else {
+            (HomeFeed::default(), Vec::new())
+        };
         let liked_tracks = build_stress_liked_tracks(10_000);
         let audio = Arc::new(AudioEngine::new());
         let width = 1080u32;
@@ -804,6 +809,25 @@ impl SpotifastApp {
         self.apply_oauth_redirect_result(result)
     }
 
+    /// Reloads the content lists for the current demo/account mode.
+    ///
+    /// Demo mode is served from synthetic data; with it off, P0 renders an
+    /// honest placeholder, so no blocking network load is started for content
+    /// the screen does not show.
+    fn reload_content(&mut self) {
+        if self.spotify.settings.demo_mode {
+            self.home = self.spotify.load_home_feed();
+            self.playlists = self.spotify.load_playlists();
+        } else {
+            self.home = HomeFeed::default();
+            self.playlists.clear();
+        }
+        for playlist in &self.playlists {
+            self.textures.get_or_create(seed_for(&playlist.id));
+        }
+        self.refilter_search();
+    }
+
     /// Mirrors the current settings into the client and persists them.
     ///
     /// Failure is surfaced in the settings feedback row, never swallowed.
@@ -1020,12 +1044,7 @@ impl SpotifastApp {
                 }
                 // Demo and account content never share a list: reload the
                 // matching source instead of relabelling the old data.
-                self.home = self.spotify.load_home_feed();
-                self.playlists = self.spotify.load_playlists();
-                for playlist in &self.playlists {
-                    self.textures.get_or_create(seed_for(&playlist.id));
-                }
-                self.refilter_search();
+                self.reload_content();
                 self.persist_settings();
             }
             TapAction::TogglePerfHud => {

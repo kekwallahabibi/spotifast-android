@@ -20,7 +20,7 @@ use crate::auth::{
     DEFAULT_SCOPES,
 };
 use crate::cdn::CdnChunkFetcher;
-use crate::web_api::SpotifyWebApi;
+use crate::web_api::{RefreshMode, SpotifyWebApi};
 use crate::SpotifyError;
 
 const HOME_FEED_CACHE_KEY: &str = "spotify:home_feed";
@@ -144,8 +144,6 @@ impl SpotifyClient {
             ));
         }
         let pkce = PkceChallenge::generate()?;
-        // A new login supersedes any remembered sign-out.
-        let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
         auth::save_pending_pkce(&self.data_dir, &pkce)?;
         let url = authorize_url(&self.oauth_config(), &pkce);
         *self.lock(&self.pkce) = Some(pkce);
@@ -190,8 +188,14 @@ impl SpotifyClient {
     pub fn restore_persisted_session(&mut self) -> Result<bool, SpotifyError> {
         if logout_pending(&self.data_dir) {
             // The user signed out but deletion failed: retry the cleanup and
-            // never restore the grant in the meantime.
-            if delete_credentials(&self.data_dir).is_ok() {
+            // never restore the grant in the meantime. A login in progress
+            // owns the PKCE file, so it is left alone.
+            let login_in_progress = self.lock(&self.pkce).is_some()
+                || auth::load_pending_pkce(&self.data_dir)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if !login_in_progress && delete_credentials(&self.data_dir).is_ok() {
                 let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
             }
             return Ok(false);
@@ -466,7 +470,10 @@ impl SpotifyClient {
             .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
         Ok(
             SpotifyWebApi::new(self.http.clone(), Arc::clone(&self.cache), token)
-                .with_base_url(api_base),
+                .with_base_url(api_base)
+                // A detached background refresh would outlive a logout and
+                // write the old account's data into the shared cache.
+                .with_refresh_mode(RefreshMode::Blocking),
         )
     }
 

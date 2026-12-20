@@ -12,15 +12,16 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 - **R-AUTH-4 `invalid_grant` is terminal.** Wipe the grant (tokens, profile, username, AP session, account-scoped cache, persisted files) and return the error once. Never retry it and never loop.
 - **R-AUTH-5 Serialize token refresh.** Concurrent callers must not rotate or erase each other's tokens; one refresh at a time behind a dedicated lock, re-reading state after acquiring it.
 - **R-AUTH-6 One authoritative login predicate.** `is_logged_in()` (derived from held tokens) is the source of truth. A boolean mirror may exist for UI, but no consumer may branch on it for security or data decisions.
-- **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B.
+- **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B. The cache retires its key namespace on clear, so a failed unlink still cannot resurrect old entries.
 - **R-AUTH-8 A cache never fails a login.** A corrupt cached profile is discarded, not propagated as a restore error; tokens and cached metadata must not end up in contradictory states.
 - **R-AUTH-9 Compare before committing a shared grant.** Several activity instances share the persisted tokens: before writing a refresh result or destroying a grant, re-check that memory and disk still hold the grant you started from; otherwise discard the result.
 - **R-AUTH-10 Identity follows the grant.** A new grant clears the previous profile, username, device session and cache; a cached profile is never paired with a different account's token.
+- **R-AUTH-11 No detached work outlives the session.** Web API refreshes run blocking on the caller's path; a spawned thread holding an old token and the shared cache is forbidden.
 - **R-SEC-1 One-shot secrets never survive a failed claim.** If a claimed credential cannot be deleted, wipe its contents and report the exact path. Never rename it back (that can clobber a newer credential) and never leave the secret at an untracked temp location.
 - **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync` the file, rename, then `fsync` the directory so the rename itself is durable.
 - **R-SEC-3 Redact secrets in `Debug`.** Every type carrying a token, verifier or code implements `Debug` by hand with `[REDACTED]`.
 - **R-SEC-4 Never log redirect URIs or token payloads.** They carry codes, states and credentials; log only a classification ("received spotifast://callback intent").
-- **R-SEC-5 A sign-out is a durable decision.** When credential deletion fails, record it on disk and refuse to restore the grant on the next start or resume until a new login begins.
+- **R-SEC-5 A sign-out is a durable decision.** When credential deletion fails, record it on disk and refuse to restore the grant on the next start or resume; clear the record only after successful cleanup or a new grant.
 
 ## Storage
 
@@ -31,7 +32,7 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 - **R-UI-1 Never render raw callback or error-response text.** Map OAuth errors and HTTP error bodies to fixed messages; `error_description` and token responses can carry attacker-chosen content. Typed Spotify content (track titles, playlist names) parsed into model fields is legitimate UI content.
 - **R-UI-2 Persist settings on focus loss, not per keystroke.** An `fsync` per character blocks the event loop.
 - **R-UI-3 Demo mode off means no demo anywhere.** Stop demo playback, clear `now_playing`, hide demo lists; the DEMO badge and the content must always agree. Demo and account content never share a list: switch mode by reloading the matching source, never by relabelling the old data.
-- **R-UI-4 No blocking network I/O on the event loop** once a worker exists. Until then, any blocking call on the UI thread must be named and justified in the PR.
+- **R-UI-4 No blocking network I/O on the event loop** once a worker exists, and never load content the current screen does not display. Until a worker exists, any blocking call on the UI thread must be named and justified in the PR.
 - **R-UI-5 Account state is never contradictory or stuck.** A pending login resolves to logged-in or an error on resume; a restored token is never paired with an auth-error status; a saved grant with an unverified profile is reported as connected-with-warning, not as a failed login.
 - **R-UI-6 Guard actions, not just redraws.** A mode change must also block already-laid-out tap actions (for example demo playback after demo mode is disabled), not only the next frame's rendering.
 
