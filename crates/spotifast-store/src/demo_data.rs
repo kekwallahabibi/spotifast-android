@@ -148,7 +148,8 @@ const TITLE_B: &[&str] = &[
 ];
 
 fn generated_track(rng: &mut Rng, index: usize) -> Track {
-    let artist = *rng.pick(ARTISTS);
+    let artist_index = rng.below(ARTISTS.len() as u32) as usize;
+    let artist = ARTISTS[artist_index];
     let album = *rng.pick(ALBUMS);
     let title = format!("{} {}", rng.pick(TITLE_A), rng.pick(TITLE_B));
     Track {
@@ -158,13 +159,7 @@ fn generated_track(rng: &mut Rng, index: usize) -> Track {
         artist: artist.to_string(),
         album: album.to_string(),
         album_id: format!("alb{:04}", index % ALBUMS.len()),
-        artist_id: format!(
-            "demo-artist-{:02}",
-            ARTISTS
-                .iter()
-                .position(|candidate| *candidate == artist)
-                .unwrap_or(0)
-        ),
+        artist_id: format!("demo-artist-{artist_index:02}"),
         duration_ms: 48_000 + rng.below(240_000),
         artwork_url: None,
         liked: index.is_multiple_of(3),
