@@ -54,12 +54,18 @@ impl WorkError {
                 false,
             ),
             SpotifyError::Net(_) => ("Network unavailable".to_string(), false),
-            SpotifyError::Api { status: 403, .. } => (
+            SpotifyError::Api {
+                status: 403,
+                message,
+            } if message.to_ascii_lowercase().contains("scope") => {
                 // A grant saved before a scope was added cannot be widened by
-                // a refresh: only a new login grants it.
-                "Missing Spotify permission. Sign in again.".to_string(),
-                false,
-            ),
+                // a refresh: only a new login grants it. Other 403s (a
+                // disallowed action) stay generic.
+                (
+                    "Missing Spotify permission. Sign in again.".to_string(),
+                    false,
+                )
+            }
             SpotifyError::Api { .. } => ("Spotify API request failed".to_string(), false),
             SpotifyError::Codec(_) | SpotifyError::Protocol(_) | SpotifyError::Crypto(_) => {
                 ("Unexpected response from Spotify".to_string(), false)
@@ -473,10 +479,11 @@ fn fetch_artwork(client: &SpotifyClient, url: &str) -> Result<RgbaImage, WorkErr
     let bytes = client
         .fetch_artwork_live(url)
         .map_err(|err| WorkError::from_spotify(&err))?;
-    if let Some((width, height)) = image_dimensions(&bytes) {
-        if u64::from(width) * u64::from(height) > MAX_ARTWORK_PIXELS {
-            return Err(WorkError::artwork());
-        }
+    // Fail closed: an image whose header cannot be sized is not decoded, so
+    // the pixel budget always holds.
+    let (width, height) = image_dimensions(&bytes).ok_or_else(WorkError::artwork)?;
+    if u64::from(width) * u64::from(height) > MAX_ARTWORK_PIXELS {
+        return Err(WorkError::artwork());
     }
     let image = decode_auto(&bytes).map_err(|_| WorkError::artwork())?;
     Ok(resize_bilinear(

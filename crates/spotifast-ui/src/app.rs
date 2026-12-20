@@ -75,6 +75,8 @@ pub enum Screen {
     Settings,
     AlbumDetail(String),
     ArtistDetail(String),
+    /// Picker for "add to playlist": the chosen row receives `track_uri`.
+    AddToPlaylist(String),
 }
 
 impl Screen {
@@ -95,12 +97,13 @@ impl Screen {
             Screen::Settings => 5,
             Screen::AlbumDetail(_) => 6,
             Screen::ArtistDetail(_) => 7,
+            Screen::AddToPlaylist(_) => 8,
         }
     }
 }
 
 /// One scroll slot per [`Screen`] variant.
-const SCROLL_SLOTS: usize = 8;
+const SCROLL_SLOTS: usize = 9;
 
 /// Selected filter of the live Library tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,11 +291,13 @@ enum TapAction {
     LiveLike(LiveSource, usize),
     /// Creates a playlist on the signed-in account.
     NewPlaylist,
-    /// Appends a track URI to a playlist.
+    /// Appends a track URI to a playlist (picker row).
     AddTrackToPlaylist {
         playlist_id: String,
         track_uri: String,
     },
+    /// Opens the playlist picker for a track URI.
+    ChoosePlaylistFor(String),
     /// Switches the live Library filter.
     LibraryFilter(LibraryFilter),
 }
@@ -1554,7 +1559,7 @@ impl SpotifastApp {
                 self.live_artist_detail = None;
                 self.worker.request(gen, WorkKind::LoadArtist(artist_id))
             }
-            Screen::Search | Screen::NowPlaying | Screen::Settings => {}
+            Screen::Search | Screen::NowPlaying | Screen::Settings | Screen::AddToPlaylist(_) => {}
         }
     }
 
@@ -1738,6 +1743,7 @@ impl SpotifastApp {
             5 => SETTINGS_CONTENT_H,
             6 => self.album_detail_height(),
             7 => self.artist_detail_height(),
+            8 => self.add_to_playlist_height(),
             _ => 0.0,
         };
         (content - viewport).max(0.0)
@@ -1835,6 +1841,10 @@ impl SpotifastApp {
             .as_ref()
             .map_or(0, |detail| detail.albums.len());
         12.0 + 116.0 + 26.0 + albums as f32 * ROW_H + 20.0
+    }
+
+    fn add_to_playlist_height(&self) -> f32 {
+        38.0 + self.live_playlists.len() as f32 * ROW_H + 20.0
     }
 
     // -- input resolution --------------------------------------------------
@@ -2061,6 +2071,18 @@ impl SpotifastApp {
                         track_uri,
                     },
                 );
+                // Back to the screen that opened the picker (its data is
+                // still loaded; requesting it again would refetch).
+                if let Some(previous) = self.history.pop() {
+                    self.screen = previous;
+                }
+            }
+            TapAction::ChoosePlaylistFor(track_uri) => {
+                if self.live_playlists.is_empty() {
+                    self.live_status = Some("No playlist yet. Create one first.".to_string());
+                } else {
+                    self.set_screen(Screen::AddToPlaylist(track_uri));
+                }
             }
             TapAction::LibraryFilter(filter) => self.library_filter = filter,
         }
@@ -2260,6 +2282,7 @@ impl SpotifastApp {
             Screen::Settings => self.draw_settings(),
             Screen::AlbumDetail(album_id) => self.draw_album_detail(&album_id),
             Screen::ArtistDetail(artist_id) => self.draw_artist_detail(&artist_id),
+            Screen::AddToPlaylist(track_uri) => self.draw_add_to_playlist(&track_uri),
         }
         // Chrome draws unclipped (new append-only clip = full viewport).
         let full = self.full_rect();
@@ -2351,6 +2374,7 @@ impl SpotifastApp {
             Screen::Settings => "Settings".to_string(),
             Screen::AlbumDetail(_) => "Album".to_string(),
             Screen::ArtistDetail(_) => "Artist".to_string(),
+            Screen::AddToPlaylist(_) => "Add to playlist".to_string(),
         };
         let title_x = if back { 48.0 } else { PAD };
         self.text_bold(title_x, 18.0, &title, 1.9, COLOR_TEXT);
@@ -3670,12 +3694,9 @@ impl SpotifastApp {
                 actions = actions.with_artist(artist);
             }
             if !track.uri.is_empty() {
-                if let Some(playlist_id) = self.live_playlists.first().map(|pl| pl.id.clone()) {
-                    actions = actions.with_add(TapAction::AddTrackToPlaylist {
-                        playlist_id,
-                        track_uri: track.uri.clone(),
-                    });
-                }
+                // The picker chooses the target playlist: never write to an
+                // arbitrary one the user cannot see.
+                actions = actions.with_add(TapAction::ChoosePlaylistFor(track.uri.clone()));
             }
             self.song_row(&track, Some(index), row_y, actions);
             self.visible_rows += 1;
@@ -3779,6 +3800,70 @@ impl SpotifastApp {
                 row.w - 60.0,
             );
             self.tap(row, TapAction::OpenAlbum(id));
+            self.visible_rows += 1;
+        }
+    }
+
+    /// Playlist picker for "add to playlist": every row names its target.
+    fn draw_add_to_playlist(&mut self, track_uri: &str) {
+        let content = self.content_rect();
+        let offset = self.scroll[8].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let mut y = content.y + 8.0 - offset;
+        self.text(x, y, "Choose where the track goes", 1.1, COLOR_TEXT_DIM);
+        y += 30.0;
+        if self.live_playlists.is_empty() {
+            self.text(
+                x,
+                y,
+                "No playlist available. Create one in Library.",
+                1.1,
+                COLOR_TEXT_DIM,
+            );
+            return;
+        }
+        for index in 0..self.live_playlists.len() {
+            let row_y = y + index as f32 * ROW_H;
+            if row_y + ROW_H < content.y || row_y > content.bottom() {
+                continue;
+            }
+            let Some((id, name, owner, count)) = self.live_playlists.get(index).map(|playlist| {
+                (
+                    playlist.id.clone(),
+                    playlist.name.clone(),
+                    playlist.owner.clone(),
+                    playlist.track_count,
+                )
+            }) else {
+                continue;
+            };
+            let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+            self.rect(row, COLOR_CARD, 8.0);
+            self.text_max_bold(
+                row.x + 12.0,
+                row.y + 9.0,
+                &name,
+                1.3,
+                COLOR_TEXT,
+                row.w - 24.0,
+            );
+            let meta = format!("{owner} · {count} songs");
+            self.text_max(
+                row.x + 12.0,
+                row.y + 28.0,
+                &meta,
+                1.0,
+                COLOR_TEXT_DIM,
+                row.w - 24.0,
+            );
+            self.tap(
+                row,
+                TapAction::AddTrackToPlaylist {
+                    playlist_id: id,
+                    track_uri: track_uri.to_string(),
+                },
+            );
             self.visible_rows += 1;
         }
     }
@@ -5448,11 +5533,23 @@ mod tests {
         assert_eq!(app.library_filter, LibraryFilter::Playlists);
         assert_eq!(app.live_status.as_deref(), Some("Playlist created"));
 
-        // Album track -> add to the first playlist.
+        // Album track -> the picker names the target playlist.
         app.set_screen(Screen::AlbumDetail("album-1".into()));
         pump_until(&mut app, "album", |app| app.live_album_detail.is_some());
         let _ = app.tick_and_build_frame(0.016);
-        let (playlist_id, track_uri, button) = app
+        let (track_uri, button) = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::ChoosePlaylistFor(track_uri) => Some((track_uri.clone(), target.rect)),
+                _ => None,
+            })
+            .expect("save-to-playlist button");
+        assert_eq!(track_uri, "spotify:track:t1");
+        tap_rect(&mut app, button);
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(matches!(app.screen, Screen::AddToPlaylist(_)));
+        let (playlist_id, picked_uri, row) = app
             .tap_targets
             .iter()
             .find_map(|target| match &target.action {
@@ -5462,14 +5559,16 @@ mod tests {
                 } => Some((playlist_id.clone(), track_uri.clone(), target.rect)),
                 _ => None,
             })
-            .expect("save-to-playlist button");
+            .expect("playlist picker row");
         assert_eq!(playlist_id, "p1");
-        assert_eq!(track_uri, "spotify:track:t1");
-        tap_rect(&mut app, button);
+        assert_eq!(picked_uri, track_uri);
+        tap_rect(&mut app, row);
         pump_until(&mut app, "track added", |app| {
             app.live_status.as_deref() == Some("Added to playlist")
         });
         assert_eq!(server.request_count("POST /v1/playlists/p1/tracks"), 1);
+        // The picker returns to the album it was opened from.
+        assert!(matches!(app.screen, Screen::AlbumDetail(_)));
     }
 
     #[test]
