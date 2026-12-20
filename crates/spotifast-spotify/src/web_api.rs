@@ -40,9 +40,13 @@ pub type RateLimitUntil = Arc<Mutex<Option<u64>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RefreshMode {
     /// Return the stale value now and refresh in a background thread.
-    #[default]
+    ///
+    /// Explicit opt-in only: a detached thread holds the access token and the
+    /// shared cache, which R-AUTH-11 forbids for an app session. The UI uses
+    /// its joined data worker instead and the client forces [`Self::Blocking`].
     Background,
     /// Refresh synchronously before returning.
+    #[default]
     Blocking,
 }
 
@@ -50,6 +54,10 @@ pub enum RefreshMode {
 pub struct SpotifyWebApi {
     http: HttpClient,
     cache: Arc<TieredCache>,
+    /// Account namespace captured when this client (and its bearer) was
+    /// created. Every write is pinned to it, so a subrequest that runs after
+    /// a logout can never store the old account's data in the new namespace.
+    namespace: String,
     access_token: String,
     base_url: String,
     fresh_ttl_secs: u64,
@@ -61,9 +69,11 @@ pub struct SpotifyWebApi {
 impl SpotifyWebApi {
     /// Creates an API client for the production endpoint.
     pub fn new(http: HttpClient, cache: Arc<TieredCache>, access_token: impl Into<String>) -> Self {
+        let namespace = cache.namespace();
         Self {
             http,
             cache,
+            namespace,
             access_token: access_token.into(),
             base_url: SPOTIFY_API_BASE.to_string(),
             fresh_ttl_secs: DEFAULT_FRESH_TTL_SECS,
@@ -144,10 +154,18 @@ impl SpotifyWebApi {
         let quota_exceeded = json::parse(&text)
             .map(|value| reports_quota_exceeded(&value))
             .unwrap_or(false);
+        // A valid server interval is kept in full; bounded defaults apply only
+        // when the header is absent (QUOTA_EXCEEDED needs a redesign anyway).
         let cooldown = retry_after_secs
             .unwrap_or(if quota_exceeded { 60 } else { 5 })
-            .clamp(1, 3600);
-        *self.rate_limit() = Some(unix_now().saturating_add(cooldown));
+            .max(1);
+        let until = unix_now().saturating_add(cooldown);
+        {
+            let mut guard = self.rate_limit();
+            // Responses can arrive out of order: never shorten an active
+            // cooldown that another 429 already set longer.
+            *guard = Some(guard.map_or(until, |current| current.max(until)));
+        }
         SpotifyError::RateLimited {
             retry_after_secs,
             quota_exceeded,
@@ -164,7 +182,9 @@ impl SpotifyWebApi {
         let url = format!("{}{}", self.base_url, path);
         let mut request = HttpRequest::new(method, url)
             .header("Authorization", format!("Bearer {}", self.access_token))
-            .header("Accept", "application/json");
+            .header("Accept", "application/json")
+            // A token-bearing request is never redirected to cleartext.
+            .https_only_redirects(!self.is_loopback_origin());
         if let Some(body) = body {
             request = request
                 .header("Content-Type", "application/json")
@@ -182,21 +202,35 @@ impl SpotifyWebApi {
     }
 
     fn fetch_and_store(&self, path: &str) -> Result<JsonValue, SpotifyError> {
-        // Pin the account namespace before the request: a logout or account
-        // switch while it is in flight must drop the write, never store A's
-        // response under B (R-AUTH-7).
-        let namespace = self.cache.namespace();
+        // Capture the invalidation generation before the request: a mutation
+        // while it is in flight must drop the write (the response may predate
+        // it). The namespace is fixed at client creation and pins every write
+        // to the account that owns the bearer (R-AUTH-7).
+        let generation = self.cache.invalidation_generation();
+        self.fetch_and_store_checked(path, generation)
+    }
+
+    fn fetch_and_store_checked(
+        &self,
+        path: &str,
+        generation: u64,
+    ) -> Result<JsonValue, SpotifyError> {
         let response = self.send(Method::Get, path, None)?;
         let text = String::from_utf8_lossy(&response.body).into_owned();
         let value = json::parse(&text)?;
+        if self.cache.invalidation_generation() != generation {
+            // A mutation invalidated this resource while the request ran: the
+            // response may predate it, so it is returned but not cached.
+            return Ok(value);
+        }
         self.cache.insert_if_namespace(
-            &namespace,
+            &self.namespace,
             format!("webapi:fresh:{path}"),
             text.clone().into_bytes(),
             self.fresh_ttl_secs,
         );
         self.cache.insert_if_namespace(
-            &namespace,
+            &self.namespace,
             format!("webapi:stale:{path}"),
             text.into_bytes(),
             self.stale_ttl_secs,
@@ -207,16 +241,19 @@ impl SpotifyWebApi {
     fn spawn_refresh(&self, path: &str) {
         let http = self.http.clone();
         let cache = Arc::clone(&self.cache);
+        let namespace = self.namespace.clone();
         let access_token = self.access_token.clone();
         let base_url = self.base_url.clone();
         let fresh_ttl_secs = self.fresh_ttl_secs;
         let stale_ttl_secs = self.stale_ttl_secs;
         let rate_limit_until = Arc::clone(&self.rate_limit_until);
+        let generation = self.cache.invalidation_generation();
         let path = path.to_string();
         std::thread::spawn(move || {
             let api = SpotifyWebApi {
                 http,
                 cache,
+                namespace,
                 access_token,
                 base_url,
                 fresh_ttl_secs,
@@ -224,7 +261,9 @@ impl SpotifyWebApi {
                 refresh_mode: RefreshMode::Blocking,
                 rate_limit_until,
             };
-            let _ = api.fetch_and_store(&path);
+            // The generation is the one captured when the refresh was queued,
+            // not when this thread happens to start.
+            let _ = api.fetch_and_store_checked(&path, generation);
         });
     }
 
@@ -390,6 +429,7 @@ impl SpotifyWebApi {
         let value = self.cached_json(&path)?;
         let mut album = parse_album(&value).ok_or_else(|| missing_id("album"))?;
         album.tracks = parse_album_tracks(&value);
+        inherit_album_metadata(&mut album);
         Ok(album)
     }
 
@@ -524,6 +564,8 @@ impl SpotifyWebApi {
             "/playlists/{}/tracks",
             percent_encode(playlist_id)
         ));
+        // The playlist list caches `tracks.total`: refresh it too.
+        self.invalidate_cached("/me/playlists");
         Ok(())
     }
 
@@ -603,7 +645,6 @@ impl SpotifyWebApi {
             return Ok(bytes);
         }
         self.check_rate_limit()?;
-        let namespace = self.cache.namespace();
         let request = HttpRequest::new(Method::Get, url)
             // The transport enforces the cap while reading: an oversized
             // image fails instead of being buffered in full (Rule 5).
@@ -629,7 +670,7 @@ impl SpotifyWebApi {
         }
         if !response.body.is_empty() {
             self.cache.insert_if_namespace(
-                &namespace,
+                &self.namespace,
                 cache_key,
                 response.body.clone(),
                 ARTWORK_TTL_SECS,
@@ -862,7 +903,26 @@ fn parse_album(value: &JsonValue) -> Option<Album> {
 fn parse_album_with_tracks(value: &JsonValue) -> Option<Album> {
     let mut album = parse_album(value)?;
     album.tracks = parse_album_tracks(value);
+    inherit_album_metadata(&mut album);
     Some(album)
+}
+
+/// Copies the parent album's identity onto its embedded simplified tracks.
+///
+/// `tracks.items` carry no nested `album` object, so without this every album
+/// row would lose its album id and artwork and render a placeholder.
+fn inherit_album_metadata(album: &mut Album) {
+    for track in &mut album.tracks {
+        if track.album.is_empty() {
+            track.album = album.name.clone();
+        }
+        if track.album_id.is_empty() {
+            track.album_id = album.id.clone();
+        }
+        if track.artwork_url.is_none() {
+            track.artwork_url = album.artwork_url.clone();
+        }
+    }
 }
 
 fn parse_artist(value: &JsonValue) -> Option<Artist> {
@@ -1037,8 +1097,11 @@ mod tests {
             br#"{"items":[{"track":{"id":"t","name":"Stale"}}]}"#.to_vec(),
             3600,
         );
-        let api =
-            SpotifyWebApi::new(HttpClient::new(), shared, "token").with_base_url(server.url("/v1"));
+        let api = SpotifyWebApi::new(HttpClient::new(), shared, "token")
+            .with_base_url(server.url("/v1"))
+            // Detached refresh is an explicit opt-in now; the app uses its
+            // joined worker and the client forces Blocking.
+            .with_refresh_mode(RefreshMode::Background);
         let tracks = api.get_saved_tracks(10, 0).unwrap();
         assert_eq!(tracks[0].title, "Stale");
         // The background refresh eventually reaches the server.
@@ -1354,7 +1417,13 @@ mod tests {
         let album = api.get_album("good").unwrap();
         assert_eq!(album.id, "good");
         assert_eq!(album.tracks.len(), 1);
-        assert_eq!(album.tracks[0].album_id, ""); // album tracks carry no album object
+        // Embedded tracks inherit the parent album's identity and artwork.
+        assert_eq!(album.tracks[0].album_id, "good");
+        assert_eq!(album.tracks[0].album, "Album");
+        assert_eq!(
+            album.tracks[0].artwork_url.as_deref(),
+            Some("https://img/a.jpg")
+        );
         assert_eq!(album.artwork_url.as_deref(), Some("https://img/a.jpg"));
         assert!(matches!(
             api.get_album("bad").unwrap_err(),

@@ -60,6 +60,10 @@ pub struct SpotifyClient {
     country_code: Mutex<Option<String>>,
     /// Shared Web API `429` cooldown across every client built from this one.
     rate_limit_until: RateLimitUntil,
+    /// Serializes grant transitions (logout/account clear) with commits that
+    /// write account-scoped identity (profile recovery), so a logout cannot
+    /// land between a "grant unchanged" check and its write.
+    session_lock: Mutex<()>,
     /// Token endpoint (production unless overridden for loopback tests).
     token_url: String,
     /// Web API origin (production unless overridden for loopback tests).
@@ -93,6 +97,7 @@ impl SpotifyClient {
             username: Mutex::new(None),
             country_code: Mutex::new(None),
             rate_limit_until: Arc::new(Mutex::new(None)),
+            session_lock: Mutex::new(()),
             token_url: SPOTIFY_TOKEN_URL.to_string(),
             api_base: SPOTIFY_API_BASE.to_string(),
         }
@@ -111,11 +116,6 @@ impl SpotifyClient {
         self.token_url = token_url.into();
         self.api_base = api_base.into();
         self
-    }
-
-    /// Web API origin this client talks to.
-    pub fn api_base_url(&self) -> String {
-        self.api_base.clone()
     }
 
     /// Snapshot of the persisted settings.
@@ -308,6 +308,9 @@ impl SpotifyClient {
 
     /// Drops the in-memory account state (the persisted files stay).
     fn clear_account_state(&self) {
+        // Serialized with commits that write account-scoped identity, so one
+        // cannot recreate what this just cleared.
+        let _session = self.lock(&self.session_lock);
         *self.lock(&self.tokens) = None;
         *self.lock(&self.profile) = None;
         *self.lock(&self.username) = None;
@@ -492,6 +495,11 @@ impl SpotifyClient {
         let config = self.oauth_config();
         match auth::refresh_token_at(&self.http, token_url, &config, &refresh) {
             Ok(refreshed) => {
+                // Serialize the commit with a sign-out: `clear_account_state`
+                // takes the same lock, so a completed logout can never be
+                // reversed by this install (and the event thread never waits
+                // on the token HTTP call, which holds only `refresh_lock`).
+                let _session = self.lock(&self.session_lock);
                 // Several activities can share the persisted grant: if any of
                 // them already moved on, this result is stale and must not be
                 // written back.
@@ -518,6 +526,7 @@ impl SpotifyClient {
                 Ok(true)
             }
             Err(SpotifyError::InvalidGrant(message)) => {
+                let _session = self.lock(&self.session_lock);
                 // Only a grant that is still the current one may be destroyed.
                 let memory_current = self
                     .tokens()
@@ -581,6 +590,18 @@ impl SpotifyClient {
             .as_ref()
             .map(|tokens| tokens.access_token.clone())
             .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
+        self.web_api_with_token(api_base, &token)
+    }
+
+    /// Builds an API client around one explicit bearer token.
+    ///
+    /// The cache namespace is captured here, together with the bearer, so
+    /// every subrequest of this client is pinned to the same account session.
+    fn web_api_with_token(
+        &self,
+        api_base: &str,
+        token: &str,
+    ) -> Result<SpotifyWebApi, SpotifyError> {
         Ok(
             SpotifyWebApi::new(self.http.clone(), Arc::clone(&self.cache), token)
                 .with_base_url(api_base)
@@ -703,7 +724,7 @@ impl SpotifyClient {
     }
 
     /// Cache-backed artwork fetch behind [`SpotifyClient::fetch_artwork_live`].
-    pub fn fetch_artwork_bytes(&self, url: &str) -> Result<Vec<u8>, SpotifyError> {
+    fn fetch_artwork_bytes(&self, url: &str) -> Result<Vec<u8>, SpotifyError> {
         self.web_api()?.fetch_artwork(url)
     }
 
@@ -721,14 +742,30 @@ impl SpotifyClient {
         if !self.is_logged_in() {
             return Ok(None);
         }
-        let api = self.web_api()?;
-        let grant_before = self.tokens();
+        self.refresh_if_needed()?;
+        // One snapshot binds the bearer to the grant it is validated against:
+        // reading the grant afterwards could describe a later account.
+        let grant_before = self
+            .tokens()
+            .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
+        let api = self.web_api_with_token(&self.api_base, &grant_before.access_token)?;
         let profile = api.get_current_user()?;
-        let grant_unchanged = match (grant_before, self.tokens()) {
-            (Some(before), Some(after)) => same_grant(&before, &after),
-            _ => false,
+        // The commit is serialized with logout/account clearing: the checks
+        // and the write below cannot be split by a sign-out in between.
+        let _session = self.lock(&self.session_lock);
+        let memory_owned = self
+            .tokens()
+            .as_ref()
+            .is_some_and(|now| same_grant(now, &grant_before));
+        // Another activity can replace the disk grant without touching this
+        // instance's memory, so the persisted identity is checked too. An
+        // unpersisted grant exists only in memory: nothing on disk to compare.
+        let disk_owned = match auth::load_tokens(&self.data_dir) {
+            Ok(Some(disk)) => same_grant(&disk, &grant_before),
+            Ok(None) => true,
+            Err(_) => false,
         };
-        if !grant_unchanged || logout_pending(&self.data_dir) {
+        if !memory_owned || !disk_owned || logout_pending(&self.data_dir) {
             return Ok(None);
         }
         // Disk first: memory and the persisted copy never disagree.
@@ -1415,7 +1452,6 @@ mod tests {
             },
         )
         .with_endpoints(server.url("/api/token"), server.url("/v1"));
-        assert_eq!(client.api_base_url(), server.url("/v1"));
 
         client.try_begin_oauth_url().expect("configured client id");
         let state = client.pending_pkce().expect("pending pkce").state;
