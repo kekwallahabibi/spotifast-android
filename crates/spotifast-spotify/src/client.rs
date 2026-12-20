@@ -21,7 +21,9 @@ use crate::auth::{
     DEFAULT_SCOPES, SPOTIFY_TOKEN_URL,
 };
 use crate::cdn::CdnChunkFetcher;
-use crate::web_api::{RateLimitUntil, RefreshMode, SpotifyWebApi, SPOTIFY_API_BASE};
+use crate::web_api::{
+    RateLimitState, RateLimitUntil, RefreshMode, SpotifyWebApi, SPOTIFY_API_BASE,
+};
 use crate::SpotifyError;
 
 /// File name of the cached [`UserProfile`] inside the data directory.
@@ -96,7 +98,7 @@ impl SpotifyClient {
             ap_session: Mutex::new(None),
             username: Mutex::new(None),
             country_code: Mutex::new(None),
-            rate_limit_until: Arc::new(Mutex::new(None)),
+            rate_limit_until: Arc::new(Mutex::new(RateLimitState::default())),
             session_lock: Mutex::new(()),
             token_url: SPOTIFY_TOKEN_URL.to_string(),
             api_base: SPOTIFY_API_BASE.to_string(),
@@ -193,6 +195,26 @@ impl SpotifyClient {
     /// True iff OAuth tokens are currently held: the authoritative check.
     pub fn is_logged_in(&self) -> bool {
         self.lock(&self.tokens).is_some()
+    }
+
+    /// Stable fingerprint of the held grant, for change detection.
+    ///
+    /// FNV-1a over the refresh token (or access token): it reveals nothing
+    /// about the secret but changes whenever the grant does, even when two
+    /// accounts both have no profile yet.
+    pub fn grant_fingerprint(&self) -> Option<u64> {
+        self.tokens().map(|tokens| {
+            let source = tokens
+                .refresh_token
+                .as_deref()
+                .unwrap_or(&tokens.access_token);
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for byte in source.bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        })
     }
 
     /// Cached profile of the signed-in account, if known.
@@ -322,7 +344,12 @@ impl SpotifyClient {
         *self.lock(&self.username) = None;
         *self.lock(&self.country_code) = None;
         *self.lock(&self.ap_session) = None;
-        *self.lock(&self.rate_limit_until) = None;
+        {
+            let mut cooldown = self.lock(&self.rate_limit_until);
+            cooldown.until = None;
+            // A handle from the retired session can no longer arm it.
+            cooldown.epoch += 1;
+        }
         self.cache.clear();
     }
 
@@ -564,7 +591,11 @@ impl SpotifyClient {
                 *self.lock(&self.ap_session) = None;
                 *self.lock(&self.username) = None;
                 *self.lock(&self.country_code) = None;
-                *self.lock(&self.rate_limit_until) = None;
+                {
+                    let mut cooldown = self.lock(&self.rate_limit_until);
+                    cooldown.until = None;
+                    cooldown.epoch += 1;
+                }
                 // Account-scoped responses must not outlive the grant.
                 self.cache.clear();
                 let cleanup = finish_logout(&self.data_dir);

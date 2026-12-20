@@ -1270,12 +1270,20 @@ impl SpotifastApp {
         }
     }
 
-    /// `(logged in, profile id)` used to detect an account switch on resume.
-    fn account_identity(&self) -> (bool, Option<String>) {
-        (
-            self.spotify.is_logged_in(),
-            self.spotify.profile().map(|profile| profile.id),
-        )
+    /// `(logged in, profile id, grant fingerprint)` used to detect an account
+    /// switch on resume. The fingerprint matters when two grants have no
+    /// profile yet: the profile id alone cannot tell them apart.
+    fn account_identity(&self) -> (bool, Option<String>, Option<u64>) {
+        let profile_id = self.spotify.profile().map(|profile| profile.id);
+        // The fingerprint is only a tie-breaker for two grants that both lack
+        // a profile; a token refresh also changes it, so it must not make a
+        // profiled session look switched.
+        let fingerprint = if profile_id.is_none() {
+            self.spotify.grant_fingerprint()
+        } else {
+            None
+        };
+        (self.spotify.is_logged_in(), profile_id, fingerprint)
     }
 
     // -- live data pipeline ------------------------------------------------

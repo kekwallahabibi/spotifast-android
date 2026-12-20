@@ -30,11 +30,22 @@ pub const MAX_ARTWORK_BYTES: usize = 4 * 1024 * 1024;
 /// Artwork is immutable in practice: cache it for a day.
 const ARTWORK_TTL_SECS: u64 = 24 * 60 * 60;
 
-/// Shared Web API cooldown: the Unix time until which no request is sent.
+/// Shared Web API cooldown state.
 ///
 /// One instance is shared by [`crate::SpotifyClient`] and every
-/// [`SpotifyWebApi`] it builds, so a `429` seen by one caller stops all of them.
-pub type RateLimitUntil = Arc<Mutex<Option<u64>>>;
+/// [`SpotifyWebApi`] it builds, so a `429` seen by one caller stops all of
+/// them. `epoch` is bumped when the account session is cleared: a handle
+/// created before the clear can no longer arm the successor's cooldown.
+#[derive(Debug, Default)]
+pub struct RateLimitState {
+    /// Unix time until which no request is sent.
+    pub until: Option<u64>,
+    /// Account-session epoch the cooldown belongs to.
+    pub epoch: u64,
+}
+
+/// Shared handle to the [`RateLimitState`].
+pub type RateLimitUntil = Arc<Mutex<RateLimitState>>;
 
 /// What to do when only a stale cache entry exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +75,8 @@ pub struct SpotifyWebApi {
     stale_ttl_secs: u64,
     refresh_mode: RefreshMode,
     rate_limit_until: RateLimitUntil,
+    /// Epoch of `rate_limit_until` when this handle was built.
+    rate_limit_epoch: u64,
 }
 
 impl SpotifyWebApi {
@@ -79,12 +92,17 @@ impl SpotifyWebApi {
             fresh_ttl_secs: DEFAULT_FRESH_TTL_SECS,
             stale_ttl_secs: DEFAULT_STALE_TTL_SECS,
             refresh_mode: RefreshMode::default(),
-            rate_limit_until: Arc::new(Mutex::new(None)),
+            rate_limit_until: Arc::new(Mutex::new(RateLimitState::default())),
+            rate_limit_epoch: 0,
         }
     }
 
     /// Shares a `429` cooldown with other API clients.
     pub fn with_rate_limiter(mut self, rate_limit_until: RateLimitUntil) -> Self {
+        self.rate_limit_epoch = rate_limit_until
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .epoch;
         self.rate_limit_until = rate_limit_until;
         self
     }
@@ -130,7 +148,7 @@ impl SpotifyWebApi {
 
     // -- transport ---------------------------------------------------------
 
-    fn rate_limit(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+    fn rate_limit(&self) -> std::sync::MutexGuard<'_, RateLimitState> {
         self.rate_limit_until
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -140,7 +158,7 @@ impl SpotifyWebApi {
     /// made, so callers cannot retry-storm the Web API (Rule 5).
     fn check_rate_limit(&self) -> Result<(), SpotifyError> {
         let now = unix_now();
-        if let Some(until) = *self.rate_limit() {
+        if let Some(until) = self.rate_limit().until {
             if now < until {
                 return Err(SpotifyError::RateLimited {
                     retry_after_secs: Some(until - now),
@@ -172,9 +190,12 @@ impl SpotifyWebApi {
         let until = unix_now().saturating_add(cooldown);
         {
             let mut guard = self.rate_limit();
-            // Responses can arrive out of order: never shorten an active
-            // cooldown that another 429 already set longer.
-            *guard = Some(guard.map_or(until, |current| current.max(until)));
+            // A handle from a retired account session must not re-arm the
+            // successor's cooldown; within one session, never shorten an
+            // active cooldown that another 429 already set longer.
+            if guard.epoch == self.rate_limit_epoch {
+                guard.until = Some(guard.until.map_or(until, |current| current.max(until)));
+            }
         }
         SpotifyError::RateLimited {
             retry_after_secs,
@@ -263,6 +284,7 @@ impl SpotifyWebApi {
         let fresh_ttl_secs = self.fresh_ttl_secs;
         let stale_ttl_secs = self.stale_ttl_secs;
         let rate_limit_until = Arc::clone(&self.rate_limit_until);
+        let rate_limit_epoch = self.rate_limit_epoch;
         let generation = self.cache.invalidation_generation();
         let path = path.to_string();
         std::thread::spawn(move || {
@@ -276,6 +298,7 @@ impl SpotifyWebApi {
                 stale_ttl_secs,
                 refresh_mode: RefreshMode::Blocking,
                 rate_limit_until,
+                rate_limit_epoch,
             };
             // The generation is the one captured when the refresh was queued,
             // not when this thread happens to start.
@@ -1029,7 +1052,10 @@ mod tests {
         let playlist = parse_playlist(&playlist).unwrap();
         assert_eq!(playlist.name, "Focus");
         assert_eq!(playlist.owner, "bob");
+        // `tracks.total` is the legacy count; `items.total` is the current one.
         assert_eq!(playlist.track_count, 42);
+        let current = json::parse(r#"{"id":"p2","name":"New","items":{"total":7}}"#).unwrap();
+        assert_eq!(parse_playlist(&current).unwrap().track_count, 7);
 
         let album = json::parse(
             r#"{"id":"a1","name":"Album","artists":[{"name":"A"}],"release_date":"1999-05-01","images":[{"url":"u"}]}"#,
@@ -1505,7 +1531,7 @@ mod tests {
                 (
                     201,
                     Vec::new(),
-                    br#"{"id":"p1","name":"New","description":"desc","tracks":{"total":0}}"#
+                    br#"{"id":"p1","name":"New","description":"desc","items":{"total":0}}"#
                         .to_vec(),
                 )
             } else {
@@ -1554,7 +1580,7 @@ mod tests {
                 (
                     200,
                     Vec::new(),
-                    br#"{"items":[{"track":{"id":"t1","name":"Song"}}]}"#.to_vec(),
+                    br#"{"items":[{"item":{"id":"t1","name":"Song"}}]}"#.to_vec(),
                 )
             }
         });
@@ -1766,7 +1792,7 @@ mod tests {
             )
         });
         let dir = TempDir::new("webapi-cooldown");
-        let limiter: RateLimitUntil = Arc::new(Mutex::new(None));
+        let limiter: RateLimitUntil = Arc::new(Mutex::new(RateLimitState::default()));
         let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
             .with_base_url(server.url("/v1"))
             .with_rate_limiter(Arc::clone(&limiter));
@@ -1779,7 +1805,7 @@ mod tests {
             }
         );
         assert_eq!(server.requests(), 1);
-        assert!(limiter.lock().unwrap().is_some());
+        assert!(limiter.lock().unwrap().until.is_some());
 
         // Another client sharing the limiter is blocked, without any network.
         let other = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
@@ -1806,7 +1832,7 @@ mod tests {
             )
         });
         let dir = TempDir::new("webapi-quota");
-        let limiter: RateLimitUntil = Arc::new(Mutex::new(None));
+        let limiter: RateLimitUntil = Arc::new(Mutex::new(RateLimitState::default()));
         let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
             .with_base_url(server.url("/v1"))
             .with_rate_limiter(Arc::clone(&limiter));
@@ -1817,7 +1843,34 @@ mod tests {
                 quota_exceeded: true
             }
         );
-        let until = limiter.lock().unwrap().expect("cooldown armed");
+        let until = limiter.lock().unwrap().until.expect("cooldown armed");
         assert!(until > unix_now() + 50, "quota default is one minute");
+    }
+
+    #[test]
+    fn a_retired_session_handle_cannot_rearm_the_cooldown() {
+        let server = TestHttpServer::spawn(move |_head| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "30".to_string())],
+                br#"{"error":{"status":429}}"#.to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-retired-cooldown");
+        let limiter: RateLimitUntil = Arc::new(Mutex::new(RateLimitState::default()));
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"))
+            .with_rate_limiter(Arc::clone(&limiter));
+        // Account clear bumps the epoch (as SpotifyClient does on logout).
+        limiter.lock().unwrap().epoch += 1;
+
+        assert!(matches!(
+            api.get_user_playlists(10, 0).unwrap_err(),
+            SpotifyError::RateLimited { .. }
+        ));
+        assert!(
+            limiter.lock().unwrap().until.is_none(),
+            "a handle from the retired session must not arm the successor's cooldown"
+        );
     }
 }
