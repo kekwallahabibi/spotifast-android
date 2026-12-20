@@ -698,6 +698,9 @@ struct RemoteControlState {
     /// A command landed while a state load was in flight: reload afterwards,
     /// because that answer may predate the command.
     reload_pending: bool,
+    /// The notice this screen put in `live_status`, so a recovered poll can
+    /// clear it without touching unrelated feedback.
+    owned_notice: Option<String>,
 }
 
 impl Default for RemoteControlState {
@@ -717,6 +720,7 @@ impl Default for RemoteControlState {
             devices_loaded: false,
             devices_error: false,
             reload_pending: false,
+            owned_notice: None,
         }
     }
 }
@@ -1688,6 +1692,9 @@ impl SpotifastApp {
                     true
                 }
                 Err(err) => {
+                    // A rejected command must not leave its optimistic
+                    // value on screen until the next poll.
+                    self.reconcile_remote_controls();
                     self.note_remote_error(&err);
                     self.report_work_error(err);
                     false
@@ -1771,6 +1778,8 @@ impl SpotifastApp {
         // Devices, active device and remote track are account-scoped too
         // (R-AUTH-7): a new session never inherits the old account's targets.
         self.clear_remote_control();
+        // The laid-out controls belong to the previous session or mode.
+        self.tap_targets.clear();
     }
 
     /// Queues `kind` for the worker; reports a dead worker instead of
@@ -2102,8 +2111,10 @@ impl SpotifastApp {
             };
             let wants_devices = !state.devices_in_flight;
             let wants_state = !state.state_in_flight;
-            state.devices_in_flight = wants_devices;
-            state.state_in_flight = wants_state;
+            // OR, never assign: a false `wants_*` means "already outstanding",
+            // and clearing that flag would let a second request stack.
+            state.devices_in_flight |= wants_devices;
+            state.state_in_flight |= wants_state;
             if wants_devices {
                 // A retry is in flight: show loading, not the old error.
                 state.devices_error = false;
@@ -2133,7 +2144,20 @@ impl SpotifastApp {
         if self.remote().is_none() || !self.spotify.is_logged_in() {
             return false;
         }
+        if !self.playback_scopes_granted() {
+            // A saved grant from before P2 cannot be widened by a refresh:
+            // only a new login grants the playback scopes.
+            self.live_status = Some("Sign in again to grant Spotify playback control".to_string());
+            self.dirty = true;
+            return false;
+        }
         self.request_work(kind)
+    }
+
+    /// Whether the held grant carries both playback scopes.
+    fn playback_scopes_granted(&self) -> bool {
+        self.spotify.has_scope("user-read-playback-state")
+            && self.spotify.has_scope("user-modify-playback-state")
     }
 
     /// Gentle 4 s playback-state poll while Now Playing is visible.
@@ -2207,27 +2231,66 @@ impl SpotifastApp {
         }
     }
 
-    /// Installs a new `GET /me/player` answer and restarts interpolation.
-    fn apply_remote_playback(&mut self, playback: Option<RemotePlaybackState>) {
+    /// Restores the last confirmed device values after a rejected command.
+    ///
+    /// Shuffle, repeat, volume and seek are drawn optimistically; reverting
+    /// to the last `GET /me/player` answer keeps all four consistent without
+    /// tracking one undo record per control.
+    fn reconcile_remote_controls(&mut self) {
         let Some(state) = self.remote_mut() else {
             return;
         };
-        state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
+        let Some(playback) = &state.playback else {
+            return;
+        };
+        state.shuffle = playback.shuffle;
+        state.repeat = playback.repeat;
+        if let Some(volume) = playback
+            .device
+            .as_ref()
+            .and_then(|device| device.volume_percent)
+        {
+            state.volume_percent = volume;
+        }
+        state.progress_base_ms = playback.progress_ms;
         state.progress_at = Some(Instant::now());
-        // A successful answer proves the cooldown passed.
-        state.rate_limited_until = None;
-        if let Some(playback) = &playback {
-            state.shuffle = playback.shuffle;
-            state.repeat = playback.repeat;
-            if let Some(volume) = playback
-                .device
-                .as_ref()
-                .and_then(|device| device.volume_percent)
-            {
-                state.volume_percent = volume;
+    }
+
+    /// Installs a new `GET /me/player` answer and restarts interpolation.
+    fn apply_remote_playback(&mut self, playback: Option<RemotePlaybackState>) {
+        let owned_notice = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
+            state.progress_at = Some(Instant::now());
+            // A successful answer proves the cooldown passed.
+            state.rate_limited_until = None;
+            let recovered = playback.is_some();
+            if let Some(playback) = &playback {
+                state.shuffle = playback.shuffle;
+                state.repeat = playback.repeat;
+                if let Some(volume) = playback
+                    .device
+                    .as_ref()
+                    .and_then(|device| device.volume_percent)
+                {
+                    state.volume_percent = volume;
+                }
+            }
+            state.playback = playback;
+            // The no-device notice is superseded once a device answers.
+            if recovered {
+                state.owned_notice.take()
+            } else {
+                None
+            }
+        };
+        if let Some(notice) = owned_notice {
+            if self.live_status.as_deref() == Some(notice.as_str()) {
+                self.live_status = None;
             }
         }
-        state.playback = playback;
     }
 
     /// Reacts to a failed remote request without rendering its raw text.
@@ -2236,13 +2299,16 @@ impl SpotifastApp {
             return;
         };
         if err.kind == WorkErrorKind::RateLimited {
-            // The shared cooldown refuses further calls; stop polling into it.
-            state.rate_limited_until = Some(Instant::now() + Duration::from_secs(5));
+            // The shared cooldown refuses further calls; stop polling for the
+            // server's interval (bounded) instead of retrying into it.
+            let wait = err.retry_after_secs.unwrap_or(5).min(300);
+            state.rate_limited_until = Some(Instant::now() + Duration::from_secs(wait));
         }
         if err.kind == WorkErrorKind::NoActiveDevice {
             state.playback = None;
             state.progress_base_ms = 0;
             state.progress_at = None;
+            state.owned_notice = Some(err.message.clone());
         }
     }
 
@@ -2391,7 +2457,8 @@ impl SpotifastApp {
             + 48.0 // volume
             + 34.0 // Connect devices header
             + devices * ROW_H
-            + if devices > 0.0 { 20.0 } else { 0.0 }
+            // The empty-state message is drawn 8 px below the header.
+            + if devices > 0.0 { 20.0 } else { 28.0 }
     }
 
     fn playlist_detail_height(&self) -> f32 {
@@ -2625,6 +2692,8 @@ impl SpotifastApp {
                 // belongs to the previous mode (R-UI-3, R-UI-6).
                 self.bump_session_gen();
                 self.clear_live_data();
+                // Controls laid out for the old mode must not act now (R-UI-6).
+                self.tap_targets.clear();
                 if demo {
                     self.enter_demo_playback();
                 } else {
@@ -2664,14 +2733,17 @@ impl SpotifastApp {
             }
             TapAction::ToggleRepeat => {
                 let remote = self.remote_mut().map(|state| {
-                    state.repeat = state.repeat.toggled();
-                    state.repeat
+                    let previous = state.repeat;
+                    state.repeat = previous.toggled();
+                    (previous, state.repeat)
                 });
                 match remote {
-                    Some(mode) => {
+                    Some((previous, mode)) => {
                         if !self.send_remote_command(WorkKind::RemoteSetRepeat(mode)) {
+                            // Restore the exact previous mode: the three-state
+                            // cycle is not its own inverse.
                             if let Some(state) = self.remote_mut() {
-                                state.repeat = mode.toggled();
+                                state.repeat = previous;
                             }
                         }
                     }
@@ -3184,6 +3256,7 @@ impl SpotifastApp {
             (Screen::Home, DrawKind::IconHome, "Home"),
             (Screen::Search, DrawKind::IconSearch, "Search"),
             (Screen::Library, DrawKind::IconLibrary, "Library"),
+            (Screen::NowPlaying, DrawKind::IconPlay, "Playing"),
             (Screen::Settings, DrawKind::IconSettings, "Settings"),
         ];
         let cell = width / tabs.len() as f32;
@@ -5008,7 +5081,9 @@ impl SpotifastApp {
             1.0,
             COLOR_ACCENT,
         );
-        self.tap(refresh, TapAction::RefreshDevices);
+        if self.rect_visible(refresh) {
+            self.tap(refresh, TapAction::RefreshDevices);
+        }
         y += 34.0;
 
         if devices.is_empty() {
@@ -5016,6 +5091,8 @@ impl SpotifastApp {
             // and a genuinely empty account. Only a pending load says so.
             let message = if !self.spotify.is_logged_in() {
                 "Sign in to control devices"
+            } else if !self.playback_scopes_granted() {
+                "Sign in again to grant playback control"
             } else if devices_error {
                 "Devices unavailable"
             } else if devices_loaded {

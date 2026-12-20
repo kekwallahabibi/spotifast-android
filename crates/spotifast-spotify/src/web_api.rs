@@ -750,6 +750,12 @@ impl SpotifyWebApi {
         }
         let text = String::from_utf8_lossy(&response.body);
         let value = json::parse(&text)?;
+        // A 2xx body that is not an object is malformed, not "nothing playing".
+        if value.as_object().is_none() {
+            return Err(SpotifyError::Codec(CodecError::Json(
+                "playback response is not an object".to_string(),
+            )));
+        }
         Ok(Some(RemotePlaybackState {
             device: value.get("device").and_then(parse_device),
             track: value.get("item").and_then(parse_track),
@@ -1468,6 +1474,18 @@ mod tests {
             .with_base_url(server.url("/v1"));
         assert!(matches!(
             api.get_devices().unwrap_err(),
+            SpotifyError::Codec(_)
+        ));
+    }
+
+    #[test]
+    fn playback_body_that_is_not_an_object_is_a_codec_error() {
+        let server = TestHttpServer::spawn(move |_head| (200, Vec::new(), br#"[]"#.to_vec()));
+        let dir = TempDir::new("webapi-playback-malformed");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        assert!(matches!(
+            api.get_playback_state().unwrap_err(),
             SpotifyError::Codec(_)
         ));
     }

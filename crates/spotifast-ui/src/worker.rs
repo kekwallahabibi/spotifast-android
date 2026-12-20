@@ -53,6 +53,8 @@ pub struct WorkError {
     pub session_expired: bool,
     /// Machine-readable classification for UI decisions.
     pub kind: WorkErrorKind,
+    /// Server-requested wait of a rate limit, when the response carried one.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl WorkError {
@@ -61,6 +63,7 @@ impl WorkError {
             message: message.into(),
             session_expired,
             kind,
+            retry_after_secs: None,
         }
     }
 
@@ -112,7 +115,14 @@ impl WorkError {
                 WorkErrorKind::Other,
             ),
         };
-        Self::fixed(message, session_expired, kind)
+        let mut error = Self::fixed(message, session_expired, kind);
+        if let SpotifyError::RateLimited {
+            retry_after_secs, ..
+        } = err
+        {
+            error.retry_after_secs = *retry_after_secs;
+        }
+        error
     }
 
     /// Maps a remote-control error onto the P2 messages (R-UI-1).
@@ -126,7 +136,12 @@ impl WorkError {
                 false,
                 WorkErrorKind::NoActiveDevice,
             ),
-            SpotifyError::Api { status: 403, .. } => Self::fixed(
+            // A 403 caused by a missing scope is not Premium: the scope
+            // branch of `from_spotify` names the real remedy (sign in again).
+            SpotifyError::Api {
+                status: 403,
+                message,
+            } if !message.to_ascii_lowercase().contains("scope") => Self::fixed(
                 "Spotify Premium required for remote control (or sign in again)",
                 false,
                 WorkErrorKind::Other,
@@ -802,6 +817,12 @@ mod tests {
             premium.message,
             "Spotify Premium required for remote control (or sign in again)"
         );
+        // A scope 403 keeps the scope-specific message of the generic mapping.
+        let scope = WorkError::from_remote(&SpotifyError::Api {
+            status: 403,
+            message: "Insufficient client scope".into(),
+        });
+        assert_eq!(scope.message, "Missing Spotify permission. Sign in again.");
 
         let limited = WorkError::from_remote(&SpotifyError::RateLimited {
             retry_after_secs: Some(30),
