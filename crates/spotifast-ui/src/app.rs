@@ -2269,6 +2269,8 @@ impl SpotifastApp {
             if let Some(state) = self.remote_mut() {
                 state.volume_percent = previous;
             }
+            // Nothing is pending: the record would only mislead a later revert.
+            self.confirm_remote_controls(RemoteCommand::SetVolume);
         }
     }
 
@@ -2345,6 +2347,23 @@ impl SpotifastApp {
                     .and_then(|device| device.volume_percent)
                 {
                     state.volume_percent = volume;
+                }
+                // Pending rollback records are baselines too: a newer answer
+                // is more accurate than the values captured before the
+                // command, so refresh them instead of restoring stale ones.
+                let observed_at = state.progress_at;
+                for (_, record) in &mut state.revert {
+                    record.shuffle = playback.shuffle;
+                    record.repeat = playback.repeat;
+                    if let Some(volume) = playback
+                        .device
+                        .as_ref()
+                        .and_then(|device| device.volume_percent)
+                    {
+                        record.volume_percent = volume;
+                    }
+                    record.progress_base_ms = playback.progress_ms;
+                    record.progress_at = observed_at;
                 }
             }
             state.playback = playback;
@@ -2728,6 +2747,8 @@ impl SpotifastApp {
                                 state.progress_base_ms = target;
                                 state.progress_at = Some(Instant::now());
                             }
+                        } else {
+                            self.confirm_remote_controls(RemoteCommand::Seek);
                         }
                     }
                 } else {
@@ -2801,6 +2822,7 @@ impl SpotifastApp {
                             if let Some(state) = self.remote_mut() {
                                 state.shuffle = !enabled;
                             }
+                            self.confirm_remote_controls(RemoteCommand::SetShuffle);
                         }
                     }
                     None => self.shuffle = !self.shuffle,
@@ -2821,6 +2843,7 @@ impl SpotifastApp {
                             if let Some(state) = self.remote_mut() {
                                 state.repeat = previous;
                             }
+                            self.confirm_remote_controls(RemoteCommand::SetRepeat);
                         }
                     }
                     None => self.repeat_mode = self.repeat_mode.toggled(),
