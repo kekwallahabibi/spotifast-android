@@ -426,9 +426,15 @@ pub struct SpotifastApp {
     /// Warning about the account session itself (profile or disk check),
     /// kept apart from settings-save errors so a successful check clears it.
     session_warning: Option<String>,
+    /// True when `session_warning` is about a missing profile rather than a
+    /// failed disk check.
+    profile_warning: bool,
     /// Set after a demo/account mode change: the content lists are reloaded
     /// when a screen that shows them is next opened.
     content_stale: bool,
+    /// State of the PKCE attempt whose browser launch is outstanding, so a
+    /// launch failure cancels exactly that attempt.
+    pending_login_state: Option<String>,
     audio: Arc<AudioEngine>,
     spotify: SpotifyClient,
     snapshot: PlaybackSnapshot,
@@ -514,7 +520,9 @@ impl SpotifastApp {
             account_status,
             settings_error,
             session_warning: None,
+            profile_warning: false,
             content_stale: false,
+            pending_login_state: None,
             audio,
             spotify,
             snapshot: empty_snapshot(),
@@ -661,7 +669,9 @@ impl SpotifastApp {
             }
             InputEvent::BrowserOpenFailed => {
                 if matches!(self.account_status, AccountStatus::AuthInProgress) {
-                    self.spotify.cancel_pending_login();
+                    if let Some(state) = self.pending_login_state.take() {
+                        self.spotify.cancel_pending_login(&state);
+                    }
                     self.account_status = AccountStatus::AuthError(
                         "Could not open the browser. Check that one is installed.".to_string(),
                     );
@@ -792,11 +802,13 @@ impl SpotifastApp {
         &mut self,
         result: Result<UserProfile, SpotifyError>,
     ) -> Result<UserProfile, String> {
+        self.pending_login_state = None;
         match result {
             Ok(profile) => {
                 self.account_status = AccountStatus::LoggedIn(profile.clone());
                 self.settings_error = None;
                 self.session_warning = None;
+                self.profile_warning = false;
                 self.dirty = true;
                 Ok(profile)
             }
@@ -809,6 +821,7 @@ impl SpotifastApp {
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
                     self.session_warning =
                         Some(format!("{message} Profile unavailable, retry later."));
+                    self.profile_warning = true;
                 } else {
                     self.account_status = AccountStatus::AuthError(message.clone());
                 }
@@ -875,7 +888,12 @@ impl SpotifastApp {
         // logged in or out while this one was stopped.
         match self.spotify.reconcile_persisted_session() {
             Ok(()) => {
-                self.session_warning = None;
+                // A disk-check warning clears now; a profile warning only
+                // once the profile is actually available again.
+                if !(self.profile_warning && self.spotify.profile().is_none()) {
+                    self.session_warning = None;
+                    self.profile_warning = false;
+                }
                 if self.spotify.is_logged_in() {
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
@@ -897,6 +915,7 @@ impl SpotifastApp {
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
                     self.session_warning =
                         Some(format!("Could not verify the saved session: {err}"));
+                    self.profile_warning = false;
                 } else {
                     self.account_status = AccountStatus::AuthError(format!(
                         "Saved session could not be loaded: {err}"
@@ -1114,6 +1133,8 @@ impl SpotifastApp {
                         match self.spotify.try_begin_oauth_url() {
                             Ok(url) => {
                                 self.account_status = AccountStatus::AuthInProgress;
+                                self.pending_login_state =
+                                    self.spotify.pending_pkce().map(|pending| pending.state);
                                 actions.push(PlatformAction::OpenBrowser(url));
                             }
                             Err(err) => {
@@ -2883,6 +2904,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         app.spotify.settings.client_id = "client-abc".into();
         let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
         app.account_status = AccountStatus::AuthInProgress;
 
         app.handle_input(InputEvent::BrowserOpenFailed);

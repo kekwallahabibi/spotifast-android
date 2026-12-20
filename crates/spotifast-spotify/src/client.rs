@@ -270,6 +270,21 @@ impl SpotifyClient {
                 }
             }
             None => {
+                if self
+                    .unpersisted_grant
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && !logout_pending(&self.data_dir)
+                {
+                    // The grant was never saved (the first write failed):
+                    // retry instead of discarding a redeemed login.
+                    if let Some(grant) = self.tokens() {
+                        if auth::save_tokens(&self.data_dir, &grant).is_ok() {
+                            self.unpersisted_grant
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    return Ok(());
+                }
                 if self.is_logged_in() {
                     self.clear_account_state();
                 }
@@ -311,22 +326,49 @@ impl SpotifyClient {
 
     /// Drops the session, the cached data and every persisted credential.
     ///
+    /// Only the shared credential files of the grant this instance actually
+    /// holds are deleted: another activity may already have switched accounts.
     /// In-memory state is cleared first; a failure to delete the persisted
-    /// credential files is returned so the caller can surface it instead of
-    /// silently leaving stale secrets on disk. The failure is also recorded
-    /// durably so a restart does not log the user back in.
+    /// files is returned and recorded durably so a restart does not log the
+    /// user back in.
     pub fn logout(&mut self) -> Result<(), SpotifyError> {
+        let memory = self.tokens();
+        // Only a readable, different grant means another instance owns the
+        // session now. An unreadable file cannot be verified, so the explicit
+        // sign-out still attempts the deletion (and records its failure).
+        let owns_persisted_grant = match auth::load_tokens(&self.data_dir) {
+            Ok(Some(disk)) => memory.as_ref().is_some_and(|held| same_grant(held, &disk)),
+            Ok(None) => true,
+            Err(_) => true,
+        };
         self.unpersisted_grant
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.clear_account_state();
         *self.lock(&self.pkce) = None;
+        if !owns_persisted_grant {
+            // Another instance owns a different grant now: retire only this
+            // instance's view, never the shared files.
+            return Ok(());
+        }
         finish_logout(&self.data_dir)
     }
 
-    /// Drops a pending PKCE attempt from memory and disk.
-    pub fn cancel_pending_login(&self) {
-        *self.lock(&self.pkce) = None;
-        let _ = secure_file::remove_if_exists(&self.data_dir.join(auth::PKCE_FILE));
+    /// Drops a pending PKCE attempt from memory and disk, but only when it
+    /// still belongs to `expected_state`: a newer attempt is never canceled.
+    pub fn cancel_pending_login(&self, expected_state: &str) {
+        if matches!(
+            auth::load_pending_pkce(&self.data_dir),
+            Ok(Some(pending)) if pending.state == expected_state
+        ) {
+            let _ = secure_file::remove_if_exists(&self.data_dir.join(auth::PKCE_FILE));
+        }
+        let mut local = self.lock(&self.pkce);
+        if local
+            .as_ref()
+            .is_some_and(|pending| pending.state == expected_state)
+        {
+            *local = None;
+        }
     }
 
     /// Handles the OAuth redirect end to end against the production endpoints.
@@ -382,9 +424,11 @@ impl SpotifyClient {
 
         // 3. The grant must not change while the code is redeemed: a logout
         //    or another login in a second activity wins over this callback.
-        let grant_before = auth::load_tokens(&self.data_dir)?;
+        //    Unreadable persisted credentials are treated as absent: a fresh
+        //    explicit login retires them, and real I/O failures surface on save.
+        let grant_before = auth::load_tokens(&self.data_dir).ok().flatten();
         let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
-        let grant_after = auth::load_tokens(&self.data_dir)?;
+        let grant_after = auth::load_tokens(&self.data_dir).ok().flatten();
         if !same_optional_grant(grant_before.as_ref(), grant_after.as_ref()) {
             return Err(SpotifyError::Auth(
                 "session changed during login; the new grant was discarded".into(),
@@ -480,8 +524,13 @@ impl SpotifyClient {
                     return Err(SpotifyError::InvalidGrant(message));
                 }
                 if logout_pending(&self.data_dir) {
-                    // A sign-out won the race: never recreate its token file.
-                    return Ok(false);
+                    // A sign-out won the race: clear this grant and never
+                    // recreate its token file.
+                    *self.lock(&self.tokens) = None;
+                    *self.lock(&self.profile) = None;
+                    return Err(SpotifyError::InvalidGrant(
+                        "signed out while refreshing".into(),
+                    ));
                 }
                 *self.lock(&self.tokens) = None;
                 *self.lock(&self.profile) = None;
@@ -708,6 +757,9 @@ fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
     match delete_credentials(data_dir) {
         Ok(()) => {
             let _ = secure_file::remove_if_exists(&logout_marker_path(data_dir));
+            // The unlink itself must reach durable storage: otherwise a crash
+            // can roll it back and the next launch restores the grant.
+            sync_data_dir(data_dir);
             Ok(())
         }
         Err(err) => {
@@ -728,6 +780,18 @@ fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
 /// Two token records belong to the same grant.
 fn same_grant(a: &AuthTokens, b: &AuthTokens) -> bool {
     a.access_token == b.access_token && a.refresh_token == b.refresh_token
+}
+
+/// Syncs the data directory so deletions are durable.
+fn sync_data_dir(data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(data_dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
 }
 
 /// [`same_grant`] for optional records (absent equals absent).
