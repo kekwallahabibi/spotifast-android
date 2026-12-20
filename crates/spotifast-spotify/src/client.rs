@@ -51,6 +51,9 @@ pub struct SpotifyClient {
     refresh_lock: Mutex<()>,
     pkce: Mutex<Option<PkceChallenge>>,
     profile: Mutex<Option<UserProfile>>,
+    /// True when the in-memory grant is newer than the persisted one because
+    /// its save failed: reconciliation must not replace it with the old disk grant.
+    unpersisted_grant: std::sync::atomic::AtomicBool,
     access_points: Mutex<Vec<ApEndpoint>>,
     ap_session: Mutex<Option<ApSession>>,
     username: Mutex<Option<String>>,
@@ -79,6 +82,7 @@ impl SpotifyClient {
             refresh_lock: Mutex::new(()),
             pkce: Mutex::new(None),
             profile: Mutex::new(None),
+            unpersisted_grant: std::sync::atomic::AtomicBool::new(false),
             access_points: Mutex::new(Vec::new()),
             ap_session: Mutex::new(None),
             username: Mutex::new(None),
@@ -206,6 +210,8 @@ impl SpotifyClient {
         };
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
+        self.unpersisted_grant
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(profile) = profile {
             self.set_username(&profile.id);
             *self.lock(&self.profile) = Some(profile);
@@ -230,6 +236,8 @@ impl SpotifyClient {
         self.cache.refresh_namespace();
         if retry_pending_logout(&self.data_dir) {
             self.clear_account_state();
+            self.unpersisted_grant
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             return Ok(());
         }
         match auth::load_tokens(&self.data_dir)? {
@@ -238,16 +246,26 @@ impl SpotifyClient {
                     .tokens()
                     .as_ref()
                     .is_some_and(|memory| same_grant(memory, &disk));
-                if !same {
+                if same {
+                    self.unpersisted_grant
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if self.profile().is_none() {
+                        // Same grant but the profile was never loaded or
+                        // failed: retry the cached read instead of staying empty.
+                        self.reload_profile()?;
+                    }
+                } else if self
+                    .unpersisted_grant
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    // The in-memory grant is newer than disk because its save
+                    // failed: never replace it with the older persisted one.
+                } else {
                     // A different grant: the old account's identity, device
                     // session and cache must not survive the switch.
                     self.clear_account_state();
                     *self.lock(&self.tokens) = Some(disk);
                     self.logged_in = true;
-                    self.reload_profile()?;
-                } else if self.profile().is_none() {
-                    // Same grant but the profile was never loaded or failed:
-                    // retry the cached read instead of staying empty.
                     self.reload_profile()?;
                 }
             }
@@ -255,6 +273,8 @@ impl SpotifyClient {
                 if self.is_logged_in() {
                     self.clear_account_state();
                 }
+                self.unpersisted_grant
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
         Ok(())
@@ -296,6 +316,8 @@ impl SpotifyClient {
     /// silently leaving stale secrets on disk. The failure is also recorded
     /// durably so a restart does not log the user back in.
     pub fn logout(&mut self) -> Result<(), SpotifyError> {
+        self.unpersisted_grant
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.clear_account_state();
         *self.lock(&self.pkce) = None;
         finish_logout(&self.data_dir)
@@ -375,6 +397,8 @@ impl SpotifyClient {
         // Keep the grant in memory even when persisting fails: the code is
         // already redeemed and the caller must see a usable session.
         let saved = auth::save_tokens(&self.data_dir, &tokens);
+        self.unpersisted_grant
+            .store(saved.is_err(), std::sync::atomic::Ordering::SeqCst);
         self.clear_account_state();
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
@@ -435,6 +459,8 @@ impl SpotifyClient {
                 // The rotated grant is kept in memory even when persisting
                 // fails: the refresh token may already be invalidated.
                 let saved = auth::save_tokens(&self.data_dir, &refreshed);
+                self.unpersisted_grant
+                    .store(saved.is_err(), std::sync::atomic::Ordering::SeqCst);
                 *self.lock(&self.tokens) = Some(refreshed);
                 saved?;
                 Ok(true)
