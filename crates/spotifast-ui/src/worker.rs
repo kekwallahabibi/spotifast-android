@@ -18,7 +18,8 @@ use spotifast_codec::image::{decode_auto, image_dimensions, resize_bilinear, Rgb
 use spotifast_spotify::client::SpotifyClient;
 use spotifast_spotify::SpotifyError;
 use spotifast_store::model::{
-    Album, Artist, HomeFeed, Playlist, SearchResults, Track, UserProfile,
+    Album, Artist, HomeFeed, PlaybackDevice, Playlist, RemotePlaybackState, RepeatMode,
+    SearchResults, Track, UserProfile,
 };
 
 /// Edge length of decoded artwork textures handed to the renderers.
@@ -29,6 +30,20 @@ pub(crate) const ARTWORK_TEXTURE_SIZE: u32 = 128;
 /// into the codec's 8192 x 8192 worst case (256 MiB) on a phone.
 const MAX_ARTWORK_PIXELS: u64 = 2048 * 2048;
 
+/// Classification of a fixed worker error, so the UI never parses message
+/// text to decide what happened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkErrorKind {
+    /// Anything else: shown as one line of feedback.
+    #[default]
+    Other,
+    /// The Web API rate-limited the request: remote polls pause until the
+    /// shared cooldown expires.
+    RateLimited,
+    /// No Spotify device is active: the remote track is cleared.
+    NoActiveDevice,
+}
+
 /// A failed worker request, already reduced to safe UI text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkError {
@@ -36,14 +51,28 @@ pub struct WorkError {
     pub message: String,
     /// The grant is gone: the UI must show the signed-out state.
     pub session_expired: bool,
+    /// Machine-readable classification for UI decisions.
+    pub kind: WorkErrorKind,
 }
 
 impl WorkError {
+    fn fixed(message: impl Into<String>, session_expired: bool, kind: WorkErrorKind) -> Self {
+        Self {
+            message: message.into(),
+            session_expired,
+            kind,
+        }
+    }
+
     /// Maps a [`SpotifyError`] onto a fixed message (R-UI-1).
     pub fn from_spotify(err: &SpotifyError) -> Self {
-        let (message, session_expired) = match err {
-            SpotifyError::InvalidGrant(_) => ("Session expired. Sign in again.".to_string(), true),
-            SpotifyError::Auth(_) => ("Sign in required".to_string(), false),
+        let (message, session_expired, kind) = match err {
+            SpotifyError::InvalidGrant(_) => (
+                "Session expired. Sign in again.".to_string(),
+                true,
+                WorkErrorKind::Other,
+            ),
+            SpotifyError::Auth(_) => ("Sign in required".to_string(), false, WorkErrorKind::Other),
             SpotifyError::RateLimited {
                 retry_after_secs, ..
             } => (
@@ -52,8 +81,13 @@ impl WorkError {
                     None => "Rate limited. Please wait".to_string(),
                 },
                 false,
+                WorkErrorKind::RateLimited,
             ),
-            SpotifyError::Net(_) => ("Network unavailable".to_string(), false),
+            SpotifyError::Net(_) => (
+                "Network unavailable".to_string(),
+                false,
+                WorkErrorKind::Other,
+            ),
             SpotifyError::Api {
                 status: 403,
                 message,
@@ -64,25 +98,56 @@ impl WorkError {
                 (
                     "Missing Spotify permission. Sign in again.".to_string(),
                     false,
+                    WorkErrorKind::Other,
                 )
             }
-            SpotifyError::Api { .. } => ("Spotify API request failed".to_string(), false),
-            SpotifyError::Codec(_) | SpotifyError::Protocol(_) | SpotifyError::Crypto(_) => {
-                ("Unexpected response from Spotify".to_string(), false)
-            }
+            SpotifyError::Api { .. } => (
+                "Spotify API request failed".to_string(),
+                false,
+                WorkErrorKind::Other,
+            ),
+            SpotifyError::Codec(_) | SpotifyError::Protocol(_) | SpotifyError::Crypto(_) => (
+                "Unexpected response from Spotify".to_string(),
+                false,
+                WorkErrorKind::Other,
+            ),
         };
-        Self {
-            message,
-            session_expired,
+        Self::fixed(message, session_expired, kind)
+    }
+
+    /// Maps a remote-control error onto the P2 messages (R-UI-1).
+    ///
+    /// A `404` means no device is active, a `403` usually means the account
+    /// lacks Premium, and a dead grant must sign the user out (R-UI-7).
+    pub fn from_remote(err: &SpotifyError) -> Self {
+        match err {
+            SpotifyError::Api { status: 404, .. } => Self::fixed(
+                "No active Spotify device — open Spotify on a device to remote control",
+                false,
+                WorkErrorKind::NoActiveDevice,
+            ),
+            SpotifyError::Api { status: 403, .. } => Self::fixed(
+                "Spotify Premium required for remote control (or sign in again)",
+                false,
+                WorkErrorKind::Other,
+            ),
+            SpotifyError::RateLimited { .. } => Self::fixed(
+                "Rate limited — please wait",
+                false,
+                WorkErrorKind::RateLimited,
+            ),
+            SpotifyError::InvalidGrant(_) => Self::fixed(
+                "Session expired — please sign in again",
+                true,
+                WorkErrorKind::Other,
+            ),
+            other => Self::from_spotify(other),
         }
     }
 
     /// Fixed message for artwork that could not be fetched or decoded.
     pub fn artwork() -> Self {
-        Self {
-            message: "Artwork unavailable".to_string(),
-            session_expired: false,
-        }
+        Self::fixed("Artwork unavailable", false, WorkErrorKind::Other)
     }
 }
 
@@ -117,8 +182,45 @@ pub enum WorkKind {
     FetchArtwork(String),
     /// Finish an OAuth redirect (token exchange + `/me`) off the UI thread.
     CompleteLogin(String),
+    // -- Spotify Connect remote control (P2) -------------------------------
+    /// `GET /me/player/devices` (never cached).
+    LoadDevices,
+    /// `GET /me/player` (never cached; `204` is "no active device").
+    LoadPlaybackState,
+    /// Start playback of `uris` on the active device.
+    RemotePlay { uris: Option<Vec<String>> },
+    /// Pause the active device.
+    RemotePause,
+    /// Skip to the next track.
+    RemoteNext,
+    /// Skip to the previous track.
+    RemotePrevious,
+    /// Seek the active device.
+    RemoteSeek(u32),
+    /// Enable or disable shuffle.
+    RemoteSetShuffle(bool),
+    /// Set the repeat mode.
+    RemoteSetRepeat(RepeatMode),
+    /// Set the volume (`0..=100`).
+    RemoteSetVolume(u8),
+    /// Transfer playback to a device id.
+    RemoteTransfer(String),
     /// Stop the worker loop.
     Shutdown,
+}
+
+/// One remote-control command, so the app knows what a success refreshed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteCommand {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Seek,
+    SetShuffle,
+    SetRepeat,
+    SetVolume,
+    Transfer,
 }
 
 /// A request tagged with the session generation that issued it.
@@ -198,6 +300,22 @@ pub enum WorkResult {
         gen: u64,
         result: Result<UserProfile, WorkError>,
     },
+    /// Connect devices of the account.
+    Devices {
+        gen: u64,
+        result: Result<Vec<PlaybackDevice>, WorkError>,
+    },
+    /// Playback state of the active device (`Ok(None)` = nothing active).
+    PlaybackState {
+        gen: u64,
+        result: Result<Option<RemotePlaybackState>, WorkError>,
+    },
+    /// Outcome of one remote-control command.
+    RemoteCommand {
+        gen: u64,
+        command: RemoteCommand,
+        result: Result<(), WorkError>,
+    },
 }
 
 impl WorkResult {
@@ -214,7 +332,10 @@ impl WorkResult {
             | Self::PlaylistCreated { gen, .. }
             | Self::TrackAdded { gen, .. }
             | Self::Artwork { gen, .. }
-            | Self::LoginCompleted { gen, .. } => *gen,
+            | Self::LoginCompleted { gen, .. }
+            | Self::Devices { gen, .. }
+            | Self::PlaybackState { gen, .. }
+            | Self::RemoteCommand { gen, .. } => *gen,
         }
     }
 
@@ -252,6 +373,15 @@ impl WorkResult {
                 result: Err(err), ..
             }
             | Self::Artwork {
+                result: Err(err), ..
+            }
+            | Self::Devices {
+                result: Err(err), ..
+            }
+            | Self::PlaybackState {
+                result: Err(err), ..
+            }
+            | Self::RemoteCommand {
                 result: Err(err), ..
             } => err,
             // A failed login is resolved by `apply_login_result`, which also
@@ -470,9 +600,67 @@ fn execute(client: &SpotifyClient, gen: u64, kind: WorkKind) -> WorkResult {
                 .map_err(|err| WorkError::from_spotify(&err));
             WorkResult::LoginCompleted { gen, result }
         }
+        WorkKind::LoadDevices => {
+            let result = client
+                .fetch_devices_live()
+                .map_err(|err| WorkError::from_remote(&err));
+            WorkResult::Devices { gen, result }
+        }
+        WorkKind::LoadPlaybackState => {
+            let result = client
+                .fetch_playback_state_live()
+                .map_err(|err| WorkError::from_remote(&err));
+            WorkResult::PlaybackState { gen, result }
+        }
+        WorkKind::RemotePlay { uris } => remote_result(
+            gen,
+            RemoteCommand::Play,
+            client.remote_play_live(uris.as_deref()),
+        ),
+        WorkKind::RemotePause => {
+            remote_result(gen, RemoteCommand::Pause, client.remote_pause_live())
+        }
+        WorkKind::RemoteNext => remote_result(gen, RemoteCommand::Next, client.remote_next_live()),
+        WorkKind::RemotePrevious => {
+            remote_result(gen, RemoteCommand::Previous, client.remote_previous_live())
+        }
+        WorkKind::RemoteSeek(position_ms) => remote_result(
+            gen,
+            RemoteCommand::Seek,
+            client.remote_seek_live(position_ms),
+        ),
+        WorkKind::RemoteSetShuffle(enabled) => remote_result(
+            gen,
+            RemoteCommand::SetShuffle,
+            client.remote_set_shuffle_live(enabled),
+        ),
+        WorkKind::RemoteSetRepeat(mode) => remote_result(
+            gen,
+            RemoteCommand::SetRepeat,
+            client.remote_set_repeat_live(mode),
+        ),
+        WorkKind::RemoteSetVolume(percent) => remote_result(
+            gen,
+            RemoteCommand::SetVolume,
+            client.remote_set_volume_live(percent),
+        ),
+        WorkKind::RemoteTransfer(device_id) => remote_result(
+            gen,
+            RemoteCommand::Transfer,
+            client.remote_transfer_live(&device_id),
+        ),
         WorkKind::Shutdown => {
             unreachable!("shutdown is handled by the worker loop")
         }
+    }
+}
+
+/// Wraps one remote command outcome with its fixed, token-free error text.
+fn remote_result(gen: u64, command: RemoteCommand, result: Result<(), SpotifyError>) -> WorkResult {
+    WorkResult::RemoteCommand {
+        gen,
+        command,
+        result: result.map_err(|err| WorkError::from_remote(&err)),
     }
 }
 
@@ -594,6 +782,44 @@ mod tests {
         })
         .message
         .contains("secret"));
+    }
+
+    #[test]
+    fn remote_errors_map_to_fixed_messages() {
+        let not_found = WorkError::from_remote(&SpotifyError::Api {
+            status: 404,
+            message: "NO_ACTIVE_DEVICE".into(),
+        });
+        assert_eq!(
+            not_found.message,
+            "No active Spotify device — open Spotify on a device to remote control"
+        );
+        assert_eq!(not_found.kind, WorkErrorKind::NoActiveDevice);
+        assert!(!not_found.session_expired);
+
+        let premium = WorkError::from_remote(&SpotifyError::Api {
+            status: 403,
+            message: "Player command failed: Premium required".into(),
+        });
+        assert_eq!(
+            premium.message,
+            "Spotify Premium required for remote control (or sign in again)"
+        );
+
+        let limited = WorkError::from_remote(&SpotifyError::RateLimited {
+            retry_after_secs: Some(30),
+            quota_exceeded: false,
+        });
+        assert_eq!(limited.message, "Rate limited — please wait");
+        assert_eq!(limited.kind, WorkErrorKind::RateLimited);
+
+        let expired = WorkError::from_remote(&SpotifyError::InvalidGrant("revoked".into()));
+        assert_eq!(expired.message, "Session expired — please sign in again");
+        assert!(expired.session_expired);
+
+        // Errors without a remote-specific meaning keep the generic mapping.
+        let auth = WorkError::from_remote(&SpotifyError::Auth("missing".into()));
+        assert_eq!(auth.message, "Sign in required");
     }
 
     #[test]
