@@ -9,21 +9,27 @@
 //!
 //! [`SoftwareRenderer`]: crate::sw_render::SoftwareRenderer
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use spotifast_audio::engine::{AudioEngine, PlaybackSnapshot};
 use spotifast_codec::image::RgbaImage;
 use spotifast_spotify::client::SpotifyClient;
 use spotifast_spotify::SpotifyError;
-use spotifast_store::demo_data::{build_stress_liked_tracks, generate_procedural_album_art};
-use spotifast_store::model::{AppSettings, HomeFeed, Playlist, RepeatMode, Track, UserProfile};
+use spotifast_store::demo_data::{
+    build_demo_home, build_demo_playlists, build_stress_liked_tracks, generate_procedural_album_art,
+};
+use spotifast_store::model::{
+    Album, AppSettings, HomeFeed, Playlist, RepeatMode, SearchResults, Track, UserProfile,
+};
 use spotifast_store::secure_file::SettingsStore;
 
 use crate::draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
 use crate::font;
+use crate::worker::{ArtistDetail, DataWorker, WorkError, WorkKind, WorkResult};
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -56,9 +62,10 @@ pub const COLOR_ERROR: u32 = 0xFFE0_507A;
 // Public event types
 // ---------------------------------------------------------------------------
 
-/// A top-level screen. `PlaylistDetail` carries an index into the app's
-/// playlist list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A top-level screen. `PlaylistDetail` carries an index into the active
+/// playlist list (demo or live, never mixed); album and artist screens carry
+/// the Spotify id they show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Home,
     Search,
@@ -66,17 +73,19 @@ pub enum Screen {
     PlaylistDetail(usize),
     NowPlaying,
     Settings,
+    AlbumDetail(String),
+    ArtistDetail(String),
 }
 
 impl Screen {
-    fn is_tab(self) -> bool {
+    fn is_tab(&self) -> bool {
         matches!(
             self,
             Screen::Home | Screen::Search | Screen::Library | Screen::Settings
         )
     }
 
-    fn scroll_slot(self) -> usize {
+    fn scroll_slot(&self) -> usize {
         match self {
             Screen::Home => 0,
             Screen::Search => 1,
@@ -84,8 +93,40 @@ impl Screen {
             Screen::PlaylistDetail(_) => 3,
             Screen::NowPlaying => 4,
             Screen::Settings => 5,
+            Screen::AlbumDetail(_) => 6,
+            Screen::ArtistDetail(_) => 7,
         }
     }
+}
+
+/// One scroll slot per [`Screen`] variant.
+const SCROLL_SLOTS: usize = 8;
+
+/// Selected filter of the live Library tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LibraryFilter {
+    #[default]
+    Liked,
+    Playlists,
+    Albums,
+}
+
+/// Live list a row action refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveSource {
+    HomeRecent,
+    LibraryLiked,
+    PlaylistTracks,
+    AlbumTracks,
+    SearchTracks,
+}
+
+/// Where an opened playlist was listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaylistOrigin {
+    Home,
+    Search,
+    Library,
 }
 
 /// Input events delivered by the platform layer.
@@ -232,6 +273,65 @@ enum TapAction {
     Back,
     FocusSearch,
     ClearSearch,
+    /// Opens the album detail screen for the given album id.
+    OpenAlbum(String),
+    /// Opens the artist detail screen for the given artist id.
+    OpenArtist(String),
+    /// Opens a live playlist listed on Home, Search or Library.
+    OpenLivePlaylist {
+        origin: PlaylistOrigin,
+        index: usize,
+    },
+    /// Plays (or, in live mode, refuses to play) one live row.
+    LivePlay(LiveSource, usize),
+    /// Optimistically toggles the like flag of one live row.
+    LiveLike(LiveSource, usize),
+    /// Creates a playlist on the signed-in account.
+    NewPlaylist,
+    /// Appends a track URI to a playlist.
+    AddTrackToPlaylist {
+        playlist_id: String,
+        track_uri: String,
+    },
+    /// Switches the live Library filter.
+    LibraryFilter(LibraryFilter),
+}
+
+/// Tap actions of one song row.
+#[derive(Clone, Debug)]
+struct RowActions {
+    play: TapAction,
+    like: Option<TapAction>,
+    /// Secondary button (add to playlist) drawn left of the heart.
+    add: Option<TapAction>,
+    /// Opens the artist page when the artist name is tapped.
+    artist: Option<TapAction>,
+}
+
+impl RowActions {
+    fn play(play: TapAction) -> Self {
+        Self {
+            play,
+            like: None,
+            add: None,
+            artist: None,
+        }
+    }
+
+    fn with_like(mut self, like: TapAction) -> Self {
+        self.like = Some(like);
+        self
+    }
+
+    fn with_add(mut self, add: TapAction) -> Self {
+        self.add = Some(add);
+        self
+    }
+
+    fn with_artist(mut self, artist: TapAction) -> Self {
+        self.artist = Some(artist);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -256,12 +356,32 @@ pub struct PerfSummary {
 // Texture registry
 // ---------------------------------------------------------------------------
 
+/// Edge length of procedural demo artwork.
 const ART_SIZE: u32 = 96;
-const MAX_ART_TEXTURES: u32 = 96;
+/// Maximum number of live (URL-keyed) artwork textures kept decoded.
+const MAX_ART_TEXTURES: usize = 96;
 
-/// Bounded procedural album-art texture pool keyed by a 32-bit seed.
+/// Album-art texture pool with two strictly separated sources.
+///
+/// * Demo mode: procedural art keyed by a 32-bit seed.
+/// * Live account: decoded artwork keyed by URL, LRU-bounded to
+///   [`MAX_ART_TEXTURES`] entries so memory never grows with the session.
+///
+/// Texture ids are reused after eviction: both renderers replace a texture by
+/// id, so the GPU/software registry stays bounded too.
 struct TextureRegistry {
-    by_key: HashMap<u32, u32>,
+    /// Procedural demo art keyed by `seed % MAX_ART_TEXTURES`.
+    demo_by_seed: HashMap<u32, u32>,
+    /// Live artwork keyed by its (immutable) CDN URL.
+    live_by_url: HashMap<String, u32>,
+    /// LRU order of `live_by_url` keys, oldest first.
+    live_order: VecDeque<String>,
+    /// URLs whose download/decode is already queued.
+    in_flight: HashSet<String>,
+    /// URLs that failed: no retry storm for the rest of the session.
+    failed: HashSet<String>,
+    /// Texture ids free for reuse.
+    free_ids: Vec<u32>,
     pending: Vec<(u32, RgbaImage)>,
     next_id: u32,
 }
@@ -269,24 +389,104 @@ struct TextureRegistry {
 impl TextureRegistry {
     fn new() -> Self {
         Self {
-            by_key: HashMap::new(),
+            demo_by_seed: HashMap::new(),
+            live_by_url: HashMap::new(),
+            live_order: VecDeque::new(),
+            in_flight: HashSet::new(),
+            failed: HashSet::new(),
+            free_ids: Vec::new(),
             pending: vec![(font::ATLAS_TEXTURE_ID, font::atlas_image().clone())],
             next_id: 2,
         }
     }
 
-    /// Returns the texture id for `seed`, generating the art on first use.
-    fn get_or_create(&mut self, seed: u32) -> u32 {
-        let key = seed % MAX_ART_TEXTURES;
-        if let Some(&id) = self.by_key.get(&key) {
+    fn allocate_id(&mut self) -> u32 {
+        if let Some(id) = self.free_ids.pop() {
             return id;
         }
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// Returns the texture id for a demo seed, generating the art on first
+    /// use. Only called in Demo mode (Rule 1).
+    fn demo_texture(&mut self, seed: u32) -> u32 {
+        let key = seed % MAX_ART_TEXTURES as u32;
+        if let Some(&id) = self.demo_by_seed.get(&key) {
+            return id;
+        }
+        let id = self.allocate_id();
         let art = generate_procedural_album_art(seed, ART_SIZE);
         self.pending.push((id, art));
-        self.by_key.insert(key, id);
+        self.demo_by_seed.insert(key, id);
         id
+    }
+
+    /// Texture id of already decoded live artwork, touching its LRU slot.
+    fn live_texture(&mut self, url: &str) -> Option<u32> {
+        let id = *self.live_by_url.get(url)?;
+        if let Some(position) = self.live_order.iter().position(|key| key == url) {
+            if let Some(key) = self.live_order.remove(position) {
+                self.live_order.push_back(key);
+            }
+        }
+        Some(id)
+    }
+
+    /// Claims one artwork request for `url`; false when it is already queued,
+    /// decoded or known to fail.
+    fn wants_artwork(&mut self, url: &str) -> bool {
+        if self.live_by_url.contains_key(url)
+            || self.in_flight.contains(url)
+            || self.failed.contains(url)
+        {
+            return false;
+        }
+        self.in_flight.insert(url.to_string());
+        true
+    }
+
+    /// Stores decoded artwork, evicting the least recently used URL when the
+    /// pool is full.
+    fn insert_artwork(&mut self, url: &str, image: RgbaImage) {
+        self.in_flight.remove(url);
+        self.failed.remove(url);
+        let id = self.allocate_id();
+        if let Some(replaced) = self.live_by_url.insert(url.to_string(), id) {
+            // Defensive: a duplicate result must not leak its slot.
+            self.free_ids.push(replaced);
+        }
+        self.live_order.retain(|key| key != url);
+        self.live_order.push_back(url.to_string());
+        while self.live_order.len() > MAX_ART_TEXTURES {
+            if let Some(oldest) = self.live_order.pop_front() {
+                if let Some(evicted) = self.live_by_url.remove(&oldest) {
+                    self.free_ids.push(evicted);
+                }
+            }
+        }
+        self.pending.push((id, image));
+    }
+
+    /// Marks a failed artwork request so it is not retried every frame.
+    fn artwork_failed(&mut self, url: &str) {
+        self.in_flight.remove(url);
+        self.failed.insert(url.to_string());
+    }
+
+    /// Drops every artwork texture (mode switch, logout, account switch).
+    fn clear_artwork(&mut self) {
+        let ids = self
+            .demo_by_seed
+            .drain()
+            .map(|(_, id)| id)
+            .chain(self.live_by_url.drain().map(|(_, id)| id))
+            .collect::<Vec<_>>();
+        self.free_ids.extend(ids);
+        self.live_order.clear();
+        self.in_flight.clear();
+        self.failed.clear();
     }
 
     fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
@@ -394,6 +594,12 @@ const SETTINGS_ROW_H: f32 = 62.0;
 const SEARCH_FIELD_H: f32 = 48.0;
 const HOME_CONTENT_H: f32 = 1_180.0;
 const SEARCH_BROWSE_H: f32 = 560.0;
+/// Caps of the live Home sections (height and drawing share them).
+const HOME_RECENT_MAX: usize = 6;
+const HOME_PLAYLIST_MAX: usize = 8;
+const HOME_ALBUM_MAX: usize = 8;
+/// Filter pills, create button and paddings of the live Library.
+const LIB_LIVE_HEADER_H: f32 = 100.0;
 // Six settings rows (two toggles, client id, account, feedback, disk cache)
 // plus the telemetry block and footer.
 const SETTINGS_CONTENT_H: f32 = 6.0 * SETTINGS_ROW_H + 150.0;
@@ -416,7 +622,7 @@ pub struct SpotifastApp {
     search_query: String,
     search_filtered: Vec<usize>,
     search_focused: bool,
-    scroll: [ScrollState; 6],
+    scroll: [ScrollState; SCROLL_SLOTS],
     pointer: PointerState,
     repeat_mode: RepeatMode,
     shuffle: bool,
@@ -436,7 +642,33 @@ pub struct SpotifastApp {
     /// launch failure cancels exactly that attempt.
     pending_login_state: Option<String>,
     audio: Arc<AudioEngine>,
-    spotify: SpotifyClient,
+    spotify: Arc<SpotifyClient>,
+    /// Session generation: requests and results of an older generation are
+    /// discarded after logout, login, demo toggle or account switch.
+    session_gen: Arc<AtomicU64>,
+    worker: DataWorker,
+    // -- live account data, structurally separate from the demo lists ------
+    live_home: HomeFeed,
+    live_playlists: Vec<Playlist>,
+    live_liked_tracks: Vec<Track>,
+    live_albums: Vec<Album>,
+    /// Last applied live search results.
+    live_search: Option<SearchResults>,
+    live_playlist_tracks: Vec<Track>,
+    /// Playlist id whose tracks `live_playlist_tracks` holds.
+    live_playlist_open: Option<String>,
+    live_album_detail: Option<Album>,
+    live_artist_detail: Option<ArtistDetail>,
+    /// Fixed one-line feedback for live actions (never server text).
+    live_status: Option<String>,
+    library_filter: LibraryFilter,
+    /// Track ids with an in-flight like toggle: a second tap is ignored until
+    /// the answer arrives, so the optimistic flip can always be reverted.
+    pending_likes: HashSet<String>,
+    /// Debounce deadline of the live search.
+    search_due: Option<Instant>,
+    /// Query of the newest dispatched live search.
+    search_requested: String,
     snapshot: PlaybackSnapshot,
     textures: TextureRegistry,
     draw_list: DrawList,
@@ -458,6 +690,21 @@ impl SpotifastApp {
     /// settings, restores a persisted login, then loads content and warms the
     /// initial texture pool. Target cold start: well under 50 ms.
     pub fn new(data_dir: PathBuf) -> Self {
+        Self::build(data_dir, None)
+    }
+
+    /// Test seam: same app against explicit OAuth/Web API endpoints so the
+    /// whole worker pipeline runs on a loopback server.
+    #[cfg(test)]
+    pub(crate) fn new_with_endpoints(
+        data_dir: PathBuf,
+        token_url: String,
+        api_base: String,
+    ) -> Self {
+        Self::build(data_dir, Some((token_url, api_base)))
+    }
+
+    fn build(data_dir: PathBuf, endpoints: Option<(String, String)>) -> Self {
         let started = Instant::now();
         // A real I/O failure is surfaced in Settings; corruption falls back to
         // defaults inside `SettingsStore::load`.
@@ -468,7 +715,11 @@ impl SpotifastApp {
                 Some(format!("Could not load settings: {err}")),
             ),
         };
-        let mut spotify = SpotifyClient::new(data_dir, settings);
+        let mut client = SpotifyClient::new(data_dir, settings);
+        if let Some((token_url, api_base)) = endpoints {
+            client = client.with_endpoints(token_url, api_base);
+        }
+        let spotify = Arc::new(client);
         // Corruption must never panic the app: it becomes a visible status.
         let account_status = match spotify.restore_persisted_session() {
             Ok(true) => AccountStatus::LoggedIn(spotify.profile().unwrap_or_default()),
@@ -477,10 +728,18 @@ impl SpotifastApp {
                 AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"))
             }
         };
-        // P0 only renders demo content; live content would be a blocking
-        // network call for screens that show a placeholder.
-        let (home, playlists) = if spotify.settings.demo_mode {
-            (spotify.load_home_feed(), spotify.load_playlists())
+        let mut textures = TextureRegistry::new();
+        let (home, playlists) = if spotify.demo_mode() {
+            // Warm the cover-art pool so the very first frame is already rich.
+            let playlists = build_demo_playlists();
+            for playlist in &playlists {
+                textures.demo_texture(seed_for(&playlist.id));
+            }
+            textures.demo_texture(seed_for("hero-discover"));
+            for album_index in 0..8u32 {
+                textures.demo_texture(seed_for(&format!("album-{album_index}")));
+            }
+            (build_demo_home(), playlists)
         } else {
             (HomeFeed::default(), Vec::new())
         };
@@ -490,15 +749,8 @@ impl SpotifastApp {
         let height = 1920u32;
         let mut draw_list = DrawList::new(width, height);
         draw_list.clear_color = COLOR_BG;
-        let mut textures = TextureRegistry::new();
-        // Warm the cover-art pool so the very first frame is already rich.
-        for playlist in &playlists {
-            textures.get_or_create(seed_for(&playlist.id));
-        }
-        textures.get_or_create(seed_for("hero-discover"));
-        for album_index in 0..8u32 {
-            textures.get_or_create(seed_for(&format!("album-{album_index}")));
-        }
+        let session_gen = Arc::new(AtomicU64::new(1));
+        let worker = DataWorker::spawn(Arc::clone(&spotify), Arc::clone(&session_gen));
         let mut app = Self {
             width,
             height,
@@ -512,7 +764,7 @@ impl SpotifastApp {
             search_query: String::new(),
             search_filtered: Vec::new(),
             search_focused: false,
-            scroll: [ScrollState::default(); 6],
+            scroll: [ScrollState::default(); SCROLL_SLOTS],
             pointer: PointerState::default(),
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -525,6 +777,22 @@ impl SpotifastApp {
             pending_login_state: None,
             audio,
             spotify,
+            session_gen,
+            worker,
+            live_home: HomeFeed::default(),
+            live_playlists: Vec::new(),
+            live_liked_tracks: Vec::new(),
+            live_albums: Vec::new(),
+            live_search: None,
+            live_playlist_tracks: Vec::new(),
+            live_playlist_open: None,
+            live_album_detail: None,
+            live_artist_detail: None,
+            live_status: None,
+            library_filter: LibraryFilter::default(),
+            pending_likes: HashSet::new(),
+            search_due: None,
+            search_requested: String::new(),
             snapshot: empty_snapshot(),
             textures,
             draw_list,
@@ -541,6 +809,7 @@ impl SpotifastApp {
             cache_hit_pct: 0.0,
         };
         app.cold_start_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        app.request_screen_data();
         app
     }
 
@@ -560,7 +829,7 @@ impl SpotifastApp {
         self.draw_list.reset(self.width, self.height);
         self.draw_list.clear_color = COLOR_BG;
         self.clip = 0;
-        for screen in 0..6 {
+        for screen in 0..SCROLL_SLOTS {
             let max = self.max_scroll_for_slot(screen);
             self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
         }
@@ -626,21 +895,32 @@ impl SpotifastApp {
                 if self.client_id_focused && ch.is_ascii_graphic() {
                     // Persisted on focus loss, not per keystroke: an fsync per
                     // character would block the event loop.
-                    self.spotify.settings.client_id.push(ch);
+                    self.spotify
+                        .update_settings(|settings| settings.client_id.push(ch));
                     self.dirty = true;
                 } else if self.screen == Screen::Search {
                     self.search_focused = true;
-                    self.search_query.push(ch);
-                    self.refilter_search();
+                    if ch == '\n' || ch == '\r' {
+                        // Enter searches immediately instead of debouncing.
+                        self.dispatch_live_search();
+                    } else {
+                        self.search_query.push(ch);
+                        self.search_changed();
+                    }
                     self.dirty = true;
                 }
             }
             InputEvent::Backspace => {
-                if self.client_id_focused && self.spotify.settings.client_id.pop().is_some() {
-                    self.dirty = true;
+                if self.client_id_focused {
+                    let mut popped = false;
+                    self.spotify
+                        .update_settings(|settings| popped = settings.client_id.pop().is_some());
+                    if popped {
+                        self.dirty = true;
+                    }
                 } else if self.screen == Screen::Search && self.search_focused {
                     self.search_query.pop();
-                    self.refilter_search();
+                    self.search_changed();
                     self.dirty = true;
                 }
             }
@@ -660,12 +940,13 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::DeepLink(uri) => {
-                let result = self.spotify.handle_oauth_redirect(&uri);
-                if self.apply_oauth_redirect_result(result).is_err() {
-                    // The clean, token-free message is already in
-                    // `account_status` and rendered by the settings screen.
-                    self.dirty = true;
-                }
+                // The token exchange and the `/me` fetch run on the worker:
+                // no network I/O on the event loop (R-UI-4).
+                self.bump_session_gen();
+                self.account_status = AccountStatus::AuthInProgress;
+                self.worker
+                    .request(self.current_gen(), WorkKind::CompleteLogin(uri));
+                self.dirty = true;
             }
             InputEvent::BrowserOpenFailed => {
                 if matches!(self.account_status, AccountStatus::AuthInProgress) {
@@ -689,6 +970,13 @@ impl SpotifastApp {
         let started = Instant::now();
         let dt = dt_secs.clamp(0.0, 0.1);
         self.time_s += dt;
+
+        // Worker results and the debounced search run before layout so the
+        // frame already renders the new data.
+        if self.drain_worker_results() {
+            self.dirty = true;
+        }
+        self.maybe_dispatch_debounced_search();
 
         // Kinetic fling decay.
         let slot = self.screen.scroll_slot();
@@ -736,18 +1024,22 @@ impl SpotifastApp {
 
     /// Switches the active screen (used by tests and screenshot tooling).
     pub fn set_screen(&mut self, screen: Screen) {
-        let previous = self.screen;
-        if matches!(screen, Screen::PlaylistDetail(i) if i >= self.playlists.len()) {
-            return;
+        let previous = self.screen.clone();
+        if let Screen::PlaylistDetail(index) = &screen {
+            if *index >= self.current_playlists().len() {
+                return;
+            }
         }
         if screen != Screen::Settings && self.client_id_focused {
             self.client_id_focused = false;
             self.persist_settings();
         }
+        let is_tab = screen.is_tab();
+        let is_search = screen == Screen::Search;
         self.screen = screen;
         if self.content_stale
             && matches!(
-                self.screen,
+                &self.screen,
                 Screen::Home | Screen::Library | Screen::Search | Screen::PlaylistDetail(_)
             )
         {
@@ -756,14 +1048,15 @@ impl SpotifastApp {
             self.reload_content();
             self.content_stale = false;
         }
-        if screen.is_tab() {
+        if is_tab {
             self.history.clear();
-            if screen != Screen::Search {
+            if !is_search {
                 self.search_focused = false;
             }
-        } else if previous != screen {
+        } else if previous != self.screen {
             self.history.push(previous);
         }
+        self.request_screen_data();
         self.dirty = true;
     }
 
@@ -786,7 +1079,7 @@ impl SpotifastApp {
 
     /// Currently selected screen.
     pub fn screen(&self) -> Screen {
-        self.screen
+        self.screen.clone()
     }
 
     /// Current playback snapshot (position, RMS, playing state).
@@ -796,76 +1089,54 @@ impl SpotifastApp {
 
     /// Records the outcome of an OAuth redirect in the account UI state.
     ///
-    /// Returns the clean, token-free error text on failure; the same message
-    /// is stored in [`AccountStatus::AuthError`] for the settings screen.
-    fn apply_oauth_redirect_result(
-        &mut self,
-        result: Result<UserProfile, SpotifyError>,
-    ) -> Result<UserProfile, String> {
+    /// The message is already fixed and token-free ([`WorkError`]): raw
+    /// callback or token text never reaches the screen (R-UI-1).
+    fn apply_login_result(&mut self, result: Result<UserProfile, WorkError>) {
         self.pending_login_state = None;
         match result {
             Ok(profile) => {
-                self.account_status = AccountStatus::LoggedIn(profile.clone());
+                self.account_status = AccountStatus::LoggedIn(profile);
                 self.settings_error = None;
                 self.session_warning = None;
                 self.profile_warning = false;
-                self.dirty = true;
-                Ok(profile)
+                // A new grant starts a new data session (R-AUTH-7).
+                self.clear_live_data();
+                self.request_screen_data();
             }
             Err(err) => {
-                let message = auth_error_text(&err);
                 if self.spotify.is_logged_in() {
                     // The grant is saved; only the identity is unverified.
                     // Never claim the login failed while the token is live.
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
                     self.session_warning =
-                        Some(format!("{message} Profile unavailable, retry later."));
+                        Some(format!("{} Profile unavailable, retry later.", err.message));
                     self.profile_warning = true;
+                    self.request_screen_data();
                 } else {
-                    self.account_status = AccountStatus::AuthError(message.clone());
+                    self.account_status = AccountStatus::AuthError(err.message);
                 }
-                self.dirty = true;
-                Err(message)
             }
         }
+        self.dirty = true;
     }
 
-    /// Handles an OAuth redirect end to end against explicit endpoints.
-    ///
-    /// Exposed so integration tests can run the whole
-    /// Settings -> Login -> DeepLink -> `/v1/me` -> restart flow against a
-    /// loopback server. On success the profile is shown as logged in; on
-    /// failure the clean error message is shown and no login is faked.
-    pub fn handle_oauth_callback_at(
-        &mut self,
-        token_url: &str,
-        api_base: &str,
-        uri: &str,
-    ) -> Result<UserProfile, String> {
-        let result = self
-            .spotify
-            .handle_oauth_redirect_at(token_url, api_base, uri);
-        self.apply_oauth_redirect_result(result)
-    }
-
-    /// Reloads the content lists for the current demo/account mode.
-    ///
-    /// Demo mode is served from synthetic data; with it off, P0 renders an
-    /// honest placeholder, so no blocking network load is started for content
-    /// the screen does not show.
+    /// Reloads the demo content lists; live content is requested through the
+    /// worker instead so the event loop never blocks (R-UI-4).
     fn reload_content(&mut self) {
-        if self.spotify.settings.demo_mode {
-            self.home = self.spotify.load_home_feed();
-            self.playlists = self.spotify.load_playlists();
+        self.textures.clear_artwork();
+        if self.spotify.demo_mode() {
+            self.home = build_demo_home();
+            self.playlists = build_demo_playlists();
+            for playlist in &self.playlists {
+                self.textures.demo_texture(seed_for(&playlist.id));
+            }
+            self.refilter_search();
         } else {
             self.home = HomeFeed::default();
             self.playlists.clear();
+            self.search_filtered.clear();
         }
-        for playlist in &self.playlists {
-            self.textures.get_or_create(seed_for(&playlist.id));
-        }
-        self.refilter_search();
     }
 
     /// Mirrors the current settings into the client and persists them.
@@ -884,6 +1155,7 @@ impl SpotifastApp {
     /// instance; the instance underneath must pick up the tokens the callback
     /// persisted instead of keeping stale logged-out state.
     pub fn on_resume(&mut self) {
+        let before = self.account_identity();
         // Disk is the shared source of truth: another activity may have
         // logged in or out while this one was stopped.
         match self.spotify.reconcile_persisted_session() {
@@ -924,6 +1196,408 @@ impl SpotifastApp {
                 self.dirty = true;
             }
         }
+        if self.account_identity() != before {
+            // The account changed underneath this instance: results of the
+            // old session must never be applied to the new one.
+            self.bump_session_gen();
+            self.clear_live_data();
+            self.request_screen_data();
+        }
+    }
+
+    /// `(logged in, profile id)` used to detect an account switch on resume.
+    fn account_identity(&self) -> (bool, Option<String>) {
+        (
+            self.spotify.is_logged_in(),
+            self.spotify.profile().map(|profile| profile.id),
+        )
+    }
+
+    // -- live data pipeline ------------------------------------------------
+
+    /// Current session generation.
+    fn current_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
+    }
+
+    /// Starts a new data session: queued and in-flight worker results of the
+    /// old one are skipped (R-AUTH-7, R-AUTH-11).
+    fn bump_session_gen(&mut self) {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        self.search_due = None;
+        self.search_requested.clear();
+        self.pending_likes.clear();
+    }
+
+    /// Applies every completed worker result of the current generation.
+    ///
+    /// Results of an older generation (logout, login, demo toggle, account
+    /// switch happened while the request ran) are discarded, never applied.
+    fn drain_worker_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(result) = self.worker.try_recv() {
+            if result.gen() != self.current_gen() {
+                continue;
+            }
+            changed |= self.apply_work_result(result);
+        }
+        changed
+    }
+
+    fn apply_work_result(&mut self, result: WorkResult) -> bool {
+        match result {
+            WorkResult::Home { result, .. } => match result {
+                Ok(feed) => {
+                    self.live_home = feed;
+                    true
+                }
+                Err(err) => {
+                    self.report_work_error(err);
+                    false
+                }
+            },
+            WorkResult::Library { result, .. } => match result {
+                Ok(page) => {
+                    self.live_liked_tracks = page.tracks;
+                    self.live_playlists = page.playlists;
+                    self.live_albums = page.albums;
+                    true
+                }
+                Err(err) => {
+                    self.report_work_error(err);
+                    false
+                }
+            },
+            WorkResult::PlaylistTracks {
+                playlist_id,
+                result,
+                ..
+            } => {
+                if self.live_playlist_open.as_deref() != Some(playlist_id.as_str()) {
+                    return false;
+                }
+                match result {
+                    Ok(tracks) => {
+                        self.live_playlist_tracks = tracks;
+                        true
+                    }
+                    Err(err) => {
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::Search { query, result, .. } => {
+                if query != self.search_requested {
+                    return false;
+                }
+                match result {
+                    Ok(found) => {
+                        self.live_search = Some(found);
+                        true
+                    }
+                    Err(err) => {
+                        // Allow Enter to retry the same query after a failure.
+                        self.search_requested.clear();
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::Album {
+                album_id, result, ..
+            } => {
+                if self.screen != Screen::AlbumDetail(album_id) {
+                    return false;
+                }
+                match result {
+                    Ok(album) => {
+                        self.live_album_detail = Some(album);
+                        true
+                    }
+                    Err(err) => {
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::Artist {
+                artist_id, result, ..
+            } => {
+                if self.screen != Screen::ArtistDetail(artist_id) {
+                    return false;
+                }
+                match result {
+                    Ok(detail) => {
+                        self.live_artist_detail = Some(detail);
+                        true
+                    }
+                    Err(err) => {
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::LikeToggled {
+                track_id,
+                previous,
+                result,
+                ..
+            } => {
+                self.pending_likes.remove(&track_id);
+                match result {
+                    Ok(liked) => {
+                        self.set_track_liked(&track_id, liked);
+                    }
+                    Err(err) => {
+                        // Revert the optimistic flip: the UI never claims a
+                        // like that the API rejected.
+                        self.set_track_liked(&track_id, previous);
+                        self.report_work_error(err);
+                    }
+                }
+                true
+            }
+            WorkResult::PlaylistCreated { result, .. } => match result {
+                Ok(playlist) => {
+                    if !self
+                        .live_playlists
+                        .iter()
+                        .any(|known| known.id == playlist.id)
+                    {
+                        self.live_playlists.push(playlist);
+                    }
+                    self.library_filter = LibraryFilter::Playlists;
+                    self.live_status = Some("Playlist created".to_string());
+                    true
+                }
+                Err(err) => {
+                    self.report_work_error(err);
+                    false
+                }
+            },
+            WorkResult::TrackAdded { result, .. } => match result {
+                Ok(()) => {
+                    self.live_status = Some("Added to playlist".to_string());
+                    true
+                }
+                Err(err) => {
+                    self.report_work_error(err);
+                    false
+                }
+            },
+            WorkResult::Artwork { url, result, .. } => match result {
+                Ok(image) => {
+                    self.textures.insert_artwork(&url, image);
+                    true
+                }
+                Err(_) => {
+                    self.textures.artwork_failed(&url);
+                    false
+                }
+            },
+            WorkResult::LoginCompleted { result, .. } => {
+                self.apply_login_result(result);
+                true
+            }
+        }
+    }
+
+    /// Surfaces a worker error as fixed text and handles a dead session.
+    fn report_work_error(&mut self, err: WorkError) {
+        if err.session_expired {
+            // The client already discarded the grant; the UI must stop
+            // showing account data and ask for a new login (R-AUTH-4).
+            self.account_status = AccountStatus::AuthError(err.message);
+            self.clear_live_data();
+            self.bump_session_gen();
+        } else {
+            self.live_status = Some(err.message);
+        }
+    }
+
+    /// Sets the like flag of `track_id` in every live list that holds it.
+    fn set_track_liked(&mut self, track_id: &str, liked: bool) {
+        let set = |track: &mut Track| {
+            if track.id == track_id {
+                track.liked = liked;
+            }
+        };
+        for track in &mut self.live_liked_tracks {
+            set(track);
+        }
+        for track in &mut self.live_playlist_tracks {
+            set(track);
+        }
+        if let Some(results) = self.live_search.as_mut() {
+            for track in &mut results.tracks {
+                set(track);
+            }
+        }
+        if let Some(album) = self.live_album_detail.as_mut() {
+            for track in &mut album.tracks {
+                set(track);
+            }
+        }
+        if let Some(track) = self.now_playing.as_mut() {
+            set(track);
+        }
+    }
+
+    /// Drops every account-scoped live list and decoded artwork.
+    fn clear_live_data(&mut self) {
+        self.live_home = HomeFeed::default();
+        self.live_playlists.clear();
+        self.live_liked_tracks.clear();
+        self.live_albums.clear();
+        self.live_search = None;
+        self.live_playlist_tracks.clear();
+        self.live_playlist_open = None;
+        self.live_album_detail = None;
+        self.live_artist_detail = None;
+        self.live_status = None;
+        self.pending_likes.clear();
+        self.search_due = None;
+        self.search_requested.clear();
+        self.textures.clear_artwork();
+    }
+
+    /// Asks the worker for the data of the current screen.
+    ///
+    /// Only content the current screen displays is requested (R-UI-4).
+    fn request_screen_data(&mut self) {
+        if self.spotify.demo_mode() || !self.spotify.is_logged_in() {
+            return;
+        }
+        let gen = self.current_gen();
+        match self.screen.clone() {
+            Screen::Home => self.worker.request(gen, WorkKind::LoadHome),
+            Screen::Library => self.worker.request(gen, WorkKind::LoadLibrary),
+            Screen::PlaylistDetail(index) => {
+                if let Some(playlist) = self.live_playlists.get(index) {
+                    self.live_playlist_open = Some(playlist.id.clone());
+                    self.live_playlist_tracks.clear();
+                    self.worker
+                        .request(gen, WorkKind::LoadPlaylistTracks(playlist.id.clone()));
+                }
+            }
+            Screen::AlbumDetail(album_id) => {
+                self.live_album_detail = None;
+                self.worker.request(gen, WorkKind::LoadAlbum(album_id))
+            }
+            Screen::ArtistDetail(artist_id) => {
+                self.live_artist_detail = None;
+                self.worker.request(gen, WorkKind::LoadArtist(artist_id))
+            }
+            Screen::Search | Screen::NowPlaying | Screen::Settings => {}
+        }
+    }
+
+    /// Playlists of the active content mode. Demo and live lists are never
+    /// mixed: the mode selects exactly one source.
+    fn current_playlists(&self) -> &[Playlist] {
+        if self.spotify.demo_mode() {
+            &self.playlists
+        } else {
+            &self.live_playlists
+        }
+    }
+
+    /// Playlist the detail screen shows.
+    ///
+    /// Demo content is addressed by list index; live content is matched by the
+    /// open id, so a late Library refresh that reorders `live_playlists` can
+    /// never pair one playlist's header with another playlist's tracks.
+    fn detail_playlist(&self, index: usize) -> Option<&Playlist> {
+        if self.spotify.demo_mode() {
+            self.playlists.get(index)
+        } else {
+            self.opened_live_playlist()
+        }
+    }
+
+    /// The live playlist currently open in `PlaylistDetail`, by id.
+    fn opened_live_playlist(&self) -> Option<&Playlist> {
+        let open = self.live_playlist_open.as_deref()?;
+        self.live_playlists
+            .iter()
+            .find(|playlist| playlist.id == open)
+    }
+
+    /// Opens a live playlist that was listed on Home/Search/Library.
+    fn open_live_playlist(&mut self, playlist: Playlist) {
+        let index = match self
+            .live_playlists
+            .iter()
+            .position(|known| known.id == playlist.id)
+        {
+            Some(index) => index,
+            None => {
+                self.live_playlists.push(playlist);
+                self.live_playlists.len() - 1
+            }
+        };
+        self.set_screen(Screen::PlaylistDetail(index));
+    }
+
+    /// One live track by source list and index.
+    fn live_track(&self, source: LiveSource, index: usize) -> Option<Track> {
+        match source {
+            LiveSource::HomeRecent => self.live_home.recently_played.get(index).cloned(),
+            LiveSource::LibraryLiked => self.live_liked_tracks.get(index).cloned(),
+            LiveSource::PlaylistTracks => self.live_playlist_tracks.get(index).cloned(),
+            LiveSource::AlbumTracks => self
+                .live_album_detail
+                .as_ref()
+                .and_then(|album| album.tracks.get(index))
+                .cloned(),
+            LiveSource::SearchTracks => self
+                .live_search
+                .as_ref()
+                .and_then(|results| results.tracks.get(index))
+                .cloned(),
+        }
+    }
+
+    /// Re-runs instant demo filtering or schedules the debounced live search.
+    fn search_changed(&mut self) {
+        if self.spotify.demo_mode() {
+            self.refilter_search();
+        } else {
+            // 250 ms debounce: one request per pause, not per keystroke.
+            self.search_due = Some(Instant::now() + Duration::from_millis(250));
+        }
+    }
+
+    /// Fires the debounced live search once its deadline passed.
+    fn maybe_dispatch_debounced_search(&mut self) {
+        // Never load search results the current screen does not display.
+        if self.screen != Screen::Search {
+            self.search_due = None;
+            return;
+        }
+        match self.search_due {
+            Some(due) if Instant::now() >= due => {
+                self.search_due = None;
+                self.dispatch_live_search();
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends the current query to the worker (Enter or debounce expiry).
+    fn dispatch_live_search(&mut self) {
+        self.search_due = None;
+        if self.spotify.demo_mode() || !self.spotify.is_logged_in() {
+            return;
+        }
+        let query = self.search_query.trim().to_string();
+        if query.is_empty() || query == self.search_requested {
+            return;
+        }
+        self.search_requested = query.clone();
+        self.worker
+            .request(self.current_gen(), WorkKind::Search(query));
     }
 
     // -- geometry ----------------------------------------------------------
@@ -985,30 +1659,117 @@ impl SpotifastApp {
     fn max_scroll_for_slot(&self, slot: usize) -> f32 {
         let viewport = self.content_rect().h;
         let content = match slot {
-            0 => HOME_CONTENT_H,
-            1 => {
-                if self.search_query.is_empty() {
-                    SEARCH_BROWSE_H
+            0 => {
+                if self.spotify.demo_mode() {
+                    HOME_CONTENT_H
                 } else {
-                    64.0 + self.search_filtered.len() as f32 * ROW_H
+                    self.live_home_height()
                 }
             }
-            2 => LIB_BANNER_H + self.liked_tracks.len() as f32 * ROW_H,
+            1 => self.search_content_height(),
+            2 => self.library_content_height(),
             3 => self.playlist_detail_height(),
             4 => 0.0,
-            _ => SETTINGS_CONTENT_H,
+            5 => SETTINGS_CONTENT_H,
+            6 => self.album_detail_height(),
+            7 => self.artist_detail_height(),
+            _ => 0.0,
         };
         (content - viewport).max(0.0)
     }
 
     fn playlist_detail_height(&self) -> f32 {
-        match self.screen {
-            Screen::PlaylistDetail(index) => self
-                .playlists
-                .get(index)
-                .map_or(0.0, |pl| 188.0 + pl.tracks.len() as f32 * ROW_H),
-            _ => 0.0,
+        let tracks = if self.spotify.demo_mode() {
+            match &self.screen {
+                Screen::PlaylistDetail(index) => self
+                    .playlists
+                    .get(*index)
+                    .map_or(0, |playlist| playlist.tracks.len()),
+                _ => 0,
+            }
+        } else {
+            self.live_playlist_tracks.len()
+        };
+        188.0 + tracks as f32 * ROW_H
+    }
+
+    /// Height of the live Home feed; the drawing code uses the same caps.
+    fn live_home_height(&self) -> f32 {
+        let recent = self.live_home.recently_played.len().min(HOME_RECENT_MAX);
+        let playlists = self.live_home.made_for_you.len().min(HOME_PLAYLIST_MAX);
+        let albums = self.live_home.new_releases.len().min(HOME_ALBUM_MAX);
+        let release_w = (self.vw() - PAD * 2.0 - 30.0) / 4.0;
+        12.0 + 38.0
+            + 26.0
+            + recent as f32 * ROW_H
+            + 14.0
+            + 26.0
+            + playlists.div_ceil(2) as f32 * 66.0
+            + 14.0
+            + 26.0
+            + albums.div_ceil(4) as f32 * (release_w + 26.0)
+            + 16.0
+    }
+
+    fn library_content_height(&self) -> f32 {
+        if self.spotify.demo_mode() {
+            LIB_BANNER_H + self.liked_tracks.len() as f32 * ROW_H
+        } else {
+            LIB_LIVE_HEADER_H + self.library_row_count() as f32 * ROW_H
         }
+    }
+
+    /// Rows of the selected live Library filter.
+    fn library_row_count(&self) -> usize {
+        match self.library_filter {
+            LibraryFilter::Liked => self.live_liked_tracks.len(),
+            LibraryFilter::Playlists => self.live_playlists.len(),
+            LibraryFilter::Albums => self.live_albums.len(),
+        }
+    }
+
+    fn search_content_height(&self) -> f32 {
+        if self.spotify.demo_mode() {
+            if self.search_query.is_empty() {
+                SEARCH_BROWSE_H
+            } else {
+                64.0 + self.search_filtered.len() as f32 * ROW_H
+            }
+        } else {
+            let mut height = SEARCH_FIELD_H + 12.0;
+            match &self.live_search {
+                Some(results) if !self.search_query.trim().is_empty() => {
+                    for section in [
+                        results.tracks.len(),
+                        results.albums.len(),
+                        results.artists.len(),
+                        results.playlists.len(),
+                    ] {
+                        if section > 0 {
+                            height += 24.0 + section as f32 * ROW_H;
+                        }
+                    }
+                }
+                _ => height += 60.0,
+            }
+            height
+        }
+    }
+
+    fn album_detail_height(&self) -> f32 {
+        let tracks = self
+            .live_album_detail
+            .as_ref()
+            .map_or(0, |album| album.tracks.len());
+        12.0 + 132.0 + tracks as f32 * ROW_H + 20.0
+    }
+
+    fn artist_detail_height(&self) -> f32 {
+        let albums = self
+            .live_artist_detail
+            .as_ref()
+            .map_or(0, |detail| detail.albums.len());
+        12.0 + 116.0 + 26.0 + albums as f32 * ROW_H + 20.0
     }
 
     // -- input resolution --------------------------------------------------
@@ -1087,8 +1848,13 @@ impl SpotifastApp {
                 }
             }
             TapAction::ToggleDemoMode => {
-                let demo = !self.spotify.settings.demo_mode;
-                self.spotify.settings.demo_mode = demo;
+                let demo = !self.spotify.demo_mode();
+                self.spotify
+                    .update_settings(|settings| settings.demo_mode = demo);
+                // A mode change is a session change: everything in flight
+                // belongs to the previous mode (R-UI-3, R-UI-6).
+                self.bump_session_gen();
+                self.clear_live_data();
                 if !demo {
                     // Demo playback must never keep running (or stay on the
                     // now-playing bar) once the DEMO badge is gone.
@@ -1099,17 +1865,22 @@ impl SpotifastApp {
                 // Demo and account content never share a list: the matching
                 // source is reloaded lazily when a content screen opens.
                 self.content_stale = true;
-                self.refilter_search();
+                self.search_changed();
                 self.persist_settings();
             }
             TapAction::TogglePerfHud => {
-                self.spotify.settings.show_perf_hud = !self.spotify.settings.show_perf_hud;
+                self.spotify
+                    .update_settings(|settings| settings.show_perf_hud = !settings.show_perf_hud);
                 self.persist_settings();
             }
             TapAction::ToggleShuffle => self.shuffle = !self.shuffle,
             TapAction::ToggleRepeat => self.repeat_mode = self.repeat_mode.toggled(),
             TapAction::AccountAction => {
                 if self.spotify.is_logged_in() {
+                    // The account may change: results of the old session must
+                    // never be applied afterwards (R-AUTH-7).
+                    self.bump_session_gen();
+                    self.clear_live_data();
                     match self.spotify.logout() {
                         Ok(()) => self.account_status = AccountStatus::LoggedOut,
                         Err(err) => {
@@ -1120,7 +1891,7 @@ impl SpotifastApp {
                                 AccountStatus::AuthError(format!("Log out incomplete: {err}"));
                         }
                     }
-                } else if self.spotify.settings.client_id.trim().is_empty() {
+                } else if self.spotify.client_id().trim().is_empty() {
                     self.client_id_focused = true;
                     actions.push(PlatformAction::ShowSoftKeyboard);
                 } else {
@@ -1161,7 +1932,70 @@ impl SpotifastApp {
             TapAction::ClearSearch => {
                 self.search_query.clear();
                 self.refilter_search();
+                self.live_search = None;
+                self.search_requested.clear();
+                self.search_due = None;
             }
+            TapAction::OpenAlbum(album_id) => self.set_screen(Screen::AlbumDetail(album_id)),
+            TapAction::OpenArtist(artist_id) => self.set_screen(Screen::ArtistDetail(artist_id)),
+            TapAction::OpenLivePlaylist { origin, index } => {
+                let playlist = match origin {
+                    PlaylistOrigin::Home => self.live_home.made_for_you.get(index).cloned(),
+                    PlaylistOrigin::Search => self
+                        .live_search
+                        .as_ref()
+                        .and_then(|results| results.playlists.get(index))
+                        .cloned(),
+                    PlaylistOrigin::Library => self.live_playlists.get(index).cloned(),
+                };
+                if let Some(playlist) = playlist {
+                    self.open_live_playlist(playlist);
+                }
+            }
+            TapAction::LivePlay(source, index) => {
+                if let Some(track) = self.live_track(source, index) {
+                    self.play_track(track);
+                }
+            }
+            TapAction::LiveLike(source, index) => {
+                if let Some(track) = self.live_track(source, index) {
+                    if !self.pending_likes.contains(&track.id) {
+                        let previous = track.liked;
+                        // Optimistic flip; the worker result confirms or reverts.
+                        self.set_track_liked(&track.id, !previous);
+                        self.pending_likes.insert(track.id.clone());
+                        self.worker.request(
+                            self.current_gen(),
+                            WorkKind::ToggleLike {
+                                track_id: track.id,
+                                currently_liked: previous,
+                            },
+                        );
+                    }
+                }
+            }
+            TapAction::NewPlaylist => {
+                if self.spotify.is_logged_in() {
+                    let name = format!("Spotifast Mix {}", self.live_playlists.len() + 1);
+                    self.worker
+                        .request(self.current_gen(), WorkKind::CreatePlaylist(name));
+                } else {
+                    self.live_status = Some("Sign in to create playlists".to_string());
+                }
+            }
+            TapAction::AddTrackToPlaylist {
+                playlist_id,
+                track_uri,
+            } => {
+                self.worker.request(
+                    self.current_gen(),
+                    WorkKind::AddTrackToPlaylist {
+                        playlist_id,
+                        track_uri,
+                    },
+                );
+            }
+            TapAction::LibraryFilter(filter) => self.library_filter = filter,
         }
         self.dirty = true;
         actions
@@ -1170,9 +2004,9 @@ impl SpotifastApp {
     fn refilter_search(&mut self) {
         let needle = self.search_query.to_ascii_lowercase();
         self.search_filtered.clear();
-        // The only searchable data in P0 is the synthetic demo library; with
-        // Demo mode off it must not be filtered or offered for playback.
-        if needle.is_empty() || !self.spotify.settings.demo_mode {
+        // The synthetic demo library is searchable only in Demo mode; with it
+        // off it must not be filtered or offered for playback.
+        if needle.is_empty() || !self.spotify.demo_mode() {
             return;
         }
         for (index, track) in self.liked_tracks.iter().enumerate() {
@@ -1199,15 +2033,21 @@ impl SpotifastApp {
     // -- playback ----------------------------------------------------------
 
     fn play_track(&mut self, track: Track) {
-        // The only audio source in P0 is the demo synth: never start it once
+        // The only audio source today is the demo synth: never start it once
         // demo mode is off, even from a tap target laid out before the change.
-        if !self.spotify.settings.demo_mode {
+        if !self.spotify.demo_mode() {
+            // The Web API only remote-controls an active device (P2).
+            self.live_status = Some(
+                "Remote playback control coming in P2. Enable Demo mode for the local synth."
+                    .to_string(),
+            );
+            self.dirty = true;
             return;
         }
         let seed = seed_for(&track.id);
         let duration = track.duration_ms.max(1_000);
         self.audio.play_demo_synth(track.id.clone(), seed, duration);
-        self.textures.get_or_create(seed_for(&track.album_id));
+        self.textures.demo_texture(seed_for(&track.album_id));
         self.now_playing = Some(track);
         self.dirty = true;
     }
@@ -1343,25 +2183,54 @@ impl SpotifastApp {
         self.clip = 0;
         let content = self.content_rect();
         self.set_clip(content);
-        match self.screen {
+        let screen = self.screen.clone();
+        match screen {
             Screen::Home => self.draw_home(),
             Screen::Search => self.draw_search(),
             Screen::Library => self.draw_library(),
             Screen::PlaylistDetail(index) => self.draw_playlist_detail(index),
             Screen::NowPlaying => self.draw_now_playing(),
             Screen::Settings => self.draw_settings(),
+            Screen::AlbumDetail(album_id) => self.draw_album_detail(&album_id),
+            Screen::ArtistDetail(artist_id) => self.draw_artist_detail(&artist_id),
         }
         // Chrome draws unclipped (new append-only clip = full viewport).
         let full = self.full_rect();
         self.set_clip(full);
+        self.draw_live_notice();
         self.draw_header();
         if self.screen != Screen::NowPlaying {
             self.draw_mini_player();
             self.draw_tab_bar();
         }
-        if self.spotify.settings.show_perf_hud {
+        if self.spotify.show_perf_hud() {
             self.draw_perf_hud();
         }
+    }
+
+    /// Fixed one-line feedback for live actions, above the tab bar.
+    fn draw_live_notice(&mut self) {
+        if self.spotify.demo_mode() {
+            return;
+        }
+        let Some(status) = self.live_status.clone() else {
+            return;
+        };
+        let notice = Rect::new(
+            PAD,
+            self.vh() - self.tab_height() - self.mini_height() - 52.0,
+            self.vw() - PAD * 2.0,
+            40.0,
+        );
+        self.rect(notice, 0xE624_2424, 10.0);
+        self.text_max(
+            notice.x + 12.0,
+            notice.y + 12.0,
+            &status,
+            1.0,
+            COLOR_TEXT_DIM,
+            notice.w - 24.0,
+        );
     }
 
     /// Converts logical layout units to physical surface pixels in one pass.
@@ -1396,7 +2265,7 @@ impl SpotifastApp {
             0.0,
         );
         let back = !matches!(
-            self.screen,
+            &self.screen,
             Screen::Home | Screen::Search | Screen::Library | Screen::Settings
         );
         if back {
@@ -1404,20 +2273,21 @@ impl SpotifastApp {
             self.icon(DrawKind::IconBack, button, COLOR_TEXT);
             self.tap(button, TapAction::Back);
         }
-        let title = match self.screen {
+        let title = match &self.screen {
             Screen::Home => "Spotifast".to_string(),
             Screen::Search => "Search".to_string(),
             Screen::Library => "Your Library".to_string(),
             Screen::PlaylistDetail(index) => self
-                .playlists
-                .get(index)
-                .map_or_else(|| "Playlist".to_string(), |pl| pl.name.clone()),
+                .detail_playlist(*index)
+                .map_or_else(|| "Playlist".to_string(), |playlist| playlist.name.clone()),
             Screen::NowPlaying => "Now Playing".to_string(),
             Screen::Settings => "Settings".to_string(),
+            Screen::AlbumDetail(_) => "Album".to_string(),
+            Screen::ArtistDetail(_) => "Artist".to_string(),
         };
         let title_x = if back { 48.0 } else { PAD };
         self.text_bold(title_x, 18.0, &title, 1.9, COLOR_TEXT);
-        if self.spotify.settings.demo_mode {
+        if self.spotify.demo_mode() {
             let badge = Rect::new(
                 title_x + font::measure_text_bold(&title, 1.9) + 10.0,
                 17.0,
@@ -1427,7 +2297,7 @@ impl SpotifastApp {
             self.rect(badge, COLOR_DEMO_BADGE, 6.0);
             self.text_center_bold(badge.center().0, badge.y + 4.0, "DEMO", 1.0, 0xFF00_0000);
         }
-        if matches!(self.screen, Screen::Home) {
+        if matches!(&self.screen, Screen::Home) {
             let gear = Rect::new(width - 44.0, 12.0, 28.0, 28.0);
             self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
             self.tap(gear, TapAction::Tab(Screen::Settings));
@@ -1457,7 +2327,10 @@ impl SpotifastApp {
             let icon_rect = Rect::new(x + cell * 0.5 - 11.0, top + 9.0, 22.0, 22.0);
             self.icon(*icon, icon_rect, color);
             self.text_center(x + cell * 0.5, top + 35.0, label, 1.0, color);
-            self.tap(Rect::new(x, top, cell, TAB_H), TapAction::Tab(*screen));
+            self.tap(
+                Rect::new(x, top, cell, TAB_H),
+                TapAction::Tab(screen.clone()),
+            );
         }
     }
 
@@ -1479,8 +2352,7 @@ impl SpotifastApp {
             0.0,
         );
         let art = Rect::new(10.0, top + 9.0, 40.0, 40.0);
-        let texture = self.textures.get_or_create(seed_for(&track.album_id));
-        self.art(texture, art, 6.0);
+        self.track_art(&track, art, 6.0);
         let text_x = art.right() + 10.0;
         let text_w = width - text_x - 92.0;
         self.text_max_bold(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
@@ -1513,16 +2385,9 @@ impl SpotifastApp {
         rect.intersects(&self.content_rect())
     }
 
-    /// Renders one song row; `play` is the row-body action and `like`, when
-    /// given, is the tap action for the heart button.
-    fn song_row(
-        &mut self,
-        track: &Track,
-        position: Option<usize>,
-        y: f32,
-        play: TapAction,
-        like: Option<TapAction>,
-    ) {
+    /// Renders one song row: body tap plus optional heart, add-to-playlist
+    /// button and an artist-page target on the artist line.
+    fn song_row(&mut self, track: &Track, position: Option<usize>, y: f32, actions: RowActions) {
         let width = self.vw();
         let row = Rect::new(PAD, y, width - PAD * 2.0, ROW_H - 4.0);
         let is_current = self
@@ -1533,10 +2398,17 @@ impl SpotifastApp {
             self.rect(row, 0x1A1D_B954, 8.0);
         }
         let art = Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0);
-        let texture = self.textures.get_or_create(seed_for(&track.album_id));
-        self.art(texture, art, 6.0);
+        self.track_art(track, art, 6.0);
         let text_x = art.right() + 10.0;
-        let text_w = (row.right() - text_x - 44.0).max(24.0);
+        let buttons = u32::from(actions.like.is_some()) + u32::from(actions.add.is_some());
+        let reserved = if buttons > 0 {
+            buttons as f32 * 30.0 + 8.0
+        } else if position.is_some() {
+            36.0
+        } else {
+            8.0
+        };
+        let text_w = (row.right() - text_x - reserved).max(24.0);
         self.text_max_bold(
             text_x,
             row.y + 9.0,
@@ -1553,27 +2425,85 @@ impl SpotifastApp {
             COLOR_TEXT_DIM,
             text_w,
         );
-        if let Some(number) = position {
-            let index = format!("{}", number + 1);
-            self.text_center(
-                row.right() - 26.0,
-                row.y + 18.0,
-                &index,
-                1.0,
-                COLOR_TEXT_FAINT,
-            );
+        let artist_rect = Rect::new(text_x, row.y + 28.0, text_w, 18.0);
+        if buttons == 0 {
+            if let Some(number) = position {
+                let index = format!("{}", number + 1);
+                self.text_center(
+                    row.right() - 26.0,
+                    row.y + 18.0,
+                    &index,
+                    1.0,
+                    COLOR_TEXT_FAINT,
+                );
+            }
         }
-        let heart = Rect::new(row.right() - 36.0, row.y + 12.0, 22.0, 22.0);
-        let (kind, color) = if track.liked {
-            (DrawKind::IconHeartFilled, COLOR_ACCENT)
-        } else {
-            (DrawKind::IconHeart, COLOR_TEXT_FAINT)
-        };
-        self.icon(kind, heart, color);
-        self.tap(row, play);
-        if let Some(like) = like {
+        // Row body first: the button targets below are added later and win
+        // the reverse hit test where they overlap the row.
+        self.tap(row, actions.play);
+        let mut button_x = row.right() - 6.0;
+        if let Some(like) = actions.like {
+            let heart = Rect::new(button_x - 22.0, row.y + 12.0, 22.0, 22.0);
+            let (kind, color) = if track.liked {
+                (DrawKind::IconHeartFilled, COLOR_ACCENT)
+            } else {
+                (DrawKind::IconHeart, COLOR_TEXT_FAINT)
+            };
+            self.icon(kind, heart, color);
             self.tap(heart, like);
+            button_x -= 30.0;
         }
+        if let Some(add) = actions.add {
+            let button = Rect::new(button_x - 22.0, row.y + 12.0, 22.0, 22.0);
+            let center = button.center();
+            self.circle_center(center.0, center.1, 20.0, 0x2233_3333);
+            self.text_center(center.0, button.y + 3.0, "+", 1.4, COLOR_TEXT_DIM);
+            self.tap(button, add);
+        }
+        if let Some(artist) = actions.artist {
+            self.tap(artist_rect, artist);
+        }
+    }
+
+    /// Album art of one track: procedural in Demo mode, decoded CDN artwork
+    /// (or a neutral placeholder) for a live account. Never mixed (Rule 1).
+    fn track_art(&mut self, track: &Track, rect: Rect, radius: f32) {
+        if self.spotify.demo_mode() {
+            let texture = self.textures.demo_texture(seed_for(&track.album_id));
+            self.art(texture, rect, radius);
+        } else {
+            self.artwork_for(track.artwork_url.as_deref(), rect, radius);
+        }
+    }
+
+    /// Live artwork tile by URL with in-flight dedupe and a neutral placeholder.
+    fn artwork_for(&mut self, url: Option<&str>, rect: Rect, radius: f32) {
+        let Some(url) = url else {
+            self.placeholder_art(rect, radius);
+            return;
+        };
+        if let Some(texture) = self.textures.live_texture(url) {
+            self.art(texture, rect, radius);
+            return;
+        }
+        self.placeholder_art(rect, radius);
+        if self.textures.wants_artwork(url) {
+            let gen = self.current_gen();
+            self.worker
+                .request(gen, WorkKind::FetchArtwork(url.to_string()));
+        }
+    }
+
+    /// Neutral dark tile shown while live artwork loads (never demo art).
+    fn placeholder_art(&mut self, rect: Rect, radius: f32) {
+        self.rect(rect, COLOR_CARD, radius);
+        let icon = Rect::new(
+            rect.x + rect.w * 0.28,
+            rect.y + rect.h * 0.28,
+            rect.w * 0.44,
+            rect.h * 0.44,
+        );
+        self.icon(DrawKind::IconLibrary, icon, COLOR_TEXT_FAINT);
     }
 
     /// Emits a virtualized slice of rows for `count` items starting at `top`.
@@ -1593,20 +2523,15 @@ impl SpotifastApp {
 
     // -- screens -----------------------------------------------------------
 
-    /// Honest empty state for Home/Library when demo content is disabled.
+    /// Honest empty state for live screens without a signed-in account.
     ///
     /// Without Web API data there is nothing truthful to show: demo tracks
     /// must never masquerade as the user's library.
     fn draw_content_placeholder(&mut self) {
-        let (title, subtitle) = if self.spotify.is_logged_in() {
-            ("Signed in", "Your library is not loaded yet")
-        } else {
-            (
-                "Sign in to Spotify",
-                "Sign in under Settings or enable Demo mode",
-            )
-        };
-        self.draw_empty_state(title, subtitle);
+        self.draw_empty_state(
+            "Sign in to Spotify",
+            "Sign in under Settings or enable Demo mode",
+        );
     }
 
     /// Centered empty state with a Settings shortcut.
@@ -1630,8 +2555,8 @@ impl SpotifastApp {
     }
 
     fn draw_home(&mut self) {
-        if !self.spotify.settings.demo_mode {
-            self.draw_content_placeholder();
+        if !self.spotify.demo_mode() {
+            self.draw_live_home();
             return;
         }
         let content = self.content_rect();
@@ -1646,7 +2571,7 @@ impl SpotifastApp {
         let hero = Rect::new(x, y, width, 128.0);
         if self.rect_visible(hero) {
             self.gradient(hero, 0xFF1D_B954, 0xFF0C_3A1D, 16.0);
-            let texture = self.textures.get_or_create(seed_for("hero-discover"));
+            let texture = self.textures.demo_texture(seed_for("hero-discover"));
             self.art(
                 texture,
                 Rect::new(hero.right() - 112.0, y + 14.0, 100.0, 100.0),
@@ -1679,7 +2604,7 @@ impl SpotifastApp {
             };
             let (name, seed) = (playlist.name.clone(), seed_for(&playlist.id));
             self.rect(tile, COLOR_CARD, 10.0);
-            let texture = self.textures.get_or_create(seed);
+            let texture = self.textures.demo_texture(seed);
             self.art(
                 texture,
                 Rect::new(tile.x + 4.0, tile.y + 4.0, 48.0, 48.0),
@@ -1707,7 +2632,12 @@ impl SpotifastApp {
             let Some(track) = self.home.recently_played.get(index).cloned() else {
                 continue;
             };
-            self.song_row(&track, None, row.y, TapAction::PlayHome(index), None);
+            self.song_row(
+                &track,
+                None,
+                row.y,
+                RowActions::play(TapAction::PlayHome(index)),
+            );
         }
         y += 4.0 * ROW_H + 14.0;
 
@@ -1730,7 +2660,7 @@ impl SpotifastApp {
                 .get(index)
                 .map(|album| (album.name.clone(), seed_for(&album.id)))
                 .unwrap_or_else(|| ("Album".to_string(), index as u32));
-            let texture = self.textures.get_or_create(seed);
+            let texture = self.textures.demo_texture(seed);
             self.art(
                 texture,
                 Rect::new(tile.x, tile.y, release_w, release_w),
@@ -1750,8 +2680,8 @@ impl SpotifastApp {
     }
 
     fn draw_library(&mut self) {
-        if !self.spotify.settings.demo_mode {
-            self.draw_content_placeholder();
+        if !self.spotify.demo_mode() {
+            self.draw_live_library();
             return;
         }
         let content = self.content_rect();
@@ -1790,8 +2720,8 @@ impl SpotifastApp {
                 &track,
                 Some(index),
                 y,
-                TapAction::PlayLiked(index),
-                Some(TapAction::ToggleLikeRow(index)),
+                RowActions::play(TapAction::PlayLiked(index))
+                    .with_like(TapAction::ToggleLikeRow(index)),
             );
             self.visible_rows += 1;
         }
@@ -1804,46 +2734,11 @@ impl SpotifastApp {
         let width = self.vw() - PAD * 2.0;
         let mut y = content.y + 8.0 - offset;
 
-        let field = Rect::new(x, y, width, SEARCH_FIELD_H);
-        self.rect(field, COLOR_CARD, 12.0);
-        self.icon(
-            DrawKind::IconSearch,
-            Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
-            COLOR_TEXT_DIM,
-        );
-        if self.search_query.is_empty() {
-            self.text(
-                field.x + 46.0,
-                field.y + 16.0,
-                "Artists, songs, albums",
-                1.2,
-                COLOR_TEXT_FAINT,
-            );
-        } else {
-            self.text_max(
-                field.x + 46.0,
-                field.y + 16.0,
-                &self.search_query.clone(),
-                1.2,
-                COLOR_TEXT,
-                field.w - 70.0,
-            );
-            let clear = Rect::new(field.right() - 36.0, field.y + 12.0, 24.0, 24.0);
-            self.circle_center(clear.center().0, clear.center().1, 22.0, 0x33FF_FFFF);
-            self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
-            self.tap(clear, TapAction::ClearSearch);
-        }
-        self.tap(field, TapAction::FocusSearch);
+        self.draw_search_field(x, y, width);
         y += SEARCH_FIELD_H + 12.0;
 
-        if !self.spotify.settings.demo_mode {
-            // P0 has no live search yet: the demo library is the only data,
-            // and it must not be listed, filtered or played when Demo mode is
-            // off.
-            self.draw_empty_state(
-                "No live search yet",
-                "Enable Demo mode or wait for P1 live search/library",
-            );
+        if !self.spotify.demo_mode() {
+            self.draw_live_search();
             return;
         }
 
@@ -1899,8 +2794,8 @@ impl SpotifastApp {
                     &track,
                     None,
                     row_y,
-                    TapAction::PlayLiked(track_index),
-                    Some(TapAction::ToggleLikeRow(track_index)),
+                    RowActions::play(TapAction::PlayLiked(track_index))
+                        .with_like(TapAction::ToggleLikeRow(track_index)),
                 );
                 self.visible_rows += 1;
             }
@@ -1908,16 +2803,11 @@ impl SpotifastApp {
     }
 
     fn draw_playlist_detail(&mut self, index: usize) {
-        if !self.spotify.settings.demo_mode {
-            // The playlist list itself is demo content until P1 live data:
-            // never show its tracks without Demo mode.
-            self.draw_empty_state(
-                "No live library yet",
-                "Enable Demo mode or wait for P1 live search/library",
-            );
+        if !self.spotify.demo_mode() {
+            self.draw_live_playlist_detail(index);
             return;
         }
-        let Some(playlist) = self.playlists.get(index) else {
+        let Some(playlist) = self.detail_playlist(index) else {
             return;
         };
         let (name, description, owner, count, seed, tracks) = (
@@ -1935,7 +2825,7 @@ impl SpotifastApp {
         let top = content.y + 12.0 - offset;
 
         if top + 130.0 > content.y && top < content.bottom() {
-            let texture = self.textures.get_or_create(seed);
+            let texture = self.textures.demo_texture(seed);
             self.art(texture, Rect::new(x, top, 110.0, 110.0), 12.0);
             self.text_max_bold(x + 122.0, top + 8.0, &name, 1.9, COLOR_TEXT, width - 122.0);
             self.text_max(
@@ -1988,9 +2878,840 @@ impl SpotifastApp {
                 &track,
                 Some(position),
                 y,
-                TapAction::PlayPlaylist(index, position),
-                None,
+                RowActions::play(TapAction::PlayPlaylist(index, position)),
             );
+            self.visible_rows += 1;
+        }
+    }
+
+    // -- live screens ------------------------------------------------------
+
+    /// Small centered hint without a navigation button (loading states).
+    fn draw_hint(&mut self, title: &str, subtitle: &str) {
+        let content = self.content_rect();
+        let cx = self.vw() * 0.5;
+        let mut y = content.y + content.h * 0.30;
+        self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
+        y += 28.0;
+        self.text_center(cx, y, subtitle, 1.1, COLOR_TEXT_DIM);
+    }
+
+    fn artist_action(&self, artist_id: &str) -> Option<TapAction> {
+        (!artist_id.is_empty()).then(|| TapAction::OpenArtist(artist_id.to_string()))
+    }
+
+    fn draw_live_home(&mut self) {
+        if !self.spotify.is_logged_in() {
+            self.draw_content_placeholder();
+            return;
+        }
+        let content = self.content_rect();
+        let offset = self.scroll[0].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let mut y = content.y + 12.0 - offset;
+
+        let greeting = if self.live_home.greeting.is_empty() {
+            "Your music".to_string()
+        } else {
+            self.live_home.greeting.clone()
+        };
+        self.text_bold(x, y, &greeting, 2.2, COLOR_TEXT);
+        y += 38.0;
+
+        self.text_bold(x, y, "Recently played", 1.8, COLOR_TEXT);
+        y += 26.0;
+        let recent = self.live_home.recently_played.len().min(HOME_RECENT_MAX);
+        for index in 0..recent {
+            let row_y = y + index as f32 * ROW_H;
+            if row_y + ROW_H < content.y || row_y > content.bottom() {
+                continue;
+            }
+            let Some(track) = self.live_home.recently_played.get(index).cloned() else {
+                continue;
+            };
+            let mut actions = RowActions::play(TapAction::LivePlay(LiveSource::HomeRecent, index));
+            if let Some(artist) = self.artist_action(&track.artist_id) {
+                actions = actions.with_artist(artist);
+            }
+            self.song_row(&track, None, row_y, actions);
+            self.visible_rows += 1;
+        }
+        y += recent as f32 * ROW_H + 14.0;
+
+        self.text_bold(x, y, "Your playlists", 1.8, COLOR_TEXT);
+        y += 26.0;
+        let playlists = self.live_home.made_for_you.len().min(HOME_PLAYLIST_MAX);
+        let tile_w = (width - 10.0) * 0.5;
+        for index in 0..playlists {
+            let tile = Rect::new(
+                x + (index % 2) as f32 * (tile_w + 10.0),
+                y + (index / 2) as f32 * 66.0,
+                tile_w,
+                56.0,
+            );
+            if !self.rect_visible(tile) {
+                continue;
+            }
+            let Some((name, artwork)) = self
+                .live_home
+                .made_for_you
+                .get(index)
+                .map(|playlist| (playlist.name.clone(), playlist.artwork_url.clone()))
+            else {
+                continue;
+            };
+            self.rect(tile, COLOR_CARD, 10.0);
+            self.artwork_for(
+                artwork.as_deref(),
+                Rect::new(tile.x + 4.0, tile.y + 4.0, 48.0, 48.0),
+                6.0,
+            );
+            self.text_max_bold(
+                tile.x + 58.0,
+                tile.y + 21.0,
+                &name,
+                1.05,
+                COLOR_TEXT,
+                tile_w - 64.0,
+            );
+            self.tap(
+                tile,
+                TapAction::OpenLivePlaylist {
+                    origin: PlaylistOrigin::Home,
+                    index,
+                },
+            );
+        }
+        y += playlists.div_ceil(2) as f32 * 66.0 + 14.0;
+
+        self.text_bold(x, y, "Saved albums", 1.8, COLOR_TEXT);
+        y += 26.0;
+        let albums = self.live_home.new_releases.len().min(HOME_ALBUM_MAX);
+        let release_w = (width - 30.0) / 4.0;
+        for index in 0..albums {
+            let tile = Rect::new(
+                x + (index % 4) as f32 * (release_w + 10.0),
+                y + (index / 4) as f32 * (release_w + 26.0),
+                release_w,
+                release_w + 26.0,
+            );
+            if !self.rect_visible(tile) {
+                continue;
+            }
+            let Some((name, id, artwork)) = self.live_home.new_releases.get(index).map(|album| {
+                (
+                    album.name.clone(),
+                    album.id.clone(),
+                    album.artwork_url.clone(),
+                )
+            }) else {
+                continue;
+            };
+            self.artwork_for(
+                artwork.as_deref(),
+                Rect::new(tile.x, tile.y, release_w, release_w),
+                8.0,
+            );
+            self.text_max(
+                tile.x,
+                tile.y + release_w + 4.0,
+                &name,
+                1.0,
+                COLOR_TEXT_DIM,
+                release_w,
+            );
+            self.tap(tile, TapAction::OpenAlbum(id));
+        }
+    }
+
+    fn draw_live_library(&mut self) {
+        if !self.spotify.is_logged_in() {
+            self.draw_content_placeholder();
+            return;
+        }
+        let content = self.content_rect();
+        let offset = self.scroll[2].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let mut y = content.y + 8.0 - offset;
+
+        let pills = [
+            ("Liked", LibraryFilter::Liked),
+            ("Playlists", LibraryFilter::Playlists),
+            ("Albums", LibraryFilter::Albums),
+        ];
+        let mut pill_x = x;
+        for (label, filter) in pills {
+            let pill_w = font::measure_text_bold(label, 1.1) + 28.0;
+            let pill = Rect::new(pill_x, y, pill_w, 32.0);
+            let active = self.library_filter == filter;
+            self.rect(pill, if active { COLOR_ACCENT } else { COLOR_CARD }, 16.0);
+            self.text_bold(
+                pill_x + 14.0,
+                y + 9.0,
+                label,
+                1.1,
+                if active { 0xFF00_0000 } else { COLOR_TEXT },
+            );
+            self.tap(pill, TapAction::LibraryFilter(filter));
+            pill_x += pill_w + 8.0;
+        }
+        y += 44.0;
+
+        let button = Rect::new(x, y, 150.0, 36.0);
+        self.rect(button, COLOR_CARD, 18.0);
+        self.text_bold(x + 14.0, y + 10.0, "+ New Playlist", 1.1, COLOR_ACCENT);
+        self.tap(button, TapAction::NewPlaylist);
+        y += 48.0;
+
+        let list_top = y;
+        match self.library_filter {
+            LibraryFilter::Liked => {
+                let (first, last) = self.visible_range(list_top, self.live_liked_tracks.len());
+                for index in first..last {
+                    let row_y = list_top + index as f32 * ROW_H;
+                    if row_y + ROW_H < content.y || row_y > content.bottom() {
+                        continue;
+                    }
+                    let Some(track) = self.live_liked_tracks.get(index).cloned() else {
+                        continue;
+                    };
+                    let mut actions =
+                        RowActions::play(TapAction::LivePlay(LiveSource::LibraryLiked, index))
+                            .with_like(TapAction::LiveLike(LiveSource::LibraryLiked, index));
+                    if let Some(artist) = self.artist_action(&track.artist_id) {
+                        actions = actions.with_artist(artist);
+                    }
+                    self.song_row(&track, Some(index), row_y, actions);
+                    self.visible_rows += 1;
+                }
+            }
+            LibraryFilter::Playlists => {
+                let (first, last) = self.visible_range(list_top, self.live_playlists.len());
+                for index in first..last {
+                    let row_y = list_top + index as f32 * ROW_H;
+                    if row_y + ROW_H < content.y || row_y > content.bottom() {
+                        continue;
+                    }
+                    let Some((name, owner, count, artwork)) =
+                        self.live_playlists.get(index).map(|playlist| {
+                            (
+                                playlist.name.clone(),
+                                playlist.owner.clone(),
+                                playlist.track_count,
+                                playlist.artwork_url.clone(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+                    self.artwork_for(
+                        artwork.as_deref(),
+                        Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                        6.0,
+                    );
+                    self.text_max_bold(
+                        row.x + 52.0,
+                        row.y + 9.0,
+                        &name,
+                        1.3,
+                        COLOR_TEXT,
+                        row.w - 60.0,
+                    );
+                    let meta = format!("{owner} · {count} songs");
+                    self.text_max(
+                        row.x + 52.0,
+                        row.y + 28.0,
+                        &meta,
+                        1.0,
+                        COLOR_TEXT_DIM,
+                        row.w - 60.0,
+                    );
+                    self.tap(
+                        row,
+                        TapAction::OpenLivePlaylist {
+                            origin: PlaylistOrigin::Library,
+                            index,
+                        },
+                    );
+                    self.visible_rows += 1;
+                }
+            }
+            LibraryFilter::Albums => {
+                let (first, last) = self.visible_range(list_top, self.live_albums.len());
+                for index in first..last {
+                    let row_y = list_top + index as f32 * ROW_H;
+                    if row_y + ROW_H < content.y || row_y > content.bottom() {
+                        continue;
+                    }
+                    let Some((name, artist, id, artwork)) =
+                        self.live_albums.get(index).map(|album| {
+                            (
+                                album.name.clone(),
+                                album.artist.clone(),
+                                album.id.clone(),
+                                album.artwork_url.clone(),
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+                    self.artwork_for(
+                        artwork.as_deref(),
+                        Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                        6.0,
+                    );
+                    self.text_max_bold(
+                        row.x + 52.0,
+                        row.y + 9.0,
+                        &name,
+                        1.3,
+                        COLOR_TEXT,
+                        row.w - 60.0,
+                    );
+                    self.text_max(
+                        row.x + 52.0,
+                        row.y + 28.0,
+                        &artist,
+                        1.0,
+                        COLOR_TEXT_DIM,
+                        row.w - 60.0,
+                    );
+                    self.tap(row, TapAction::OpenAlbum(id));
+                    self.visible_rows += 1;
+                }
+            }
+        }
+    }
+
+    /// Search field shared by the demo and live search screens.
+    fn draw_search_field(&mut self, x: f32, y: f32, width: f32) {
+        let field = Rect::new(x, y, width, SEARCH_FIELD_H);
+        self.rect(field, COLOR_CARD, 12.0);
+        self.icon(
+            DrawKind::IconSearch,
+            Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
+            COLOR_TEXT_DIM,
+        );
+        if self.search_query.is_empty() {
+            self.text(
+                field.x + 46.0,
+                field.y + 16.0,
+                "Artists, songs, albums",
+                1.2,
+                COLOR_TEXT_FAINT,
+            );
+        } else {
+            let query = self.search_query.clone();
+            self.text_max(
+                field.x + 46.0,
+                field.y + 16.0,
+                &query,
+                1.2,
+                COLOR_TEXT,
+                field.w - 70.0,
+            );
+            let clear = Rect::new(field.right() - 36.0, field.y + 12.0, 24.0, 24.0);
+            self.circle_center(clear.center().0, clear.center().1, 22.0, 0x33FF_FFFF);
+            self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
+            self.tap(clear, TapAction::ClearSearch);
+        }
+        self.tap(field, TapAction::FocusSearch);
+    }
+
+    fn draw_live_search(&mut self) {
+        let content = self.content_rect();
+        let offset = self.scroll[1].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let mut y = content.y + 8.0 - offset;
+        self.draw_search_field(x, y, width);
+        y += SEARCH_FIELD_H + 12.0;
+
+        if !self.spotify.is_logged_in() {
+            self.draw_content_placeholder();
+            return;
+        }
+        if self.search_query.trim().is_empty() {
+            self.text(
+                x,
+                y + 8.0,
+                "Search songs, albums, artists and playlists",
+                1.2,
+                COLOR_TEXT_FAINT,
+            );
+            return;
+        }
+        let Some(results) = self.live_search.clone() else {
+            self.text(x, y + 8.0, "Searching...", 1.2, COLOR_TEXT_DIM);
+            return;
+        };
+        if results.tracks.is_empty()
+            && results.albums.is_empty()
+            && results.artists.is_empty()
+            && results.playlists.is_empty()
+        {
+            self.text(x, y + 20.0, "No results found", 1.4, COLOR_TEXT_DIM);
+            return;
+        }
+
+        if !results.tracks.is_empty() {
+            self.text_bold(x, y, "Tracks", 1.6, COLOR_TEXT);
+            y += 24.0;
+            for index in 0..results.tracks.len() {
+                let row_y = y + index as f32 * ROW_H;
+                if row_y + ROW_H < content.y || row_y > content.bottom() {
+                    continue;
+                }
+                let Some(track) = self
+                    .live_search
+                    .as_ref()
+                    .and_then(|results| results.tracks.get(index))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let mut actions =
+                    RowActions::play(TapAction::LivePlay(LiveSource::SearchTracks, index))
+                        .with_like(TapAction::LiveLike(LiveSource::SearchTracks, index));
+                if let Some(artist) = self.artist_action(&track.artist_id) {
+                    actions = actions.with_artist(artist);
+                }
+                self.song_row(&track, None, row_y, actions);
+                self.visible_rows += 1;
+            }
+            y += results.tracks.len() as f32 * ROW_H;
+        }
+
+        if !results.albums.is_empty() {
+            self.text_bold(x, y, "Albums", 1.6, COLOR_TEXT);
+            y += 24.0;
+            for index in 0..results.albums.len() {
+                let row_y = y + index as f32 * ROW_H;
+                if row_y + ROW_H < content.y || row_y > content.bottom() {
+                    continue;
+                }
+                let Some((name, artist, id, artwork)) =
+                    self.live_search.as_ref().and_then(|results| {
+                        results.albums.get(index).map(|album| {
+                            (
+                                album.name.clone(),
+                                album.artist.clone(),
+                                album.id.clone(),
+                                album.artwork_url.clone(),
+                            )
+                        })
+                    })
+                else {
+                    continue;
+                };
+                let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+                self.artwork_for(
+                    artwork.as_deref(),
+                    Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                    6.0,
+                );
+                self.text_max_bold(
+                    row.x + 52.0,
+                    row.y + 9.0,
+                    &name,
+                    1.3,
+                    COLOR_TEXT,
+                    row.w - 60.0,
+                );
+                self.text_max(
+                    row.x + 52.0,
+                    row.y + 28.0,
+                    &artist,
+                    1.0,
+                    COLOR_TEXT_DIM,
+                    row.w - 60.0,
+                );
+                self.tap(row, TapAction::OpenAlbum(id));
+                self.visible_rows += 1;
+            }
+            y += results.albums.len() as f32 * ROW_H;
+        }
+
+        if !results.artists.is_empty() {
+            self.text_bold(x, y, "Artists", 1.6, COLOR_TEXT);
+            y += 24.0;
+            for index in 0..results.artists.len() {
+                let row_y = y + index as f32 * ROW_H;
+                if row_y + ROW_H < content.y || row_y > content.bottom() {
+                    continue;
+                }
+                let Some((name, genres, id, artwork)) =
+                    self.live_search.as_ref().and_then(|results| {
+                        results.artists.get(index).map(|artist| {
+                            (
+                                artist.name.clone(),
+                                artist.genres.join(", "),
+                                artist.id.clone(),
+                                artist.artwork_url.clone(),
+                            )
+                        })
+                    })
+                else {
+                    continue;
+                };
+                let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+                self.artwork_for(
+                    artwork.as_deref(),
+                    Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                    20.0,
+                );
+                self.text_max_bold(
+                    row.x + 52.0,
+                    row.y + 9.0,
+                    &name,
+                    1.3,
+                    COLOR_TEXT,
+                    row.w - 60.0,
+                );
+                self.text_max(
+                    row.x + 52.0,
+                    row.y + 28.0,
+                    &genres,
+                    1.0,
+                    COLOR_TEXT_DIM,
+                    row.w - 60.0,
+                );
+                self.tap(row, TapAction::OpenArtist(id));
+                self.visible_rows += 1;
+            }
+            y += results.artists.len() as f32 * ROW_H;
+        }
+
+        if !results.playlists.is_empty() {
+            self.text_bold(x, y, "Playlists", 1.6, COLOR_TEXT);
+            y += 24.0;
+            for index in 0..results.playlists.len() {
+                let row_y = y + index as f32 * ROW_H;
+                if row_y + ROW_H < content.y || row_y > content.bottom() {
+                    continue;
+                }
+                let Some((name, owner, artwork)) = self.live_search.as_ref().and_then(|results| {
+                    results.playlists.get(index).map(|playlist| {
+                        (
+                            playlist.name.clone(),
+                            playlist.owner.clone(),
+                            playlist.artwork_url.clone(),
+                        )
+                    })
+                }) else {
+                    continue;
+                };
+                let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+                self.artwork_for(
+                    artwork.as_deref(),
+                    Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                    6.0,
+                );
+                self.text_max_bold(
+                    row.x + 52.0,
+                    row.y + 9.0,
+                    &name,
+                    1.3,
+                    COLOR_TEXT,
+                    row.w - 60.0,
+                );
+                self.text_max(
+                    row.x + 52.0,
+                    row.y + 28.0,
+                    &owner,
+                    1.0,
+                    COLOR_TEXT_DIM,
+                    row.w - 60.0,
+                );
+                self.tap(
+                    row,
+                    TapAction::OpenLivePlaylist {
+                        origin: PlaylistOrigin::Search,
+                        index,
+                    },
+                );
+                self.visible_rows += 1;
+            }
+        }
+    }
+
+    fn draw_live_playlist_detail(&mut self, _index: usize) {
+        let Some((name, description, owner, count, artwork)) =
+            self.opened_live_playlist().map(|playlist| {
+                (
+                    playlist.name.clone(),
+                    playlist.description.clone(),
+                    playlist.owner.clone(),
+                    playlist.track_count as usize,
+                    playlist.artwork_url.clone(),
+                )
+            })
+        else {
+            self.draw_hint("Playlist unavailable", "Sign in and open a playlist");
+            return;
+        };
+        let content = self.content_rect();
+        let offset = self.scroll[3].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let top = content.y + 12.0 - offset;
+
+        if top + 130.0 > content.y && top < content.bottom() {
+            self.artwork_for(artwork.as_deref(), Rect::new(x, top, 110.0, 110.0), 12.0);
+            self.text_max_bold(x + 122.0, top + 8.0, &name, 1.9, COLOR_TEXT, width - 122.0);
+            self.text_max(
+                x + 122.0,
+                top + 38.0,
+                &description,
+                1.0,
+                COLOR_TEXT_DIM,
+                width - 122.0,
+            );
+            let meta = format!("{owner} · {count} songs");
+            self.text_max(
+                x + 122.0,
+                top + 82.0,
+                &meta,
+                1.0,
+                COLOR_TEXT_FAINT,
+                width - 122.0,
+            );
+        }
+
+        let play_y = content.y + 132.0 - offset;
+        let play_button = Rect::new(x, play_y, 112.0, 40.0);
+        if self.rect_visible(play_button) {
+            self.rect(play_button, COLOR_ACCENT, 20.0);
+            self.icon(
+                DrawKind::IconPlay,
+                Rect::new(play_button.x + 12.0, play_button.y + 10.0, 20.0, 20.0),
+                0xFF00_0000,
+            );
+            self.text_bold(
+                play_button.x + 40.0,
+                play_button.y + 12.0,
+                "Play",
+                1.2,
+                0xFF00_0000,
+            );
+            self.tap(
+                play_button,
+                TapAction::LivePlay(LiveSource::PlaylistTracks, 0),
+            );
+        }
+
+        let list_top = content.y + 188.0 - offset;
+        let (first, last) = self.visible_range(list_top, self.live_playlist_tracks.len());
+        for position in first..last {
+            let row_y = list_top + position as f32 * ROW_H;
+            if row_y + ROW_H < content.y || row_y > content.bottom() {
+                continue;
+            }
+            let Some(track) = self.live_playlist_tracks.get(position).cloned() else {
+                continue;
+            };
+            let mut actions =
+                RowActions::play(TapAction::LivePlay(LiveSource::PlaylistTracks, position))
+                    .with_like(TapAction::LiveLike(LiveSource::PlaylistTracks, position));
+            if let Some(artist) = self.artist_action(&track.artist_id) {
+                actions = actions.with_artist(artist);
+            }
+            self.song_row(&track, Some(position), row_y, actions);
+            self.visible_rows += 1;
+        }
+    }
+
+    fn draw_album_detail(&mut self, album_id: &str) {
+        let content = self.content_rect();
+        let Some(album) = self.live_album_detail.clone() else {
+            self.draw_hint("Loading album", "Fetching the album from Spotify");
+            return;
+        };
+        if album.id != album_id {
+            // A result for a previously opened album is never rendered as
+            // this one.
+            self.draw_hint("Loading album", "Fetching the album from Spotify");
+            return;
+        }
+        let offset = self.scroll[6].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let top = content.y + 12.0 - offset;
+
+        if top + 132.0 > content.y && top < content.bottom() {
+            self.artwork_for(
+                album.artwork_url.as_deref(),
+                Rect::new(x, top, 120.0, 120.0),
+                12.0,
+            );
+            self.text_max_bold(
+                x + 132.0,
+                top + 4.0,
+                &album.name,
+                1.8,
+                COLOR_TEXT,
+                width - 132.0,
+            );
+            self.text_max(
+                x + 132.0,
+                top + 36.0,
+                &album.artist,
+                1.1,
+                COLOR_ACCENT,
+                width - 132.0,
+            );
+            let artist_id = album
+                .tracks
+                .iter()
+                .find_map(|track| (!track.artist_id.is_empty()).then(|| track.artist_id.clone()));
+            if let Some(artist_id) = artist_id {
+                self.tap(
+                    Rect::new(x + 132.0, top + 34.0, width - 132.0, 22.0),
+                    TapAction::OpenArtist(artist_id),
+                );
+            }
+            if album.year > 0 {
+                self.text(
+                    x + 132.0,
+                    top + 64.0,
+                    &album.year.to_string(),
+                    1.0,
+                    COLOR_TEXT_FAINT,
+                );
+            }
+            let count = format!("{} songs", album.tracks.len());
+            self.text(x + 132.0, top + 86.0, &count, 1.0, COLOR_TEXT_FAINT);
+        }
+
+        let list_top = content.y + 144.0 - offset;
+        let (first, last) = self.visible_range(list_top, album.tracks.len());
+        for index in first..last {
+            let row_y = list_top + index as f32 * ROW_H;
+            if row_y + ROW_H < content.y || row_y > content.bottom() {
+                continue;
+            }
+            let Some(track) = album.tracks.get(index).cloned() else {
+                continue;
+            };
+            let mut actions = RowActions::play(TapAction::LivePlay(LiveSource::AlbumTracks, index))
+                .with_like(TapAction::LiveLike(LiveSource::AlbumTracks, index));
+            if let Some(artist) = self.artist_action(&track.artist_id) {
+                actions = actions.with_artist(artist);
+            }
+            if !track.uri.is_empty() {
+                if let Some(playlist_id) = self.live_playlists.first().map(|pl| pl.id.clone()) {
+                    actions = actions.with_add(TapAction::AddTrackToPlaylist {
+                        playlist_id,
+                        track_uri: track.uri.clone(),
+                    });
+                }
+            }
+            self.song_row(&track, Some(index), row_y, actions);
+            self.visible_rows += 1;
+        }
+        if album.tracks.is_empty() {
+            self.text(
+                x,
+                list_top + 8.0,
+                "No tracks in this album",
+                1.1,
+                COLOR_TEXT_DIM,
+            );
+        }
+    }
+
+    fn draw_artist_detail(&mut self, artist_id: &str) {
+        let content = self.content_rect();
+        let Some(detail) = self.live_artist_detail.clone() else {
+            self.draw_hint("Loading artist", "Fetching the artist from Spotify");
+            return;
+        };
+        if detail.artist.id != artist_id {
+            self.draw_hint("Loading artist", "Fetching the artist from Spotify");
+            return;
+        }
+        let offset = self.scroll[7].offset;
+        let x = PAD;
+        let width = self.vw() - PAD * 2.0;
+        let top = content.y + 12.0 - offset;
+
+        if top + 116.0 > content.y && top < content.bottom() {
+            self.artwork_for(
+                detail.artist.artwork_url.as_deref(),
+                Rect::new(x, top, 100.0, 100.0),
+                50.0,
+            );
+            self.text_max_bold(
+                x + 112.0,
+                top + 4.0,
+                &detail.artist.name,
+                2.0,
+                COLOR_TEXT,
+                width - 112.0,
+            );
+            let genres = detail.artist.genres.join(", ");
+            self.text_max(
+                x + 112.0,
+                top + 36.0,
+                &genres,
+                1.0,
+                COLOR_TEXT_DIM,
+                width - 112.0,
+            );
+            let followers = format!("{} followers", detail.artist.followers);
+            self.text(x + 112.0, top + 66.0, &followers, 1.0, COLOR_TEXT_FAINT);
+        }
+
+        let mut y = content.y + 116.0 + 12.0 - offset;
+        self.text_bold(x, y, "Discography", 1.6, COLOR_TEXT);
+        y += 26.0;
+        for index in 0..detail.albums.len() {
+            let row_y = y + index as f32 * ROW_H;
+            if row_y + ROW_H < content.y || row_y > content.bottom() {
+                continue;
+            }
+            let Some((name, id, artwork, year)) = detail.albums.get(index).map(|album| {
+                (
+                    album.name.clone(),
+                    album.id.clone(),
+                    album.artwork_url.clone(),
+                    album.year,
+                )
+            }) else {
+                continue;
+            };
+            let row = Rect::new(x, row_y, width, ROW_H - 4.0);
+            self.artwork_for(
+                artwork.as_deref(),
+                Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0),
+                6.0,
+            );
+            self.text_max_bold(
+                row.x + 52.0,
+                row.y + 9.0,
+                &name,
+                1.3,
+                COLOR_TEXT,
+                row.w - 60.0,
+            );
+            let meta = if year > 0 {
+                year.to_string()
+            } else {
+                "Album".to_string()
+            };
+            self.text_max(
+                row.x + 52.0,
+                row.y + 28.0,
+                &meta,
+                1.0,
+                COLOR_TEXT_DIM,
+                row.w - 60.0,
+            );
+            self.tap(row, TapAction::OpenAlbum(id));
             self.visible_rows += 1;
         }
     }
@@ -2011,8 +3732,7 @@ impl SpotifastApp {
         let art_size = (width - 96.0).min(content.h * 0.36).clamp(96.0, 320.0);
         let art_x = (width - art_size) * 0.5;
         let art = Rect::new(art_x, content.y + 18.0, art_size, art_size);
-        let texture = self.textures.get_or_create(seed_for(&track.album_id));
-        self.art(texture, art, 14.0);
+        self.track_art(&track, art, 14.0);
         let mut y = art.bottom() + 18.0;
 
         let title_w = width - 64.0;
@@ -2136,7 +3856,7 @@ impl SpotifastApp {
         let width = self.vw() - PAD * 2.0;
         let mut y = content.y + 10.0 - offset;
 
-        let demo_mode = self.spotify.settings.demo_mode;
+        let demo_mode = self.spotify.demo_mode();
         self.settings_toggle_row(
             x,
             y,
@@ -2147,7 +3867,7 @@ impl SpotifastApp {
         );
         y += SETTINGS_ROW_H;
 
-        let perf_hud = self.spotify.settings.show_perf_hud;
+        let perf_hud = self.spotify.show_perf_hud();
         self.settings_toggle_row(
             x,
             y,
@@ -2181,7 +3901,7 @@ impl SpotifastApp {
         let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
         self.rect(row, COLOR_SURFACE, 10.0);
         self.text(row.x + 14.0, row.y + 18.0, "Disk cache", 1.3, COLOR_TEXT);
-        let value = format!("{} MB", self.spotify.settings.disk_cache_mb);
+        let value = format!("{} MB", self.spotify.disk_cache_mb());
         let value_w = font::measure_text(&value, 1.1);
         self.text(
             row.right() - 14.0 - value_w,
@@ -2245,7 +3965,7 @@ impl SpotifastApp {
     }
 
     fn client_id_settings_row(&mut self, x: f32, y: f32, width: f32) {
-        let client_id = self.spotify.settings.client_id.clone();
+        let client_id = self.spotify.client_id();
         let focused = self.client_id_focused;
         let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
         self.rect(row, COLOR_SURFACE, 10.0);
@@ -2332,7 +4052,7 @@ impl SpotifastApp {
                 format!("{name} (@{})", profile.id)
             };
             (value, "Log out", TapAction::AccountAction)
-        } else if self.spotify.settings.client_id.trim().is_empty() {
+        } else if self.spotify.client_id().trim().is_empty() {
             (
                 "Set Client ID first".to_string(),
                 "Set",
@@ -2457,23 +4177,55 @@ mod tests {
             .unwrap_or_else(|| panic!("missing tap target {action:?}"))
     }
 
-    /// Loopback HTTP server answering the OAuth token exchange and `/v1/me`.
+    /// Runs frames until `done` or a 5 s deadline: the worker is a real thread.
+    fn pump_until(
+        app: &mut SpotifastApp,
+        label: &str,
+        mut done: impl FnMut(&SpotifastApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = app.tick_and_build_frame(0.016);
+            if done(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {label}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// One loopback HTTP response: status, headers, body.
+    type LoopbackResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+    /// Loopback HTTP server with a pluggable route handler.
+    ///
+    /// Serves requests one at a time with `Connection: close`; every request
+    /// line is recorded so tests can assert which endpoints were hit.
     struct LoopbackServer {
         address: std::net::SocketAddr,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl LoopbackServer {
-        fn spawn() -> Self {
+        fn spawn<F>(handler: F) -> Self
+        where
+            F: Fn(&str) -> LoopbackResponse + Send + 'static,
+        {
             use std::io::{Read, Write};
             use std::sync::atomic::{AtomicBool, Ordering};
-            use std::sync::Arc;
+            use std::sync::{Arc, Mutex};
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             listener.set_nonblocking(true).expect("nonblocking");
             let address = listener.local_addr().expect("address");
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = Arc::clone(&stop);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
             let handle = std::thread::spawn(move || {
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -2490,24 +4242,33 @@ mod tests {
                                     break;
                                 }
                             }
-                            let head = String::from_utf8_lossy(&request);
-                            let body = if head.starts_with("POST /api/token") {
-                                r#"{"access_token":"AT","token_type":"Bearer","expires_in":3600,"refresh_token":"RT"}"#
-                            } else if head.starts_with("GET /v1/me") {
-                                r#"{"id":"user-1","display_name":"User One","email":null}"#
-                            } else {
-                                ""
+                            let head = String::from_utf8_lossy(&request).into_owned();
+                            let request_line = head.lines().next().unwrap_or("").to_string();
+                            recorded
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner())
+                                .push(request_line);
+                            let (status, mut headers, body) = handler(&head);
+                            headers.push(("Content-Length".to_string(), body.len().to_string()));
+                            headers.push(("Connection".to_string(), "close".to_string()));
+                            let reason = match status {
+                                200 => "OK",
+                                201 => "Created",
+                                204 => "No Content",
+                                400 => "Bad Request",
+                                404 => "Not Found",
+                                429 => "Too Many Requests",
+                                500 => "Internal Server Error",
+                                _ => "Status",
                             };
-                            let status = if body.is_empty() {
-                                "404 Not Found"
-                            } else {
-                                "200 OK"
-                            };
-                            let response = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
+                            let mut response = format!("HTTP/1.1 {status} {reason}\r\n");
+                            for (name, value) in headers {
+                                response.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            response.push_str("\r\n");
+                            let mut bytes = response.into_bytes();
+                            bytes.extend_from_slice(&body);
+                            let _ = stream.write_all(&bytes);
                         }
                         Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -2520,11 +4281,26 @@ mod tests {
                 address,
                 stop,
                 handle: Some(handle),
+                requests,
             }
         }
 
         fn url(&self, path: &str) -> String {
             format!("http://{}{}", self.address, path)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn request_count(&self, prefix: &str) -> usize {
+            self.requests()
+                .iter()
+                .filter(|line| line.starts_with(prefix))
+                .count()
         }
     }
 
@@ -2534,6 +4310,31 @@ mod tests {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+        }
+    }
+
+    fn json_headers() -> Vec<(String, String)> {
+        vec![("Content-Type".to_string(), "application/json".to_string())]
+    }
+
+    /// OAuth token exchange plus `/v1/me` for the login round-trip tests.
+    fn login_routes(head: &str) -> LoopbackResponse {
+        let line = head.lines().next().unwrap_or("");
+        if line.starts_with("POST /api/token") {
+            (
+                200,
+                json_headers(),
+                br#"{"access_token":"AT","token_type":"Bearer","expires_in":3600,"refresh_token":"RT"}"#
+                    .to_vec(),
+            )
+        } else if line.starts_with("GET /v1/me") {
+            (
+                200,
+                json_headers(),
+                br#"{"id":"user-1","display_name":"User One","email":null}"#.to_vec(),
+            )
+        } else {
+            (404, Vec::new(), Vec::new())
         }
     }
 
@@ -2706,7 +4507,8 @@ mod tests {
     fn search_with_demo_mode_off_lists_nothing_and_cannot_play() {
         let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
-        app.spotify.settings.demo_mode = false;
+        app.spotify
+            .update_settings(|settings| settings.demo_mode = false);
         app.set_screen(Screen::Search);
 
         let needle: String = app.liked_tracks[0].title.chars().take(3).collect();
@@ -2763,8 +4565,8 @@ mod tests {
             Screen::NowPlaying,
             Screen::Settings,
         ];
-        for screen in screens {
-            app.set_screen(screen);
+        for screen in &screens {
+            app.set_screen(screen.clone());
             let _ = app.tick_and_build_frame(0.016);
             for (id, image) in app.take_pending_texture_uploads() {
                 renderer.upload_texture(id, &image);
@@ -2836,21 +4638,21 @@ mod tests {
         }
         // Non-ASCII input is rejected: client ids are ASCII.
         app.handle_input(InputEvent::TextInput('é'));
-        assert_eq!(app.spotify.settings.client_id, "client-abc");
+        assert_eq!(app.spotify.client_id(), "client-abc");
         app.handle_input(InputEvent::Backspace);
-        assert_eq!(app.spotify.settings.client_id, "client-ab");
+        assert_eq!(app.spotify.client_id(), "client-ab");
 
         let actions = app.handle_input(InputEvent::BackKey);
         assert_eq!(actions, vec![PlatformAction::HideSoftKeyboard]);
         assert!(!app.client_id_focused);
         // Unfocused text input no longer edits the field.
         app.handle_input(InputEvent::TextInput('x'));
-        assert_eq!(app.spotify.settings.client_id, "client-ab");
+        assert_eq!(app.spotify.client_id(), "client-ab");
 
         // A restart on the same data directory restores the client id but
         // never invents a login.
         let restarted = SpotifastApp::new(dir.path());
-        assert_eq!(restarted.spotify.settings.client_id, "client-ab");
+        assert_eq!(restarted.spotify.client_id(), "client-ab");
         assert!(!restarted.spotify.is_logged_in());
         assert!(matches!(
             &restarted.account_status,
@@ -2902,7 +4704,8 @@ mod tests {
     #[test]
     fn browser_open_failure_resolves_a_pending_login() {
         let (_dir, mut app) = test_app();
-        app.spotify.settings.client_id = "client-abc".into();
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
         let _ = app.spotify.try_begin_oauth_url().expect("configured");
         app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
         app.account_status = AccountStatus::AuthInProgress;
@@ -2961,7 +4764,7 @@ mod tests {
         let row = find_target(&app, &TapAction::ToggleDemoMode);
         tap_rect(&mut app, row);
 
-        assert!(!app.spotify.settings.demo_mode);
+        assert!(!app.spotify.demo_mode());
         // No demo track stays visible or audible without the DEMO badge.
         assert!(app.now_playing.is_none());
         assert!(!app.playback_snapshot().playing);
@@ -3006,12 +4809,13 @@ mod tests {
 
     #[test]
     fn oauth_loopback_login_persists_profile_and_logout_clears_session() {
-        let server = LoopbackServer::spawn();
+        let server = LoopbackServer::spawn(login_routes);
         let token_url = server.url("/api/token");
         let api_base = server.url("/v1");
 
         let dir = TestDir::new("oauth-e2e");
-        let mut app = SpotifastApp::new(dir.path());
+        let mut app =
+            SpotifastApp::new_with_endpoints(dir.path(), token_url.clone(), api_base.clone());
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Settings);
         let _ = app.tick_and_build_frame(0.016);
@@ -3027,13 +4831,15 @@ mod tests {
             .iter()
             .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
 
-        // Deep link -> token exchange -> /v1/me, exactly as the Android
-        // intent path does it.
+        // Deep link -> worker: token exchange + /v1/me off the event loop,
+        // exactly as the Android intent path does it.
         let state = app.spotify.pending_pkce().expect("pending pkce").state;
         let redirect = format!("spotifast://callback?code=the-code&state={state}");
-        let profile = app
-            .handle_oauth_callback_at(&token_url, &api_base, &redirect)
-            .expect("loopback login");
+        app.handle_input(InputEvent::DeepLink(redirect));
+        pump_until(&mut app, "login", |app| {
+            matches!(app.account_status, AccountStatus::LoggedIn(_))
+        });
+        let profile = app.spotify.profile().expect("profile stored");
         assert_eq!(profile.id, "user-1");
         assert_eq!(profile.display_name, "User One");
         assert!(app.spotify.is_logged_in());
@@ -3050,7 +4856,7 @@ mod tests {
         assert!(dir.path().join("tokens.bin").exists());
 
         // Restart: session and profile come back from disk.
-        let mut restarted = SpotifastApp::new(dir.path());
+        let mut restarted = SpotifastApp::new_with_endpoints(dir.path(), token_url, api_base);
         assert!(restarted.spotify.is_logged_in());
         assert_eq!(
             restarted
@@ -3093,7 +4899,7 @@ mod tests {
         let _ = app.tick_and_build_frame(0.016);
         let toggle = find_target(&app, &TapAction::ToggleDemoMode);
         tap_rect(&mut app, toggle);
-        assert!(!app.spotify.settings.demo_mode);
+        assert!(!app.spotify.demo_mode());
 
         // Library: no demo rows dressed up as the user's liked songs.
         app.set_screen(Screen::Library);
@@ -3133,5 +4939,575 @@ mod tests {
             .tap_targets
             .iter()
             .any(|target| matches!(target.action, TapAction::PlayPlaylist(..))));
+    }
+
+    // -- live worker end-to-end tests ---------------------------------------
+
+    const COVER_JPEG: &[u8] = include_bytes!("../../spotifast-codec/tests/fixtures/jpeg_420.jpg");
+
+    fn json_response(body: &str) -> LoopbackResponse {
+        (200, json_headers(), body.as_bytes().to_vec())
+    }
+
+    /// `Host` header of a request, so served artwork URLs point back here.
+    fn host_of(head: &str) -> String {
+        head.lines()
+            .find_map(|line| line.strip_prefix("Host: "))
+            .unwrap_or("127.0.0.1:1")
+            .trim()
+            .to_string()
+    }
+
+    /// Every Web API route the live screens use, including real JPEG artwork.
+    fn live_routes(head: &str) -> LoopbackResponse {
+        let line = head.lines().next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+        let art = format!("http://{}/art/cover.jpg", host_of(head));
+        let track = |id: &str, title: &str| {
+            format!(
+                r#"{{"id":"{id}","uri":"spotify:track:{id}","name":"{title}","artists":[{{"id":"artist-1","name":"Artist One"}}],"album":{{"id":"album-1","name":"Album One","images":[{{"url":"{art}"}}]}},"duration_ms":180000}}"#
+            )
+        };
+        match (method, path) {
+            ("GET", "/v1/me") => json_response(r#"{"id":"user-1","display_name":"User One"}"#),
+            ("GET", "/v1/me/player/recently-played") => json_response(&format!(
+                r#"{{"items":[{{"track":{}}},{{"track":{}}}]}}"#,
+                track("t1", "Night Drive"),
+                track("t2", "Second Song")
+            )),
+            ("GET", "/v1/me/playlists") => json_response(&format!(
+                r#"{{"items":[
+                    {{"id":"p1","name":"Mix One","description":"first","owner":{{"display_name":"User One"}},"tracks":{{"total":2}},"images":[{{"url":"{art}"}}]}},
+                    {{"id":"p2","name":"Mix Two","description":"second","owner":{{"display_name":"User One"}},"tracks":{{"total":1}},"images":[{{"url":"{art}"}}]}},
+                    {{"id":"p3","name":"Mix Three","description":"third","owner":{{"display_name":"User One"}},"tracks":{{"total":0}},"images":[]}}
+                ]}}"#
+            )),
+            ("GET", "/v1/me/tracks") => json_response(&format!(
+                r#"{{"items":[{{"track":{}}},{{"track":{}}}]}}"#,
+                track("t1", "Night Drive"),
+                track("t2", "Second Song")
+            )),
+            ("GET", "/v1/me/albums") => json_response(&format!(
+                r#"{{"items":[{{"album":{{"id":"album-1","name":"Album One","artists":[{{"name":"Artist One"}}],"release_date":"2024-05-01","images":[{{"url":"{art}"}}],"tracks":{{"items":[{}]}}}}}}]}}"#,
+                track("t1", "Night Drive")
+            )),
+            ("GET", "/v1/search") => json_response(&format!(
+                r#"{{"tracks":{{"items":[{}]}},"albums":{{"items":[{{"id":"album-1","name":"Album One","artists":[{{"name":"Artist One"}}],"images":[{{"url":"{art}"}}]}}]}},"artists":{{"items":[{{"id":"artist-1","name":"Artist One","genres":["rock"],"followers":{{"total":1234}},"images":[{{"url":"{art}"}}]}}]}},"playlists":{{"items":[{{"id":"p9","name":"Found Mix","owner":{{"display_name":"Someone"}},"images":[]}}]}}}}"#,
+                track("t3", "Found Song")
+            )),
+            ("GET", "/v1/albums/album-1") => json_response(&format!(
+                r#"{{"id":"album-1","name":"Album One","artists":[{{"name":"Artist One"}}],"release_date":"2024-05-01","images":[{{"url":"{art}"}}],"tracks":{{"items":[{}]}}}}"#,
+                track("t1", "Night Drive")
+            )),
+            ("GET", "/v1/artists/artist-1") => json_response(&format!(
+                r#"{{"id":"artist-1","name":"Artist One","genres":["rock","indie"],"followers":{{"total":1234}},"images":[{{"url":"{art}"}}]}}"#
+            )),
+            ("GET", "/v1/artists/artist-1/albums") => json_response(&format!(
+                r#"{{"items":[
+                    {{"id":"album-1","name":"Album One","artists":[{{"name":"Artist One"}}],"release_date":"2024-05-01","images":[{{"url":"{art}"}}]}},
+                    {{"id":"album-2","name":"Album Two","artists":[{{"name":"Artist One"}}],"release_date":"2022-01-01","images":[]}}
+                ]}}"#
+            )),
+            ("GET", "/v1/playlists/p1/tracks") => json_response(&format!(
+                r#"{{"items":[{{"track":{}}}]}}"#,
+                track("t1", "Night Drive")
+            )),
+            ("GET", "/art/cover.jpg") => (
+                200,
+                vec![("Content-Type".to_string(), "image/jpeg".to_string())],
+                COVER_JPEG.to_vec(),
+            ),
+            ("PUT", "/v1/me/tracks") | ("DELETE", "/v1/me/tracks") => (204, Vec::new(), Vec::new()),
+            ("POST", "/v1/users/user-1/playlists") => (
+                201,
+                json_headers(),
+                br#"{"id":"p-new","name":"Spotifast Mix 4","tracks":{"total":0}}"#.to_vec(),
+            ),
+            ("POST", "/v1/playlists/p1/tracks") => (
+                201,
+                json_headers(),
+                br#"{"snapshot_id":"snapshot-1"}"#.to_vec(),
+            ),
+            _ => (404, Vec::new(), Vec::new()),
+        }
+    }
+
+    /// App in live mode with a persisted grant and the loopback endpoints.
+    fn live_app(server: &LoopbackServer) -> (TestDir, SpotifastApp) {
+        use spotifast_store::model::AppSettings;
+        let dir = TestDir::new("live");
+        let tokens = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).expect("save tokens");
+        SettingsStore::save(
+            &dir.path(),
+            &AppSettings {
+                demo_mode: false,
+                ..AppSettings::default()
+            },
+        )
+        .expect("save settings");
+        let app = SpotifastApp::new_with_endpoints(
+            dir.path(),
+            server.url("/api/token"),
+            server.url("/v1"),
+        );
+        (dir, app)
+    }
+
+    #[test]
+    fn live_worker_loads_home_library_search_album_and_artist() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+
+        // Home: profile recovered from /v1/me and the feed loaded off-thread.
+        pump_until(&mut app, "home", |app| {
+            !app.live_home.recently_played.is_empty()
+        });
+        assert_eq!(app.live_home.recently_played[0].title, "Night Drive");
+        assert_eq!(
+            app.spotify.profile().map(|profile| profile.id),
+            Some("user-1".into())
+        );
+        assert!(
+            app.home.recently_played.is_empty(),
+            "demo list stays separate"
+        );
+
+        // Library: liked songs, playlists and saved albums in one worker pass.
+        app.set_screen(Screen::Library);
+        pump_until(&mut app, "library", |app| {
+            !app.live_liked_tracks.is_empty()
+                && !app.live_playlists.is_empty()
+                && !app.live_albums.is_empty()
+        });
+        assert_eq!(app.live_liked_tracks.len(), 2);
+        assert_eq!(app.live_playlists.len(), 3);
+        assert_eq!(app.live_albums[0].id, "album-1");
+
+        // Filter pills switch the live list.
+        let _ = app.tick_and_build_frame(0.016);
+        let pill = find_target(&app, &TapAction::LibraryFilter(LibraryFilter::Playlists));
+        tap_rect(&mut app, pill);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_eq!(app.library_filter, LibraryFilter::Playlists);
+
+        // Opening the first playlist loads its tracks through the worker.
+        let playlist_row = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::OpenLivePlaylist {
+                    origin: PlaylistOrigin::Library,
+                    index: 0,
+                } => Some(target.rect),
+                _ => None,
+            })
+            .expect("playlist row");
+        tap_rect(&mut app, playlist_row);
+        assert_eq!(app.screen(), Screen::PlaylistDetail(0));
+        pump_until(&mut app, "playlist tracks", |app| {
+            !app.live_playlist_tracks.is_empty()
+        });
+        assert_eq!(app.live_playlist_tracks[0].title, "Night Drive");
+
+        // Search: the query is only sent after the debounce.
+        app.set_screen(Screen::Search);
+        for ch in "night".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        assert_eq!(server.request_count("GET /v1/search"), 0, "debounce first");
+        pump_until(&mut app, "search", |app| app.live_search.is_some());
+        assert!(!app.live_search.as_ref().unwrap().tracks.is_empty());
+        assert_eq!(
+            app.live_search.as_ref().unwrap().artists[0].name,
+            "Artist One"
+        );
+
+        // Album detail from the search album row.
+        let _ = app.tick_and_build_frame(0.016);
+        let album_row = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::OpenAlbum(id) if id == "album-1" => Some(target.rect),
+                _ => None,
+            })
+            .expect("album row");
+        tap_rect(&mut app, album_row);
+        pump_until(&mut app, "album", |app| app.live_album_detail.is_some());
+        assert_eq!(app.live_album_detail.as_ref().unwrap().id, "album-1");
+        assert_eq!(app.live_album_detail.as_ref().unwrap().tracks.len(), 1);
+
+        // Artist detail from the album's artist link.
+        let _ = app.tick_and_build_frame(0.016);
+        let artist_link = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::OpenArtist(_) => Some(target.rect),
+                _ => None,
+            })
+            .expect("artist link");
+        tap_rect(&mut app, artist_link);
+        pump_until(&mut app, "artist", |app| app.live_artist_detail.is_some());
+        let detail = app.live_artist_detail.as_ref().unwrap();
+        assert_eq!(detail.artist.name, "Artist One");
+        assert_eq!(detail.artist.followers, 1234);
+        assert_eq!(detail.albums.len(), 2);
+
+        // Discography opens another album.
+        let _ = app.tick_and_build_frame(0.016);
+        let album_two = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::OpenAlbum(id) if id == "album-2" => Some(target.rect),
+                _ => None,
+            })
+            .expect("discography album");
+        tap_rect(&mut app, album_two);
+        assert_eq!(app.screen(), Screen::AlbumDetail("album-2".into()));
+    }
+
+    #[test]
+    fn live_artwork_is_fetched_decoded_resized_and_rendered() {
+        use spotifast_codec::image::{decode_auto, resize_bilinear};
+
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        pump_until(&mut app, "home", |app| {
+            !app.live_home.recently_played.is_empty()
+        });
+        // Layout requests the artwork; the worker downloads and decodes it.
+        pump_until(&mut app, "artwork", |app| {
+            !app.textures.live_by_url.is_empty()
+        });
+        assert!(server.request_count("GET /art/cover.jpg") >= 1);
+
+        let uploads = app.take_pending_texture_uploads();
+        let expected = resize_bilinear(
+            &decode_auto(COVER_JPEG).expect("fixture decodes"),
+            crate::worker::ARTWORK_TEXTURE_SIZE,
+            crate::worker::ARTWORK_TEXTURE_SIZE,
+        );
+        let (_, image) = uploads
+            .iter()
+            .find(|(_, image)| image.width == crate::worker::ARTWORK_TEXTURE_SIZE)
+            .expect("decoded live artwork was queued for upload");
+        assert_eq!(image, &expected, "real JPEG decoded, not procedural art");
+        assert!(
+            app.textures.demo_by_seed.is_empty(),
+            "live mode never creates procedural demo art"
+        );
+
+        // The real artwork renders through the software renderer.
+        let mut renderer = SoftwareRenderer::new(540, 960);
+        for (id, image) in uploads {
+            renderer.upload_texture(id, &image);
+        }
+        let (draw_list, _) = app.tick_and_build_frame(0.0);
+        let frame = renderer.render(draw_list);
+        let lit = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 12 || px[1] > 12 || px[2] > 12)
+            .count();
+        assert!(lit > 1_000, "rendered frame only lit {lit} pixels");
+    }
+
+    #[test]
+    fn playlist_detail_header_follows_the_open_id_across_reorders() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.spotify
+            .update_settings(|settings| settings.demo_mode = false);
+        let playlist = |id: &str, name: &str| spotifast_store::model::Playlist {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        app.live_playlists = vec![playlist("A", "Playlist A"), playlist("B", "Playlist B")];
+        // "B" is open while the list still has it at index 1.
+        app.live_playlist_open = Some("B".into());
+        app.set_screen(Screen::PlaylistDetail(0));
+
+        // A stale index must never select the header of a different playlist.
+        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), Some("B"));
+
+        // A late Library refresh reorders the list: the open id still wins.
+        app.live_playlists.swap(0, 1);
+        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), Some("B"));
+        assert_eq!(app.detail_playlist(1).map(|pl| pl.id.as_str()), Some("B"));
+
+        // Closing the playlist falls back to the placeholder, never to A.
+        app.live_playlist_open = None;
+        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), None);
+    }
+
+    #[test]
+    fn like_toggle_is_optimistic_and_reverts_on_api_error() {
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            if line.starts_with("DELETE /v1/me/tracks?ids=t1") {
+                (
+                    500,
+                    json_headers(),
+                    br#"{"error":{"status":500,"message":"boom"}}"#.to_vec(),
+                )
+            } else {
+                live_routes(head)
+            }
+        });
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Library);
+        pump_until(&mut app, "library", |app| app.live_liked_tracks.len() >= 2);
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Saved tracks arrive liked: the heart starts filled (Rule 1).
+        assert!(app.live_liked_tracks.iter().all(|track| track.liked));
+
+        // First row: liked -> optimistic unlike -> DELETE 500 -> reverted.
+        let heart = find_target(&app, &TapAction::LiveLike(LiveSource::LibraryLiked, 0));
+        tap_rect(&mut app, heart);
+        assert!(
+            !app.live_liked_tracks[0].liked,
+            "optimistic flip is immediate"
+        );
+        pump_until(&mut app, "revert", |app| app.pending_likes.is_empty());
+        assert!(
+            app.live_liked_tracks[0].liked,
+            "an API error reverts the optimistic flip"
+        );
+        assert_eq!(server.request_count("DELETE /v1/me/tracks"), 1);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Spotify API request failed")
+        );
+
+        // Second row: liked -> DELETE 204 -> stays unliked.
+        let _ = app.tick_and_build_frame(0.016);
+        let heart = find_target(&app, &TapAction::LiveLike(LiveSource::LibraryLiked, 1));
+        tap_rect(&mut app, heart);
+        assert!(!app.live_liked_tracks[1].liked);
+        pump_until(&mut app, "unlike confirmed", |app| {
+            app.pending_likes.is_empty()
+        });
+        assert!(!app.live_liked_tracks[1].liked);
+        assert_eq!(server.request_count("DELETE /v1/me/tracks"), 2);
+        assert_eq!(
+            server.request_count("PUT /v1/me/tracks"),
+            0,
+            "liked rows never re-save an already saved track"
+        );
+    }
+
+    #[test]
+    fn like_toggle_reverts_on_rate_limit_with_fixed_message() {
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            if line.starts_with("DELETE /v1/me/tracks") {
+                (
+                    429,
+                    vec![("Retry-After".to_string(), "1".to_string())],
+                    br#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#.to_vec(),
+                )
+            } else {
+                live_routes(head)
+            }
+        });
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Library);
+        pump_until(&mut app, "library", |app| !app.live_liked_tracks.is_empty());
+        let _ = app.tick_and_build_frame(0.016);
+
+        assert!(app.live_liked_tracks[0].liked);
+        let heart = find_target(&app, &TapAction::LiveLike(LiveSource::LibraryLiked, 0));
+        tap_rect(&mut app, heart);
+        assert!(!app.live_liked_tracks[0].liked, "optimistic unlike");
+        pump_until(&mut app, "rate limit", |app| app.pending_likes.is_empty());
+        assert!(app.live_liked_tracks[0].liked, "429 reverts the flip");
+        assert_eq!(app.live_status.as_deref(), Some("Rate limited. Wait 1s"));
+    }
+
+    #[test]
+    fn create_playlist_and_add_track_hit_the_live_endpoints() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Library);
+        pump_until(&mut app, "library", |app| !app.live_playlists.is_empty());
+        let _ = app.tick_and_build_frame(0.016);
+
+        let new_playlist = find_target(&app, &TapAction::NewPlaylist);
+        tap_rect(&mut app, new_playlist);
+        pump_until(&mut app, "playlist created", |app| {
+            app.live_playlists
+                .iter()
+                .any(|playlist| playlist.id == "p-new")
+        });
+        assert_eq!(server.request_count("POST /v1/users/user-1/playlists"), 1);
+        assert_eq!(app.library_filter, LibraryFilter::Playlists);
+        assert_eq!(app.live_status.as_deref(), Some("Playlist created"));
+
+        // Album track -> add to the first playlist.
+        app.set_screen(Screen::AlbumDetail("album-1".into()));
+        pump_until(&mut app, "album", |app| app.live_album_detail.is_some());
+        let _ = app.tick_and_build_frame(0.016);
+        let (playlist_id, track_uri, button) = app
+            .tap_targets
+            .iter()
+            .find_map(|target| match &target.action {
+                TapAction::AddTrackToPlaylist {
+                    playlist_id,
+                    track_uri,
+                } => Some((playlist_id.clone(), track_uri.clone(), target.rect)),
+                _ => None,
+            })
+            .expect("save-to-playlist button");
+        assert_eq!(playlist_id, "p1");
+        assert_eq!(track_uri, "spotify:track:t1");
+        tap_rect(&mut app, button);
+        pump_until(&mut app, "track added", |app| {
+            app.live_status.as_deref() == Some("Added to playlist")
+        });
+        assert_eq!(server.request_count("POST /v1/playlists/p1/tracks"), 1);
+    }
+
+    #[test]
+    fn stale_worker_results_after_logout_never_reach_the_new_session() {
+        // The tracks route stalls so the library load is still in flight when
+        // the logout lands.
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            if line.starts_with("GET /v1/me/tracks") {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            live_routes(head)
+        });
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Library);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        tap_rect(&mut app, account);
+        assert!(!app.spotify.is_logged_in());
+        let generation_after_logout = app.current_gen();
+
+        // The delayed response arrives now: same channel, older generation.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(
+            app.live_liked_tracks.is_empty(),
+            "old account data leaked into the new session"
+        );
+        assert!(app.live_playlists.is_empty());
+        assert_eq!(app.current_gen(), generation_after_logout);
+    }
+
+    #[test]
+    fn live_track_tap_never_starts_the_demo_synth() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        pump_until(&mut app, "home", |app| {
+            !app.live_home.recently_played.is_empty()
+        });
+        let _ = app.tick_and_build_frame(0.016);
+
+        let row = find_target(&app, &TapAction::LivePlay(LiveSource::HomeRecent, 0));
+        tap_rect(&mut app, row);
+        assert!(app.now_playing.is_none(), "live tap must not play anything");
+        assert!(!app.playback_snapshot().playing);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Remote playback control coming in P2. Enable Demo mode for the local synth.")
+        );
+        assert!(app.textures.demo_by_seed.is_empty());
+    }
+
+    #[test]
+    fn invalid_grant_signs_out_with_a_fixed_message() {
+        use spotifast_store::model::AppSettings;
+
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            if line.starts_with("POST /api/token") {
+                (
+                    400,
+                    json_headers(),
+                    br#"{"error":"invalid_grant","error_description":"Refresh token revoked for user secret"}"#
+                        .to_vec(),
+                )
+            } else {
+                live_routes(head)
+            }
+        });
+        let dir = TestDir::new("invalid-grant");
+        let expired = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: 1,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &expired).expect("save tokens");
+        SettingsStore::save(
+            &dir.path(),
+            &AppSettings {
+                demo_mode: false,
+                ..AppSettings::default()
+            },
+        )
+        .expect("save settings");
+        let mut app = SpotifastApp::new_with_endpoints(
+            dir.path(),
+            server.url("/api/token"),
+            server.url("/v1"),
+        );
+        app.resize(540, 960, 1.0);
+
+        pump_until(&mut app, "auth error", |app| {
+            matches!(app.account_status, AccountStatus::AuthError(_))
+        });
+        assert_eq!(
+            app.account_status,
+            AccountStatus::AuthError("Session expired. Sign in again.".to_string()),
+            "fixed message, never the server text"
+        );
+        assert!(!app.spotify.is_logged_in());
+        assert!(app.live_liked_tracks.is_empty());
+        assert!(!dir.path().join("tokens.bin").exists());
+    }
+
+    #[test]
+    fn cold_start_stays_fast_with_the_worker() {
+        let dir = TestDir::new("cold-start");
+        // Best of a few runs: parallel test load must not inflate the number.
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let app = SpotifastApp::new(dir.path());
+            best = best.min(app.cold_start_ms);
+        }
+        // The 40 ms product target is measured on release devices; debug
+        // builds get a generous but still meaningful ceiling.
+        let budget_ms = if cfg!(debug_assertions) { 250.0 } else { 40.0 };
+        assert!(best < budget_ms, "cold start {best} ms");
     }
 }
