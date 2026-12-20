@@ -200,10 +200,12 @@ impl SpotifyClient {
 
     /// Whether the held grant includes `scope`.
     ///
-    /// An empty stored scope means the token response omitted it (unknown),
-    /// so it is treated as granted; only a known-missing scope is refused.
+    /// No grant means no scope. An empty stored scope means the token
+    /// response omitted it (unknown), so it is treated as granted; only a
+    /// known-missing scope is refused.
     pub fn has_scope(&self, scope: &str) -> bool {
-        self.tokens().is_none_or(|tokens| {
+        let tokens = self.lock(&self.tokens);
+        tokens.as_ref().is_some_and(|tokens| {
             tokens.scope.is_empty()
                 || tokens
                     .scope
@@ -1593,8 +1595,8 @@ mod tests {
     fn has_scope_reads_the_stored_grant_and_treats_empty_as_unknown() {
         let dir = TempDir::new("client-scope");
         let client = SpotifyClient::new(dir.path().to_path_buf(), AppSettings::default());
-        // No grant yet: nothing is known, so nothing is refused.
-        assert!(client.has_scope("user-read-playback-state"));
+        // No grant: no scope is held.
+        assert!(!client.has_scope("user-read-playback-state"));
         let mut tokens = never_expiring_tokens("AT");
         tokens.scope = "user-read-private user-read-playback-state".into();
         client.restore_tokens(tokens);

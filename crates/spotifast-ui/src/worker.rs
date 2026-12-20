@@ -830,6 +830,13 @@ mod tests {
         });
         assert_eq!(limited.message, "Rate limited. Wait 30s");
         assert_eq!(limited.kind, WorkErrorKind::RateLimited);
+        // The pause interval travels as typed data, not just as text.
+        assert_eq!(limited.retry_after_secs, Some(30));
+        let limited_without_header = WorkError::from_remote(&SpotifyError::RateLimited {
+            retry_after_secs: None,
+            quota_exceeded: false,
+        });
+        assert_eq!(limited_without_header.retry_after_secs, None);
 
         let expired = WorkError::from_remote(&SpotifyError::InvalidGrant("revoked".into()));
         assert_eq!(expired.message, "Session expired — please sign in again");

@@ -2183,6 +2183,11 @@ impl SpotifastApp {
 
     /// Queues one playback-state load unless one is already in flight.
     fn dispatch_playback_state(&mut self) {
+        if !self.playback_scopes_granted() {
+            // Same gate as every other remote request: an old grant would
+            // only earn a 403 every poll interval.
+            return;
+        }
         {
             let Some(state) = self.remote_mut() else {
                 return;
@@ -2301,7 +2306,7 @@ impl SpotifastApp {
         if err.kind == WorkErrorKind::RateLimited {
             // The shared cooldown refuses further calls; stop polling for the
             // server's interval (bounded) instead of retrying into it.
-            let wait = err.retry_after_secs.unwrap_or(5).min(300);
+            let wait = err.retry_after_secs.unwrap_or(5);
             state.rate_limited_until = Some(Instant::now() + Duration::from_secs(wait));
         }
         if err.kind == WorkErrorKind::NoActiveDevice {
