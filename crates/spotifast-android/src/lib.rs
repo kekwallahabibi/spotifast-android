@@ -997,8 +997,11 @@ mod platform {
     /// reference in `shared`, creates the EGL surface when it is missing
     /// (reusing the kept context, program and textures), and rebuilds the
     /// renderer with a texture reseed when EGL cannot recover.
-    /// `replace_surface` forces the surface onto the new window even when one
-    /// is already live (duplicate `WindowCreated`); a plain resize keeps it.
+    /// `replace_surface` destroys and recreates a live surface on `window`:
+    /// required for a duplicate `WindowCreated` and for every
+    /// `WindowResized`, because an existing EGL window surface keeps the
+    /// buffer geometry it was created with (measured on Pixel 9a) and would
+    /// keep reporting the stale size.
     fn bind_window(
         shared: &Arc<Mutex<SharedInner>>,
         renderer: &mut Option<EglGlesRenderer>,
@@ -1055,6 +1058,44 @@ mod platform {
             }
         }
         app.reseed_gpu_textures();
+    }
+
+    /// Pixel size reported by the window itself, or `None` when there is no
+    /// tracked window or it reports a zero dimension.
+    fn window_size(window: usize) -> Option<(u32, u32)> {
+        if window == 0 {
+            return None;
+        }
+        // SAFETY: `window` is the reference kept alive in `shared`; the
+        // getters only read its geometry.
+        let (w, h) = unsafe {
+            (
+                ANativeWindow_getWidth(window as *const ANativeWindow),
+                ANativeWindow_getHeight(window as *const ANativeWindow),
+            )
+        };
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Resizes the app to the bound surface's pixel size and current display
+    /// density. Without a bound surface (window destroyed) this is a no-op.
+    fn resize_app_to_surface(
+        renderer: &Option<EglGlesRenderer>,
+        app: &mut SpotifastApp,
+        vm: *mut JavaVm,
+        activity_global: JObject,
+    ) {
+        if let Some(active) = renderer {
+            // SAFETY: the event thread owns the renderer's GL context.
+            if let Some((w, h)) = unsafe { active.query_size() } {
+                let dpi = query_density(vm, activity_global, w);
+                app.resize(w, h, dpi);
+            }
+        }
     }
 
     /// Dedicated event/render thread body: owns the `SpotifastApp`, the
@@ -1116,25 +1157,15 @@ mod platform {
                 }
                 for command in commands {
                     match command {
-                        Command::WindowCreated(window) => {
+                        Command::WindowCreated(window) | Command::WindowResized(window) => {
                             force_frame = true;
+                            // A created or resized window invalidates the
+                            // bound surface's buffer geometry: destroy and
+                            // recreate the surface on it (the EGL context,
+                            // program and textures survive), then lay the
+                            // app out for the freshly queried size.
                             bind_window(&shared, &mut renderer, &mut app, window, true);
-                            if let Some(active) = &renderer {
-                                if let Some((w, h)) = active.query_size() {
-                                    let dpi = query_density(vm, activity_global, w);
-                                    app.resize(w, h, dpi);
-                                }
-                            }
-                        }
-                        Command::WindowResized(window) => {
-                            force_frame = true;
-                            bind_window(&shared, &mut renderer, &mut app, window, false);
-                            if let Some(active) = &renderer {
-                                if let Some((w, h)) = active.query_size() {
-                                    let dpi = query_density(vm, activity_global, w);
-                                    app.resize(w, h, dpi);
-                                }
-                            }
+                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
                         }
                         Command::RedrawNeeded => {
                             force_frame = true;
@@ -1145,12 +1176,20 @@ mod platform {
                         }
                         Command::ConfigChanged => {
                             force_frame = true;
-                            if let Some(active) = &renderer {
-                                if let Some((w, h)) = active.query_size() {
-                                    let dpi = query_density(vm, activity_global, w);
-                                    app.resize(w, h, dpi);
-                                }
+                            // Rotation may deliver the configuration change
+                            // before (or without) a window-resize callback.
+                            // The bound surface keeps its original buffer
+                            // geometry, so recreate it when the window
+                            // already reports a different size; a pure
+                            // density change leaves the sizes equal and only
+                            // re-runs layout.
+                            let window = shared.lock().map(|inner| inner.window).unwrap_or(0);
+                            let surface = renderer.as_ref().and_then(|active| active.query_size());
+                            let window_px = window_size(window);
+                            if window_px.is_some() && window_px != surface {
+                                bind_window(&shared, &mut renderer, &mut app, window, true);
                             }
+                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
                         }
                         Command::WindowDestroyed => {
                             // Keep the renderer (and its GL context, program,
