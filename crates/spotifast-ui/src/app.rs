@@ -2636,12 +2636,12 @@ impl SpotifastApp {
             return;
         }
         self.placeholder_art(rect, radius);
-        if self.textures.wants_artwork(url) {
-            if !self.request_work(WorkKind::FetchArtwork(url.to_string())) {
-                // The URL is claimed as in flight: release it so a later
-                // session can retry instead of showing a placeholder forever.
-                self.textures.artwork_failed(url);
-            }
+        if self.textures.wants_artwork(url)
+            && !self.request_work(WorkKind::FetchArtwork(url.to_string()))
+        {
+            // The URL is claimed as in flight: release it so a later session
+            // can retry instead of showing a placeholder forever.
+            self.textures.artwork_failed(url);
         }
     }
 
