@@ -1253,14 +1253,11 @@ impl SpotifastApp {
                 self.dirty = true;
             }
         }
-        if self.login_in_flight && self.spotify.is_logged_in() {
-            // The worker finished the exchange while resume reconciled, but
-            // its queued result carries the pre-login generation: complete
-            // the transition from the installed session here instead of
-            // discarding it.
-            self.bump_session_gen();
-            let profile = self.spotify.profile().unwrap_or_default();
-            self.apply_login_result(Ok(profile));
+        if self.login_in_flight {
+            // The queued LoginCompleted owns the outcome (success or error).
+            // Bumping the generation here would discard it and could show a
+            // success for a login whose `/me` actually failed. Results from
+            // before the login were already retired by the DeepLink bump.
         } else if self.account_identity() != before {
             // The account changed underneath this instance: results of the
             // old session must never be applied to the new one.

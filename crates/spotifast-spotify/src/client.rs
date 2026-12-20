@@ -499,7 +499,32 @@ impl SpotifyClient {
         // Only a durably saved grant may retire the sign-out marker.
         let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
 
-        let profile = self.web_api_at(token_url, api_base)?.get_current_user()?;
+        let api = self.web_api_at(token_url, api_base)?;
+        // The grant that authenticates /me (a refresh inside web_api_at may
+        // have rotated it).
+        let grant_used = self.tokens();
+        let profile = api.get_current_user()?;
+        // The callback is not the only writer of account identity: a logout
+        // or a second activity's login can land while /me is in flight. The
+        // profile is committed only while the same grant still owns memory
+        // and disk, and no sign-out is pending.
+        let _session = self.lock(&self.session_lock);
+        let memory_owned = match (&grant_used, self.tokens()) {
+            (Some(used), Some(now)) => same_grant(used, &now),
+            _ => false,
+        };
+        let disk_owned = match auth::load_tokens(&self.data_dir) {
+            Ok(Some(disk)) => grant_used
+                .as_ref()
+                .is_some_and(|used| same_grant(used, &disk)),
+            Ok(None) => false,
+            Err(_) => false,
+        };
+        if !memory_owned || !disk_owned || logout_pending(&self.data_dir) {
+            return Err(SpotifyError::Auth(
+                "session changed during login; the profile was discarded".into(),
+            ));
+        }
         save_profile(&self.data_dir, &profile)?;
         self.set_username(&profile.id);
         *self.lock(&self.profile) = Some(profile.clone());
@@ -627,19 +652,21 @@ impl SpotifyClient {
 
     /// Builds the API client from the current token without refreshing.
     fn web_api_with_base(&self, api_base: &str) -> Result<SpotifyWebApi, SpotifyError> {
-        // Namespace and cooldown epoch first, bearer second: a logout between
-        // the reads then leaves no token (an error) instead of pairing an old
-        // bearer with the successor's namespace or epoch (R-AUTH-14).
-        let (namespace, epoch) = {
+        // Namespace, cooldown epoch and bearer are read under one session
+        // lock: a logout between the reads then leaves no token (an error)
+        // instead of pairing an old bearer with the successor's namespace or
+        // epoch (R-AUTH-14). The lock is released before any network I/O.
+        let (namespace, epoch, token) = {
+            let _session = self.lock(&self.session_lock);
             let namespace = self.cache.namespace();
             let epoch = self.lock(&self.rate_limit_until).epoch;
-            (namespace, epoch)
+            let token = self
+                .lock(&self.tokens)
+                .as_ref()
+                .map(|tokens| tokens.access_token.clone())
+                .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
+            (namespace, epoch, token)
         };
-        let token = self
-            .lock(&self.tokens)
-            .as_ref()
-            .map(|tokens| tokens.access_token.clone())
-            .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
         self.web_api_with_token(api_base, &token, namespace, epoch)
     }
 
@@ -793,16 +820,17 @@ impl SpotifyClient {
         self.refresh_if_needed()?;
         // One snapshot binds the bearer to the grant it is validated against:
         // reading the grant afterwards could describe a later account. The
-        // namespace and cooldown epoch are read first so a logout between the
-        // reads leaves no token instead of an old bearer with new session state.
-        let (namespace, epoch) = {
+        // snapshot is taken under the session lock so reconciliation cannot
+        // replace the account between the reads (released before network I/O).
+        let (namespace, epoch, grant_before) = {
+            let _session = self.lock(&self.session_lock);
             let namespace = self.cache.namespace();
             let epoch = self.lock(&self.rate_limit_until).epoch;
-            (namespace, epoch)
+            let grant = self
+                .tokens()
+                .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
+            (namespace, epoch, grant)
         };
-        let grant_before = self
-            .tokens()
-            .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
         let api =
             self.web_api_with_token(&self.api_base, &grant_before.access_token, namespace, epoch)?;
         let profile = api.get_current_user()?;
