@@ -306,7 +306,12 @@ impl L2DiskCache {
         }
         let victims: Vec<PathBuf> = candidates
             .into_iter()
-            .filter(|path| entry_key_of_file(path).is_some_and(|key| key.starts_with(prefix)))
+            .filter(|path| match entry_key_of_file(path) {
+                Some(key) => key.starts_with(prefix),
+                // Unreadable header: fail closed and purge it rather than
+                // leaving a possibly stale entry readable.
+                None => true,
+            })
             .collect();
         if victims.is_empty() {
             return;
@@ -322,15 +327,18 @@ impl L2DiskCache {
                 // `decode_entry` and is treated (and retried) as a miss.
                 Err(_) => fs::write(&path, b"").is_ok(),
             };
+            if purged {
+                state.blocked.remove(&path);
+            } else {
+                // Unpurgeable, indexed or not: `get` must treat it as a miss.
+                state.blocked.insert(path.clone());
+            }
             if let Some(meta) = state.entries.remove(&path) {
                 if purged {
-                    state.blocked.remove(&path);
                     state.used_bytes = state.used_bytes.saturating_sub(meta.size);
                 } else {
-                    // Unpurgeable: keep it indexed so the accounting stays
-                    // truthful, and block it so `get` treats it as a miss.
-                    state.entries.insert(path.clone(), meta);
-                    state.blocked.insert(path);
+                    // Keep it indexed so the accounting stays truthful.
+                    state.entries.insert(path, meta);
                 }
             }
         }

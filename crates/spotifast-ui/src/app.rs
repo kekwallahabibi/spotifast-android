@@ -1307,6 +1307,9 @@ impl SpotifastApp {
         self.search_requested.clear();
         self.pending_likes.clear();
         self.textures.clear_in_flight();
+        // A pending login belongs to the retired generation: its result will
+        // be discarded, so the UI must stop waiting for it.
+        self.login_in_flight = false;
     }
 
     /// Applies every completed worker result of the current generation.
@@ -1388,8 +1391,11 @@ impl SpotifastApp {
                         true
                     }
                     Err(err) => {
-                        // Allow Enter to retry the same query after a failure.
+                        // Allow Enter to retry the same query after a failure,
+                        // and never render the previous query's rows under the
+                        // new query text.
                         self.search_requested.clear();
+                        self.live_search = None;
                         self.report_work_error(err);
                         false
                     }
@@ -1727,8 +1733,10 @@ impl SpotifastApp {
         }
         self.search_requested = query.clone();
         if !self.request_work(WorkKind::Search(query)) {
-            // Clear it so the next Enter or edit resends the query.
+            // Clear it so the next Enter or edit resends the query; the old
+            // results no longer match the visible query text.
             self.search_requested.clear();
+            self.live_search = None;
         }
     }
 
