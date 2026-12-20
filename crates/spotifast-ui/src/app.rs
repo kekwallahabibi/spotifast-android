@@ -23,13 +23,16 @@ use spotifast_store::demo_data::{
     build_demo_home, build_demo_playlists, build_stress_liked_tracks, generate_procedural_album_art,
 };
 use spotifast_store::model::{
-    Album, AppSettings, HomeFeed, Playlist, RepeatMode, SearchResults, Track, UserProfile,
+    Album, AppSettings, HomeFeed, PlaybackDevice, Playlist, RemotePlaybackState, RepeatMode,
+    SearchResults, Track, UserProfile,
 };
 use spotifast_store::secure_file::SettingsStore;
 
 use crate::draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
 use crate::font;
-use crate::worker::{ArtistDetail, DataWorker, WorkError, WorkKind, WorkResult};
+use crate::worker::{
+    ArtistDetail, DataWorker, RemoteCommand, WorkError, WorkErrorKind, WorkKind, WorkResult,
+};
 
 // ---------------------------------------------------------------------------
 // Palette
@@ -300,6 +303,14 @@ enum TapAction {
     ChoosePlaylistFor(String),
     /// Switches the live Library filter.
     LibraryFilter(LibraryFilter),
+    /// Lowers the remote device volume by one step.
+    VolumeDown,
+    /// Raises the remote device volume by one step.
+    VolumeUp,
+    /// Reloads the Connect device list.
+    RefreshDevices,
+    /// Transfers playback to the device with this id.
+    TransferDevice(String),
 }
 
 /// Tap actions of one song row.
@@ -556,6 +567,33 @@ fn format_time(ms: u32) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// Greedy two-line wrap of a status message for the notice strip.
+///
+/// The first line fills up to `max_w`; the remainder becomes the second line
+/// (which `text_max` clips if it still does not fit).
+fn wrap_notice(text: &str, max_w: f32) -> (String, String) {
+    let mut first = String::new();
+    let mut rest = String::new();
+    for word in text.split_whitespace() {
+        if !rest.is_empty() {
+            rest.push(' ');
+            rest.push_str(word);
+            continue;
+        }
+        let candidate = if first.is_empty() {
+            word.to_string()
+        } else {
+            format!("{first} {word}")
+        };
+        if !first.is_empty() && font::measure_text(&candidate, 1.0) > max_w {
+            rest.push_str(word);
+        } else {
+            first = candidate;
+        }
+    }
+    (first, rest)
+}
+
 /// Short, token-free user-facing text for an auth failure.
 ///
 /// Redirect URIs carry `code`/`state` and token responses carry credentials,
@@ -616,6 +654,109 @@ const LIB_LIVE_HEADER_H: f32 = 100.0;
 const SETTINGS_CONTENT_H: f32 = 6.0 * SETTINGS_ROW_H + 150.0;
 
 // ---------------------------------------------------------------------------
+// Playback model
+// ---------------------------------------------------------------------------
+
+/// Where playback lives: the local demo synth or Spotify Connect remote
+/// control of another device.
+///
+/// One explicit enum instead of booleans: a frame is exactly one of the two,
+/// and remote state (device, track, progress) exists only in the remote mode.
+enum PlaybackMode {
+    /// Local procedural synth: the only audio the app itself plays.
+    DemoSynth,
+    /// Spotify Connect: commands go to another device, nothing plays here.
+    Remote(Box<RemoteControlState>),
+}
+
+/// Everything the remote-control screens know about the active device.
+#[derive(Debug)]
+struct RemoteControlState {
+    /// Devices of `GET /me/player/devices`.
+    devices: Vec<PlaybackDevice>,
+    /// Last `GET /me/player` answer (`None` = no active device).
+    playback: Option<RemotePlaybackState>,
+    /// Position the local interpolation starts from, and when it started.
+    progress_base_ms: u32,
+    progress_at: Option<Instant>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    /// Volume shown by the remote controls (`0..=100`).
+    volume_percent: u8,
+    /// Last playback-state poll dispatch, for the 4 s cadence.
+    last_poll: Option<Instant>,
+    /// A playback-state request is queued or running: never stack them.
+    state_in_flight: bool,
+    /// A device-list request is queued or running.
+    devices_in_flight: bool,
+    /// Cooldown armed by a `429`: poll start and full wait, kept apart so an
+    /// oversized `Retry-After` can never overflow `Instant`.
+    rate_limit: Option<(Instant, Duration)>,
+    /// A permission error stopped polling: retrying cannot succeed until a
+    /// new grant arrives.
+    poll_blocked: bool,
+    /// True once the device list arrived (distinguishes loading from empty).
+    devices_loaded: bool,
+    /// The last device-list load failed: the list is empty for a reason.
+    devices_error: bool,
+    /// A command landed while a state load was in flight: reload afterwards,
+    /// because that answer may predate the command.
+    reload_pending: bool,
+    /// The notice this screen put in `live_status`, so a recovered poll can
+    /// clear it without touching unrelated feedback.
+    owned_notice: Option<String>,
+    /// Rollback records of optimistic controls, one per pending command.
+    revert: Vec<(RemoteCommand, RemoteControls)>,
+}
+
+/// Displayed control values captured before an optimistic change.
+#[derive(Clone, Copy, Debug)]
+struct RemoteControls {
+    shuffle: bool,
+    repeat: RepeatMode,
+    volume_percent: u8,
+    progress_base_ms: u32,
+    progress_at: Option<Instant>,
+}
+
+impl RemoteControlState {
+    /// Whether a `429` cooldown is still running, without overflow.
+    fn rate_limited(&self, now: Instant) -> bool {
+        self.rate_limit
+            .is_some_and(|(start, wait)| now.saturating_duration_since(start) < wait)
+    }
+}
+
+impl Default for RemoteControlState {
+    fn default() -> Self {
+        Self {
+            devices: Vec::new(),
+            playback: None,
+            progress_base_ms: 0,
+            progress_at: None,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume_percent: 50,
+            last_poll: None,
+            state_in_flight: false,
+            devices_in_flight: false,
+            rate_limit: None,
+            poll_blocked: false,
+            devices_loaded: false,
+            devices_error: false,
+            reload_pending: false,
+            owned_notice: None,
+            revert: Vec::new(),
+        }
+    }
+}
+
+/// Interval of the playback-state poll while Now Playing is visible.
+const REMOTE_POLL_INTERVAL: Duration = Duration::from_secs(4);
+/// Step of the remote volume buttons.
+const REMOTE_VOLUME_STEP: u8 = 10;
+
+// ---------------------------------------------------------------------------
 // The application
 // ---------------------------------------------------------------------------
 
@@ -656,6 +797,8 @@ pub struct SpotifastApp {
     /// must not downgrade its `AuthInProgress` state to a failure.
     login_in_flight: bool,
     audio: Arc<AudioEngine>,
+    /// Single owner of the playback source: local synth or remote control.
+    playback_mode: PlaybackMode,
     spotify: Arc<SpotifyClient>,
     /// Session generation: requests and results of an older generation are
     /// discarded after logout, login, demo toggle or account switch.
@@ -774,6 +917,13 @@ impl SpotifastApp {
         draw_list.clear_color = COLOR_BG;
         let session_gen = Arc::new(AtomicU64::new(1));
         let worker = DataWorker::spawn(Arc::clone(&spotify), Arc::clone(&session_gen));
+        // The playback source follows the saved mode from the first frame:
+        // demo synth, or remote control of the account's device.
+        let playback_mode = if spotify.demo_mode() {
+            PlaybackMode::DemoSynth
+        } else {
+            PlaybackMode::Remote(Box::default())
+        };
         let mut app = Self {
             width,
             height,
@@ -800,6 +950,7 @@ impl SpotifastApp {
             pending_login_state: None,
             login_in_flight: false,
             audio,
+            playback_mode,
             spotify,
             session_gen,
             worker,
@@ -887,7 +1038,7 @@ impl SpotifastApp {
                 self.pointer.travel += (dx * dx + dy * dy).sqrt();
                 let dt =
                     ((time_ms.saturating_sub(self.pointer.last_time_ms)).max(1)) as f32 / 1_000.0;
-                if self.pointer.travel > 4.0 && self.can_scroll() {
+                if self.pointer.travel > 4.0 && self.is_scrollable() {
                     let max = self.max_scroll();
                     let state = self.scroll_mut();
                     state.offset = (state.offset - dy).clamp(0.0, max);
@@ -908,7 +1059,7 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::Scroll { delta_y } => {
-                if self.can_scroll() {
+                if self.is_scrollable() {
                     let max = self.max_scroll();
                     let state = self.scroll_mut();
                     state.offset = (state.offset - delta_y * 48.0).clamp(0.0, max);
@@ -971,6 +1122,9 @@ impl SpotifastApp {
                 // The token exchange and the `/me` fetch run on the worker:
                 // no network I/O on the event loop (R-UI-4).
                 self.bump_session_gen();
+                // Pending remote results of the old generation are dropped
+                // without an answer, so their in-flight flags would stick.
+                self.reset_remote_in_flight();
                 self.account_status = AccountStatus::AuthInProgress;
                 self.login_in_flight = true;
                 if !self
@@ -1020,6 +1174,8 @@ impl SpotifastApp {
             self.scroll[slot].offset = self.scroll[slot].offset.clamp(0.0, max);
         }
         self.maybe_dispatch_debounced_search();
+        // Remote playback state is polled gently while Now Playing is open.
+        self.maybe_poll_remote();
 
         // Kinetic fling decay.
         let slot = self.screen.scroll_slot();
@@ -1038,7 +1194,7 @@ impl SpotifastApp {
         }
 
         self.snapshot = self.audio.snapshot();
-        let playing = self.snapshot.playing;
+        let playing = self.playback_is_playing();
         let flinging = self.scroll[slot].velocity.abs() > 1.0;
         let needs_redraw = self.dirty || playing || flinging || self.pointer.down;
         self.dirty = false;
@@ -1146,7 +1302,8 @@ impl SpotifastApp {
                 // A successful login switches to the account's real data:
                 // stop demo playback and let the next content screen replace
                 // the demo lists instead of relabelling them (R-UI-3).
-                if self.spotify.demo_mode() {
+                let left_demo = self.spotify.demo_mode();
+                if left_demo {
                     self.spotify
                         .update_settings(|settings| settings.demo_mode = false);
                     self.audio.stop();
@@ -1157,6 +1314,10 @@ impl SpotifastApp {
                 }
                 // A new grant starts a new data session (R-AUTH-7).
                 self.clear_live_data();
+                if left_demo {
+                    // Outside demo mode playback is remote control only.
+                    self.enter_remote_playback();
+                }
                 self.request_screen_data();
             }
             Err(err) => {
@@ -1227,6 +1388,13 @@ impl SpotifastApp {
                 if !(self.profile_warning && self.spotify.profile().is_none()) {
                     self.session_warning = None;
                     self.profile_warning = false;
+                }
+                // Another activity may have re-authorized with the playback
+                // scopes: a block is only valid while the grant lacks them.
+                if self.playback_scopes_granted() {
+                    if let Some(state) = self.remote_mut() {
+                        state.poll_blocked = false;
+                    }
                 }
                 if self.spotify.is_logged_in() {
                     self.account_status =
@@ -1493,6 +1661,80 @@ impl SpotifastApp {
                     false
                 }
             },
+            WorkResult::Devices { result, .. } => {
+                if let Some(state) = self.remote_mut() {
+                    state.devices_in_flight = false;
+                }
+                match result {
+                    Ok(devices) => {
+                        if let Some(state) = self.remote_mut() {
+                            state.devices = devices;
+                            state.devices_loaded = true;
+                            state.devices_error = false;
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        if let Some(state) = self.remote_mut() {
+                            // The load answered with an error: the list area
+                            // must stop claiming to be loading.
+                            state.devices_error = true;
+                        }
+                        self.note_remote_error(&err);
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::PlaybackState { result, .. } => {
+                if let Some(state) = self.remote_mut() {
+                    state.state_in_flight = false;
+                }
+                match result {
+                    Ok(playback) => {
+                        self.apply_remote_playback(playback);
+                        // A command landed while this load was in flight: its
+                        // answer may predate the command, so reload now.
+                        let reload = self
+                            .remote_mut()
+                            .is_some_and(|state| std::mem::take(&mut state.reload_pending));
+                        if reload {
+                            self.dispatch_playback_state();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        // The reload is moot once the load failed; the next
+                        // poll or command starts a fresh one.
+                        if let Some(state) = self.remote_mut() {
+                            state.reload_pending = false;
+                        }
+                        self.note_remote_error(&err);
+                        self.report_work_error(err);
+                        false
+                    }
+                }
+            }
+            WorkResult::RemoteCommand {
+                command, result, ..
+            } => match result {
+                Ok(()) => {
+                    // The command landed: the displayed state is reloaded and
+                    // the optimistic value is now confirmed.
+                    self.live_status = None;
+                    self.confirm_remote_controls(command);
+                    self.refresh_after_remote_command(command);
+                    true
+                }
+                Err(err) => {
+                    // A rejected command must not leave its optimistic
+                    // value on screen until the next poll.
+                    self.reconcile_remote_controls(command);
+                    self.note_remote_error(&err);
+                    self.report_work_error(err);
+                    false
+                }
+            },
             WorkResult::LoginCompleted { result, .. } => {
                 self.apply_login_result(result);
                 true
@@ -1542,6 +1784,13 @@ impl SpotifastApp {
         if let Some(track) = self.now_playing.as_mut() {
             set(track);
         }
+        if let Some(track) = self
+            .remote_mut()
+            .and_then(|state| state.playback.as_mut())
+            .and_then(|playback| playback.track.as_mut())
+        {
+            set(track);
+        }
     }
 
     /// Drops every account-scoped live list and decoded artwork.
@@ -1561,6 +1810,11 @@ impl SpotifastApp {
         self.search_due = None;
         self.search_requested.clear();
         self.textures.clear_artwork();
+        // Devices, active device and remote track are account-scoped too
+        // (R-AUTH-7): a new session never inherits the old account's targets.
+        self.clear_remote_control();
+        // The laid-out controls belong to the previous session or mode.
+        self.tap_targets.clear();
     }
 
     /// Queues `kind` for the worker; reports a dead worker instead of
@@ -1622,7 +1876,12 @@ impl SpotifastApp {
                 self.live_artist_detail = None;
                 self.request_work(WorkKind::LoadArtist(artist_id));
             }
-            Screen::Search | Screen::NowPlaying | Screen::Settings | Screen::AddToPlaylist(_) => {}
+            Screen::Search | Screen::Settings | Screen::AddToPlaylist(_) => {}
+            Screen::NowPlaying => {
+                // Entering or restoring Now Playing always reloads the device
+                // and playback state (R-UI-8).
+                self.request_remote_state();
+            }
         }
     }
 
@@ -1740,6 +1999,457 @@ impl SpotifastApp {
         }
     }
 
+    // -- Spotify Connect remote control ------------------------------------
+
+    /// Remote state, when the app is in remote mode.
+    fn remote(&self) -> Option<&RemoteControlState> {
+        match &self.playback_mode {
+            PlaybackMode::Remote(state) => Some(state.as_ref()),
+            PlaybackMode::DemoSynth => None,
+        }
+    }
+
+    /// Mutable remote state, when the app is in remote mode.
+    fn remote_mut(&mut self) -> Option<&mut RemoteControlState> {
+        match &mut self.playback_mode {
+            PlaybackMode::Remote(state) => Some(state.as_mut()),
+            PlaybackMode::DemoSynth => None,
+        }
+    }
+
+    /// Switches to the local synth and drops every remote field.
+    fn enter_demo_playback(&mut self) {
+        self.playback_mode = PlaybackMode::DemoSynth;
+    }
+
+    /// Switches to remote control with a fresh, empty state.
+    fn enter_remote_playback(&mut self) {
+        self.playback_mode = PlaybackMode::Remote(Box::default());
+    }
+
+    /// Drops devices, active device and the remote track with the session.
+    fn clear_remote_control(&mut self) {
+        if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+            self.enter_remote_playback();
+        }
+    }
+
+    /// Clears the in-flight flags after a generation bump.
+    ///
+    /// A stale worker result is discarded before it is applied, so it can
+    /// never clear the flag it set; the flags are reset with the bump.
+    fn reset_remote_in_flight(&mut self) {
+        if let Some(state) = self.remote_mut() {
+            state.devices_in_flight = false;
+            state.state_in_flight = false;
+            state.reload_pending = false;
+        }
+    }
+
+    /// Track the playback UI shows: the demo track or the remote device's.
+    fn current_track(&self) -> Option<Track> {
+        match &self.playback_mode {
+            PlaybackMode::DemoSynth => self.now_playing.clone(),
+            PlaybackMode::Remote(state) => state
+                .playback
+                .as_ref()
+                .and_then(|playback| playback.track.clone()),
+        }
+    }
+
+    /// Whether the active source is playing.
+    fn playback_is_playing(&self) -> bool {
+        match &self.playback_mode {
+            PlaybackMode::DemoSynth => self.snapshot.playing,
+            PlaybackMode::Remote(state) => state
+                .playback
+                .as_ref()
+                .is_some_and(|playback| playback.is_playing),
+        }
+    }
+
+    /// Current position: the engine's for the synth, interpolated for remote.
+    fn playback_position_ms(&self) -> u32 {
+        match &self.playback_mode {
+            PlaybackMode::DemoSynth => self.snapshot.position_ms,
+            PlaybackMode::Remote(_) => self.remote_position_ms(),
+        }
+    }
+
+    /// Duration of the current item, 0 when unknown.
+    fn playback_duration_ms(&self) -> u32 {
+        match &self.playback_mode {
+            PlaybackMode::DemoSynth => self.snapshot.duration_ms.max(
+                self.now_playing
+                    .as_ref()
+                    .map_or(0, |track| track.duration_ms),
+            ),
+            PlaybackMode::Remote(state) => state
+                .playback
+                .as_ref()
+                .and_then(|playback| playback.track.as_ref())
+                .map_or(0, |track| track.duration_ms),
+        }
+    }
+
+    /// Remote position, interpolated locally while the device plays.
+    ///
+    /// The 4 s poll corrects drift; between polls the bar moves smoothly
+    /// without a request per frame.
+    fn remote_position_ms(&self) -> u32 {
+        let Some(state) = self.remote() else {
+            return 0;
+        };
+        let duration = state
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.track.as_ref())
+            .map_or(0, |track| track.duration_ms);
+        let playing = state
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.is_playing);
+        let elapsed = if playing {
+            state.progress_at.map_or(0, |at| {
+                at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
+            })
+        } else {
+            0
+        };
+        let position = state.progress_base_ms.saturating_add(elapsed);
+        if duration > 0 {
+            position.min(duration)
+        } else {
+            position
+        }
+    }
+
+    /// Explicit remote label: `REMOTE CONTROL · <device>` or no-device text.
+    fn remote_device_label(&self) -> String {
+        match self
+            .remote()
+            .and_then(|state| state.playback.as_ref()?.device.as_ref())
+        {
+            Some(device) => format!("REMOTE CONTROL · {}", device.label()),
+            None => "REMOTE · No active device".to_string(),
+        }
+    }
+
+    /// Queues a device-list and playback-state load (screen entry, refresh).
+    fn request_remote_state(&mut self) {
+        if !self.spotify.is_logged_in() {
+            return;
+        }
+        let (wants_devices, wants_state) = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            let wants_devices = !state.devices_in_flight;
+            let wants_state = !state.state_in_flight;
+            // OR, never assign: a false `wants_*` means "already outstanding",
+            // and clearing that flag would let a second request stack.
+            state.devices_in_flight |= wants_devices;
+            state.state_in_flight |= wants_state;
+            if wants_devices {
+                // A retry is in flight: show loading, not the old error.
+                state.devices_error = false;
+            }
+            if wants_devices || wants_state {
+                state.last_poll = Some(Instant::now());
+            }
+            (wants_devices, wants_state)
+        };
+        if wants_devices && !self.send_remote_command(WorkKind::LoadDevices) {
+            if let Some(state) = self.remote_mut() {
+                state.devices_in_flight = false;
+            }
+        }
+        if wants_state && !self.send_remote_command(WorkKind::LoadPlaybackState) {
+            if let Some(state) = self.remote_mut() {
+                state.state_in_flight = false;
+            }
+        }
+    }
+
+    /// Queues a remote command only while a live remote session exists.
+    ///
+    /// A tap target laid out before a mode switch or logout must not act now
+    /// (R-UI-6): the guard re-checks the current mode and grant.
+    fn send_remote_command(&mut self, kind: WorkKind) -> bool {
+        if self.remote().is_none() || !self.spotify.is_logged_in() {
+            return false;
+        }
+        if !self.playback_scopes_granted() {
+            // A saved grant from before P2 cannot be widened by a refresh:
+            // only a new login grants the playback scopes.
+            self.live_status = Some("Sign in again to grant Spotify playback control".to_string());
+            self.dirty = true;
+            return false;
+        }
+        self.request_work(kind)
+    }
+
+    /// Whether the held grant carries both playback scopes.
+    fn playback_scopes_granted(&self) -> bool {
+        self.spotify.has_scope("user-read-playback-state")
+            && self.spotify.has_scope("user-modify-playback-state")
+    }
+
+    /// Gentle 4 s playback-state poll while Now Playing is visible.
+    fn maybe_poll_remote(&mut self) {
+        if self.screen != Screen::NowPlaying || !self.spotify.is_logged_in() {
+            return;
+        }
+        let now = Instant::now();
+        let due = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            !state.state_in_flight
+                && !state.poll_blocked
+                && !state.rate_limited(now)
+                && !state
+                    .last_poll
+                    .is_some_and(|last| now.duration_since(last) < REMOTE_POLL_INTERVAL)
+        };
+        if due {
+            self.dispatch_playback_state();
+        }
+    }
+
+    /// Queues one playback-state load unless one is already in flight.
+    fn dispatch_playback_state(&mut self) {
+        if !self.playback_scopes_granted() {
+            // Same gate as every other remote request: an old grant would
+            // only earn a 403 every poll interval.
+            return;
+        }
+        {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            if state.state_in_flight {
+                return;
+            }
+            state.state_in_flight = true;
+            state.last_poll = Some(Instant::now());
+        }
+        if !self.request_work(WorkKind::LoadPlaybackState) {
+            if let Some(state) = self.remote_mut() {
+                state.state_in_flight = false;
+            }
+        }
+    }
+
+    /// Starts remote playback of one track URI (track tap in live mode).
+    ///
+    /// The demo synth is never started from a live list (Rule 1): the Web API
+    /// only controls another device.
+    fn remote_play_track(&mut self, track: &Track) {
+        if track.uri.is_empty() {
+            self.live_status = Some("This track cannot be played remotely".to_string());
+            return;
+        }
+        self.send_remote_command(WorkKind::RemotePlay {
+            uris: Some(vec![track.uri.clone()]),
+        });
+    }
+
+    /// Sends the volume of the remote device, updating the shown value first.
+    fn send_remote_volume(&mut self, volume: u8) {
+        let created = self.remember_remote_controls(RemoteCommand::SetVolume);
+        let (previous, percent) = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            let previous = state.volume_percent;
+            state.volume_percent = volume.min(100);
+            (previous, state.volume_percent)
+        };
+        if !self.send_remote_command(WorkKind::RemoteSetVolume(percent)) {
+            if let Some(state) = self.remote_mut() {
+                state.volume_percent = previous;
+            }
+            if created {
+                // Nothing is pending for this dispatch: its record would only
+                // mislead a later revert. An earlier command keeps its own.
+                self.confirm_remote_controls(RemoteCommand::SetVolume);
+            }
+        }
+    }
+
+    /// Remembers the shown controls before an optimistic change of `command`.
+    ///
+    /// The earliest record wins: a burst of taps on one control reverts to
+    /// the values displayed before the burst, not to an intermediate one.
+    /// Returns whether this call created the record, so a refused dispatch
+    /// retires only its own record and never an earlier command's.
+    fn remember_remote_controls(&mut self, command: RemoteCommand) -> bool {
+        let current = self.remote().map(|state| RemoteControls {
+            shuffle: state.shuffle,
+            repeat: state.repeat,
+            volume_percent: state.volume_percent,
+            progress_base_ms: state.progress_base_ms,
+            progress_at: state.progress_at,
+        });
+        if let (Some(current), Some(state)) = (current, self.remote_mut()) {
+            // One record per command kind: a burst of taps shares the values
+            // from before the burst instead of an intermediate optimistic one.
+            if !state.revert.iter().any(|(pending, _)| *pending == command) {
+                state.revert.push((command, current));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Retires the rollback record of a command that landed.
+    fn confirm_remote_controls(&mut self, command: RemoteCommand) {
+        if let Some(state) = self.remote_mut() {
+            state.revert.retain(|(pending, _)| *pending != command);
+        }
+    }
+
+    /// Restores the controls shown before a rejected command.
+    ///
+    /// Works without a playback snapshot, and restores the seek position
+    /// together with its observation time so the interpolation stays honest.
+    /// Other pending records survive: a playback answer without control
+    /// values must not discard them.
+    fn reconcile_remote_controls(&mut self, command: RemoteCommand) {
+        let Some(state) = self.remote_mut() else {
+            return;
+        };
+        let Some(index) = state
+            .revert
+            .iter()
+            .position(|(pending, _)| *pending == command)
+        else {
+            return;
+        };
+        let (_, revert) = state.revert.remove(index);
+        state.shuffle = revert.shuffle;
+        state.repeat = revert.repeat;
+        state.volume_percent = revert.volume_percent;
+        state.progress_base_ms = revert.progress_base_ms;
+        state.progress_at = revert.progress_at;
+    }
+
+    /// Installs a new `GET /me/player` answer and restarts interpolation.
+    fn apply_remote_playback(&mut self, playback: Option<RemotePlaybackState>) {
+        let owned_notice = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
+            state.progress_at = Some(Instant::now());
+            // A successful answer proves the cooldown passed.
+            state.rate_limit = None;
+            let recovered = playback.is_some();
+            if let Some(playback) = &playback {
+                state.shuffle = playback.shuffle;
+                state.repeat = playback.repeat;
+                if let Some(volume) = playback
+                    .device
+                    .as_ref()
+                    .and_then(|device| device.volume_percent)
+                {
+                    state.volume_percent = volume;
+                }
+                // Pending rollback records are baselines too: a newer answer
+                // is more accurate than the values captured before the
+                // command, so refresh them instead of restoring stale ones.
+                let observed_at = state.progress_at;
+                for (_, record) in &mut state.revert {
+                    record.shuffle = playback.shuffle;
+                    record.repeat = playback.repeat;
+                    if let Some(volume) = playback
+                        .device
+                        .as_ref()
+                        .and_then(|device| device.volume_percent)
+                    {
+                        record.volume_percent = volume;
+                    }
+                    record.progress_base_ms = playback.progress_ms;
+                    record.progress_at = observed_at;
+                }
+            }
+            state.playback = playback;
+            // The no-device notice is superseded once a device answers.
+            if recovered {
+                state.owned_notice.take()
+            } else {
+                None
+            }
+        };
+        if let Some(notice) = owned_notice {
+            if self.live_status.as_deref() == Some(notice.as_str()) {
+                self.live_status = None;
+            }
+        }
+    }
+
+    /// Reacts to a failed remote request without rendering its raw text.
+    fn note_remote_error(&mut self, err: &WorkError) {
+        let Some(state) = self.remote_mut() else {
+            return;
+        };
+        if err.kind == WorkErrorKind::RateLimited {
+            // The shared cooldown refuses further calls; stop polling for the
+            // full server interval instead of retrying into it.
+            let wait = Duration::from_secs(err.retry_after_secs.unwrap_or(5));
+            state.rate_limit = Some((Instant::now(), wait));
+        }
+        if err.kind == WorkErrorKind::MissingScope {
+            // A 403 will repeat every poll: only a new grant can fix it.
+            state.poll_blocked = true;
+        }
+        if err.kind == WorkErrorKind::NoActiveDevice {
+            state.playback = None;
+            state.progress_base_ms = 0;
+            state.progress_at = None;
+            state.owned_notice = Some(err.message.clone());
+        }
+    }
+
+    /// Reloads the state (and devices after a transfer) once a command landed.
+    fn refresh_after_remote_command(&mut self, command: RemoteCommand) {
+        if matches!(command, RemoteCommand::Transfer) {
+            let dispatch = {
+                let Some(state) = self.remote_mut() else {
+                    return;
+                };
+                if state.devices_in_flight {
+                    false
+                } else {
+                    state.devices_in_flight = true;
+                    true
+                }
+            };
+            if dispatch && !self.send_remote_command(WorkKind::LoadDevices) {
+                if let Some(state) = self.remote_mut() {
+                    state.devices_in_flight = false;
+                }
+            }
+        }
+        let reload_now = {
+            let Some(state) = self.remote_mut() else {
+                return;
+            };
+            if state.state_in_flight {
+                // The in-flight answer may predate the command: reload when
+                // it returns instead of stacking a second request.
+                state.reload_pending = true;
+                false
+            } else {
+                true
+            }
+        };
+        if reload_now {
+            self.dispatch_playback_state();
+        }
+    }
+
     // -- geometry ----------------------------------------------------------
 
     fn vw(&self) -> f32 {
@@ -1763,7 +2473,7 @@ impl SpotifastApp {
     }
 
     fn mini_height(&self) -> f32 {
-        if self.now_playing.is_some() && self.screen != Screen::NowPlaying {
+        if self.current_track().is_some() && self.screen != Screen::NowPlaying {
             MINI_H
         } else {
             0.0
@@ -1781,10 +2491,6 @@ impl SpotifastApp {
 
     fn is_scrollable(&self) -> bool {
         self.max_scroll() > 0.5
-    }
-
-    fn can_scroll(&self) -> bool {
-        self.screen != Screen::NowPlaying && self.is_scrollable()
     }
 
     fn scroll_mut(&mut self) -> &mut ScrollState {
@@ -1809,7 +2515,7 @@ impl SpotifastApp {
             1 => self.search_content_height(),
             2 => self.library_content_height(),
             3 => self.playlist_detail_height(),
-            4 => 0.0,
+            4 => self.now_playing_height(),
             5 => SETTINGS_CONTENT_H,
             6 => self.album_detail_height(),
             7 => self.artist_detail_height(),
@@ -1817,6 +2523,42 @@ impl SpotifastApp {
             _ => 0.0,
         };
         (content - viewport).max(0.0)
+    }
+
+    /// Artwork edge length of the remote Now Playing screen.
+    fn remote_art_size(&self, content_height: f32) -> f32 {
+        (self.vw() - 128.0)
+            .min(content_height * 0.30)
+            .clamp(72.0, 280.0)
+    }
+
+    /// Scrollable height of the remote Now Playing screen.
+    ///
+    /// The demo screen is fixed (0); the remote screen adds the device list,
+    /// so it mirrors exactly what [`SpotifastApp::draw_now_playing_remote`]
+    /// lays out.
+    fn now_playing_height(&self) -> f32 {
+        let Some(state) = self.remote() else {
+            return 0.0;
+        };
+        let art = self.remote_art_size(self.content_rect().h);
+        let has_track = state
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.track.is_some());
+        let devices = state.devices.len() as f32;
+        8.0 // top inset, same as the draw
+            + 26.0 // remote label
+            + art
+            + 14.0
+            + if has_track { 58.0 } else { 34.0 } // title + artist
+            + 20.0 + 30.0 // seek bar + timestamps
+            + 76.0 // transport
+            + 48.0 // volume
+            + 34.0 // Connect devices header
+            + devices * ROW_H
+            // The empty-state message is drawn 8 px below the header.
+            + if devices > 0.0 { 20.0 } else { 28.0 }
     }
 
     fn playlist_detail_height(&self) -> f32 {
@@ -1937,50 +2679,103 @@ impl SpotifastApp {
         match action {
             TapAction::Tab(screen) => self.set_screen(screen),
             TapAction::PlayLiked(index) => {
-                if let Some(track) = self.liked_tracks.get(index).cloned() {
-                    self.play_track(track);
+                // A target laid out before a mode switch must not act now.
+                if self.spotify.demo_mode() {
+                    if let Some(track) = self.liked_tracks.get(index).cloned() {
+                        self.play_track(track);
+                    }
                 }
             }
             TapAction::PlayHome(index) => {
-                if let Some(track) = self.home.recently_played.get(index).cloned() {
-                    self.play_track(track);
+                if self.spotify.demo_mode() {
+                    if let Some(track) = self.home.recently_played.get(index).cloned() {
+                        self.play_track(track);
+                    }
                 }
             }
             TapAction::PlayPlaylist(playlist, position) => {
-                if let Some(track) = self
-                    .playlists
-                    .get(playlist)
-                    .and_then(|pl| pl.tracks.get(position))
-                    .cloned()
-                {
-                    self.play_track(track);
+                if self.spotify.demo_mode() {
+                    if let Some(track) = self
+                        .playlists
+                        .get(playlist)
+                        .and_then(|pl| pl.tracks.get(position))
+                        .cloned()
+                    {
+                        self.play_track(track);
+                    }
                 }
             }
-            TapAction::OpenPlaylist(index) => self.set_screen(Screen::PlaylistDetail(index)),
-            TapAction::PlayPause => {
-                self.audio.toggle_play_pause();
+            TapAction::OpenPlaylist(index) => {
+                if self.spotify.demo_mode() {
+                    self.set_screen(Screen::PlaylistDetail(index));
+                }
             }
-            TapAction::NextTrack => self.next_track(),
-            TapAction::PrevTrack => self.prev_track(),
+            TapAction::PlayPause => {
+                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+                    let playing = self.playback_is_playing();
+                    self.send_remote_command(if playing {
+                        WorkKind::RemotePause
+                    } else {
+                        WorkKind::RemotePlay { uris: None }
+                    });
+                } else {
+                    self.audio.toggle_play_pause();
+                }
+            }
+            TapAction::NextTrack => {
+                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+                    self.send_remote_command(WorkKind::RemoteNext);
+                } else {
+                    self.next_track();
+                }
+            }
+            TapAction::PrevTrack => {
+                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+                    self.send_remote_command(WorkKind::RemotePrevious);
+                } else {
+                    self.prev_track();
+                }
+            }
             TapAction::SeekBar => {
                 let fraction = if rect.w > 0.0 {
                     ((x - rect.x) / rect.w).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let duration = self
-                    .now_playing
-                    .as_ref()
-                    .map_or(0, |track| track.duration_ms);
-                if duration > 0 {
-                    self.audio.seek_ms((fraction * duration as f32) as u32);
+                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+                    let duration = self.playback_duration_ms();
+                    if duration > 0 {
+                        let target = (fraction * duration as f32) as u32;
+                        // Optimistic only once the command was actually
+                        // queued: the bar follows the finger, the next state
+                        // load corrects it. A refused dispatch moves nothing.
+                        let created = self.remember_remote_controls(RemoteCommand::Seek);
+                        if self.send_remote_command(WorkKind::RemoteSeek(target)) {
+                            if let Some(state) = self.remote_mut() {
+                                state.progress_base_ms = target;
+                                state.progress_at = Some(Instant::now());
+                            }
+                        } else if created {
+                            self.confirm_remote_controls(RemoteCommand::Seek);
+                        }
+                    }
+                } else {
+                    let duration = self
+                        .now_playing
+                        .as_ref()
+                        .map_or(0, |track| track.duration_ms);
+                    if duration > 0 {
+                        self.audio.seek_ms((fraction * duration as f32) as u32);
+                    }
                 }
             }
             TapAction::ToggleLikeRow(index) => {
-                if let Some(track) = self.liked_tracks.get_mut(index) {
-                    track.liked = !track.liked;
+                if self.spotify.demo_mode() {
+                    if let Some(track) = self.liked_tracks.get_mut(index) {
+                        track.liked = !track.liked;
+                    }
+                    self.sync_now_playing_like();
                 }
-                self.sync_now_playing_like();
             }
             TapAction::ToggleLikeCurrent => {
                 if let Some(track) = self.now_playing.as_mut() {
@@ -2000,9 +2795,14 @@ impl SpotifastApp {
                 // belongs to the previous mode (R-UI-3, R-UI-6).
                 self.bump_session_gen();
                 self.clear_live_data();
-                if !demo {
+                // Controls laid out for the old mode must not act now (R-UI-6).
+                self.tap_targets.clear();
+                if demo {
+                    self.enter_demo_playback();
+                } else {
                     // Demo playback must never keep running (or stay on the
                     // now-playing bar) once the DEMO badge is gone.
+                    self.enter_remote_playback();
                     self.audio.stop();
                     self.now_playing = None;
                     self.snapshot = self.audio.snapshot();
@@ -2018,8 +2818,80 @@ impl SpotifastApp {
                     .update_settings(|settings| settings.show_perf_hud = !settings.show_perf_hud);
                 self.persist_settings();
             }
-            TapAction::ToggleShuffle => self.shuffle = !self.shuffle,
-            TapAction::ToggleRepeat => self.repeat_mode = self.repeat_mode.toggled(),
+            TapAction::ToggleShuffle => {
+                let created = self.remember_remote_controls(RemoteCommand::SetShuffle);
+                let remote = self.remote_mut().map(|state| {
+                    state.shuffle = !state.shuffle;
+                    state.shuffle
+                });
+                match remote {
+                    Some(enabled) => {
+                        if !self.send_remote_command(WorkKind::RemoteSetShuffle(enabled)) {
+                            if let Some(state) = self.remote_mut() {
+                                state.shuffle = !enabled;
+                            }
+                            if created {
+                                self.confirm_remote_controls(RemoteCommand::SetShuffle);
+                            }
+                        }
+                    }
+                    None => self.shuffle = !self.shuffle,
+                }
+            }
+            TapAction::ToggleRepeat => {
+                let created = self.remember_remote_controls(RemoteCommand::SetRepeat);
+                let remote = self.remote_mut().map(|state| {
+                    let previous = state.repeat;
+                    state.repeat = previous.toggled();
+                    (previous, state.repeat)
+                });
+                match remote {
+                    Some((previous, mode)) => {
+                        if !self.send_remote_command(WorkKind::RemoteSetRepeat(mode)) {
+                            // Restore the exact previous mode: the three-state
+                            // cycle is not its own inverse.
+                            if let Some(state) = self.remote_mut() {
+                                state.repeat = previous;
+                            }
+                            if created {
+                                self.confirm_remote_controls(RemoteCommand::SetRepeat);
+                            }
+                        }
+                    }
+                    None => self.repeat_mode = self.repeat_mode.toggled(),
+                }
+            }
+            TapAction::VolumeDown => {
+                let volume = self.remote().map_or(0, |state| {
+                    state.volume_percent.saturating_sub(REMOTE_VOLUME_STEP)
+                });
+                self.send_remote_volume(volume);
+            }
+            TapAction::VolumeUp => {
+                let volume = self.remote().map_or(100, |state| {
+                    state
+                        .volume_percent
+                        .saturating_add(REMOTE_VOLUME_STEP)
+                        .min(100)
+                });
+                self.send_remote_volume(volume);
+            }
+            TapAction::RefreshDevices => self.request_remote_state(),
+            TapAction::TransferDevice(device_id) => {
+                // Re-resolve by id: a refreshed list may have reordered rows.
+                let device = self.remote().and_then(|state| {
+                    state
+                        .devices
+                        .iter()
+                        .find(|device| device.id == device_id)
+                        .cloned()
+                });
+                if let Some(device) = device {
+                    if !device.is_restricted {
+                        self.send_remote_command(WorkKind::RemoteTransfer(device.id));
+                    }
+                }
+            }
             TapAction::AccountAction => {
                 if self.spotify.is_logged_in() {
                     // The account may change: results of the old session must
@@ -2086,6 +2958,10 @@ impl SpotifastApp {
             TapAction::OpenAlbum(album_id) => self.set_screen(Screen::AlbumDetail(album_id)),
             TapAction::OpenArtist(artist_id) => self.set_screen(Screen::ArtistDetail(artist_id)),
             TapAction::OpenLivePlaylist { origin, index } => {
+                if self.spotify.demo_mode() {
+                    // Stale target from a previous live frame: never mix.
+                    return actions;
+                }
                 let playlist = match origin {
                     PlaylistOrigin::Home => self.live_home.made_for_you.get(index).cloned(),
                     PlaylistOrigin::Search => self
@@ -2100,11 +2976,18 @@ impl SpotifastApp {
                 }
             }
             TapAction::LivePlay(source, index) => {
-                if let Some(track) = self.live_track(source, index) {
-                    self.play_track(track);
+                // Live rows only exist in live mode; a stale target must never
+                // start the demo synth (Rule 1).
+                if !self.spotify.demo_mode() {
+                    if let Some(track) = self.live_track(source, index) {
+                        self.remote_play_track(&track);
+                    }
                 }
             }
             TapAction::LiveLike(source, index) => {
+                if self.spotify.demo_mode() {
+                    return actions;
+                }
                 if let Some(track) = self.live_track(source, index) {
                     if !self.pending_likes.contains(&track.id) {
                         let previous = track.liked;
@@ -2192,14 +3075,11 @@ impl SpotifastApp {
     // -- playback ----------------------------------------------------------
 
     fn play_track(&mut self, track: Track) {
-        // The only audio source today is the demo synth: never start it once
+        // The only in-app audio source is the demo synth: never start it once
         // demo mode is off, even from a tap target laid out before the change.
+        // Outside demo mode playback is remote control (Spotify Connect).
         if !self.spotify.demo_mode() {
-            // The Web API only remote-controls an active device (P2).
-            self.live_status = Some(
-                "Remote playback control coming in P2. Enable Demo mode for the local synth."
-                    .to_string(),
-            );
+            self.live_status = Some("Enable Demo mode for local playback".to_string());
             self.dirty = true;
             return;
         }
@@ -2376,21 +3256,34 @@ impl SpotifastApp {
         let Some(status) = self.live_status.clone() else {
             return;
         };
+        let width = self.vw() - PAD * 2.0;
+        let (first, second) = wrap_notice(&status, width - 24.0);
+        let notice_h = if second.is_empty() { 40.0 } else { 56.0 };
         let notice = Rect::new(
             PAD,
-            self.vh() - self.tab_height() - self.mini_height() - 52.0,
-            self.vw() - PAD * 2.0,
-            40.0,
+            self.vh() - self.tab_height() - self.mini_height() - notice_h - 12.0,
+            width,
+            notice_h,
         );
         self.rect(notice, 0xE624_2424, 10.0);
         self.text_max(
             notice.x + 12.0,
             notice.y + 12.0,
-            &status,
+            &first,
             1.0,
             COLOR_TEXT_DIM,
             notice.w - 24.0,
         );
+        if !second.is_empty() {
+            self.text_max(
+                notice.x + 12.0,
+                notice.y + 31.0,
+                &second,
+                1.0,
+                COLOR_TEXT_DIM,
+                notice.w - 24.0,
+            );
+        }
     }
 
     /// Converts logical layout units to physical surface pixels in one pass.
@@ -2474,6 +3367,7 @@ impl SpotifastApp {
             (Screen::Home, DrawKind::IconHome, "Home"),
             (Screen::Search, DrawKind::IconSearch, "Search"),
             (Screen::Library, DrawKind::IconLibrary, "Library"),
+            (Screen::NowPlaying, DrawKind::IconPlay, "Playing"),
             (Screen::Settings, DrawKind::IconSettings, "Settings"),
         ];
         let cell = width / tabs.len() as f32;
@@ -2496,14 +3390,16 @@ impl SpotifastApp {
     }
 
     fn draw_mini_player(&mut self) {
-        let Some(track) = self.now_playing.clone() else {
+        let Some(track) = self.current_track() else {
             return;
         };
         let width = self.vw();
         let top = self.vh() - TAB_H - MINI_H;
         self.rect(Rect::new(0.0, top, width, MINI_H), MINI_BG, 0.0);
-        let progress = if self.snapshot.duration_ms > 0 {
-            (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0)
+        let position = self.playback_position_ms();
+        let duration = self.playback_duration_ms();
+        let progress = if duration > 0 {
+            (position as f32 / duration as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2517,16 +3413,15 @@ impl SpotifastApp {
         let text_x = art.right() + 10.0;
         let text_w = width - text_x - 92.0;
         self.text_max_bold(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
-        self.text_max(
-            text_x,
-            top + 29.0,
-            &track.artist,
-            1.0,
-            COLOR_TEXT_DIM,
-            text_w,
-        );
+        // Live mode is remote control of another device: say so instead of
+        // implying the app plays this track itself (Rule 1).
+        let subtitle = match &self.playback_mode {
+            PlaybackMode::DemoSynth => track.artist.clone(),
+            PlaybackMode::Remote(_) => self.remote_device_label(),
+        };
+        self.text_max(text_x, top + 29.0, &subtitle, 1.0, COLOR_TEXT_DIM, text_w);
         let play = Rect::new(width - 66.0, top + 17.0, 24.0, 24.0);
-        let pause_kind = if self.snapshot.playing {
+        let pause_kind = if self.playback_is_playing() {
             DrawKind::IconPause
         } else {
             DrawKind::IconPlay
@@ -2552,8 +3447,7 @@ impl SpotifastApp {
         let width = self.vw();
         let row = Rect::new(PAD, y, width - PAD * 2.0, ROW_H - 4.0);
         let is_current = self
-            .now_playing
-            .as_ref()
+            .current_track()
             .is_some_and(|current| current.id == track.id);
         if is_current {
             self.rect(row, 0x1A1D_B954, 8.0);
@@ -3940,6 +4834,10 @@ impl SpotifastApp {
     }
 
     fn draw_now_playing(&mut self) {
+        if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
+            self.draw_now_playing_remote();
+            return;
+        }
         let content = self.content_rect();
         let width = self.vw();
         let Some(track) = self.now_playing.clone() else {
@@ -4070,6 +4968,309 @@ impl SpotifastApp {
         };
         self.icon(heart, like, heart_color);
         self.tap(like, TapAction::ToggleLikeCurrent);
+    }
+
+    /// Now Playing in live mode: Spotify Connect remote control, never
+    /// in-app playback (Rule 1).
+    fn draw_now_playing_remote(&mut self) {
+        let content = self.content_rect();
+        let width = self.vw();
+        let offset = self.scroll[4].offset;
+        let (
+            track,
+            device,
+            is_playing,
+            position,
+            shuffle,
+            repeat,
+            volume,
+            devices,
+            devices_loaded,
+            devices_error,
+        ) = {
+            let Some(state) = self.remote() else {
+                return;
+            };
+            (
+                state
+                    .playback
+                    .as_ref()
+                    .and_then(|playback| playback.track.clone()),
+                state
+                    .playback
+                    .as_ref()
+                    .and_then(|playback| playback.device.clone()),
+                state
+                    .playback
+                    .as_ref()
+                    .is_some_and(|playback| playback.is_playing),
+                self.remote_position_ms(),
+                state.shuffle,
+                state.repeat,
+                state.volume_percent,
+                state.devices.clone(),
+                state.devices_loaded,
+                state.devices_error,
+            )
+        };
+        let duration = self.playback_duration_ms();
+        let mut y = content.y + 8.0 - offset;
+
+        let label = match &device {
+            Some(device) => format!("REMOTE CONTROL · {}", device.label()),
+            None => "REMOTE · No active device".to_string(),
+        };
+        self.text_center_bold(width * 0.5, y, &label, 1.2, COLOR_ACCENT);
+        y += 26.0;
+
+        let art_size = self.remote_art_size(content.h);
+        let art = Rect::new((width - art_size) * 0.5, y, art_size, art_size);
+        match &track {
+            Some(track) => self.artwork_for(track.artwork_url.as_deref(), art, 14.0),
+            None => self.placeholder_art(art, 14.0),
+        }
+        y = art.bottom() + 14.0;
+
+        if let Some(track) = &track {
+            let title_w = width - 64.0;
+            let title = track.title.clone();
+            let title_scale = 1.8;
+            let title_x = (width - font::measure_text_bold(&title, title_scale).min(title_w)) * 0.5;
+            self.text_max_bold(
+                title_x.max(32.0),
+                y,
+                &title,
+                title_scale,
+                COLOR_TEXT,
+                title_w,
+            );
+            y += 28.0;
+            let artist = track.artist.clone();
+            self.text_center(width * 0.5, y, &artist, 1.2, COLOR_TEXT_DIM);
+            y += 30.0;
+        } else {
+            self.text_center(width * 0.5, y, "Nothing playing", 1.4, COLOR_TEXT_DIM);
+            y += 34.0;
+        }
+
+        // Seek bar over the interpolated remote position.
+        let bar = Rect::new(PAD + 8.0, y, width - (PAD + 8.0) * 2.0, 18.0);
+        let progress = if duration > 0 {
+            (position as f32 / duration as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.rect(
+            Rect::new(bar.x, bar.y + 7.0, bar.w, 4.0),
+            COLOR_TRACK_BG,
+            2.0,
+        );
+        self.rect(
+            Rect::new(bar.x, bar.y + 7.0, bar.w * progress, 4.0),
+            COLOR_ACCENT,
+            2.0,
+        );
+        self.circle_center(bar.x + bar.w * progress, bar.y + 9.0, 12.0, COLOR_TEXT);
+        if duration > 0 {
+            self.tap(bar, TapAction::SeekBar);
+        }
+        y += 20.0;
+        let elapsed = format_time(position);
+        let total = format_time(duration);
+        self.text(bar.x, y, &elapsed, 1.0, COLOR_TEXT_FAINT);
+        let total_w = font::measure_text(&total, 1.0);
+        self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
+        y += 30.0;
+
+        // Transport controls of the remote device.
+        let center = width * 0.5;
+        let shuffle_rect = Rect::new(center - 148.0, y + 4.0, 28.0, 28.0);
+        let prev = Rect::new(center - 98.0, y, 34.0, 34.0);
+        let play = Rect::new(center - 36.0, y - 14.0, 72.0, 72.0);
+        let next = Rect::new(center + 64.0, y, 34.0, 34.0);
+        let repeat_rect = Rect::new(center + 120.0, y + 4.0, 28.0, 28.0);
+        self.icon(
+            DrawKind::IconShuffle,
+            shuffle_rect,
+            if shuffle {
+                COLOR_ACCENT
+            } else {
+                COLOR_TEXT_DIM
+            },
+        );
+        self.tap(shuffle_rect, TapAction::ToggleShuffle);
+        self.icon(DrawKind::IconPrev, prev, COLOR_TEXT);
+        self.tap(prev, TapAction::PrevTrack);
+        self.circle_center(play.center().0, play.center().1, play.w, COLOR_ACCENT);
+        let kind = if is_playing {
+            DrawKind::IconPause
+        } else {
+            DrawKind::IconPlay
+        };
+        self.icon(
+            kind,
+            Rect::new(play.x + 20.0, play.y + 20.0, 32.0, 32.0),
+            0xFF00_0000,
+        );
+        self.tap(play, TapAction::PlayPause);
+        self.icon(DrawKind::IconNext, next, COLOR_TEXT);
+        self.tap(next, TapAction::NextTrack);
+        self.icon(
+            DrawKind::IconRepeat,
+            repeat_rect,
+            if repeat == RepeatMode::Off {
+                COLOR_TEXT_DIM
+            } else {
+                COLOR_ACCENT
+            },
+        );
+        self.tap(repeat_rect, TapAction::ToggleRepeat);
+        y += 76.0;
+
+        // Volume row, disabled on a restricted device.
+        let restricted = device.as_ref().is_some_and(|device| device.is_restricted);
+        let volume_row = Rect::new(PAD, y, width - PAD * 2.0, 36.0);
+        self.rect(volume_row, COLOR_SURFACE, 10.0);
+        let minus = Rect::new(volume_row.x + 8.0, volume_row.y + 4.0, 28.0, 28.0);
+        self.text_center_bold(
+            minus.center().0,
+            minus.y + 4.0,
+            "-",
+            1.6,
+            if restricted {
+                COLOR_TEXT_FAINT
+            } else {
+                COLOR_TEXT
+            },
+        );
+        if !restricted {
+            self.tap(minus, TapAction::VolumeDown);
+        }
+        let plus = Rect::new(volume_row.right() - 36.0, volume_row.y + 4.0, 28.0, 28.0);
+        self.text_center_bold(
+            plus.center().0,
+            plus.y + 4.0,
+            "+",
+            1.6,
+            if restricted {
+                COLOR_TEXT_FAINT
+            } else {
+                COLOR_TEXT
+            },
+        );
+        if !restricted {
+            self.tap(plus, TapAction::VolumeUp);
+        }
+        if restricted {
+            self.text_center(
+                volume_row.center().0,
+                volume_row.y + 11.0,
+                "Restricted device",
+                1.0,
+                COLOR_TEXT_FAINT,
+            );
+        } else {
+            let volume_label = format!("Volume {volume}%");
+            self.text_center(
+                volume_row.center().0,
+                volume_row.y + 11.0,
+                &volume_label,
+                1.1,
+                COLOR_TEXT_DIM,
+            );
+        }
+        y += 48.0;
+
+        // Connect devices: every row names its device and transfers on tap.
+        self.text_bold(PAD, y, "Connect devices", 1.6, COLOR_TEXT);
+        let refresh = Rect::new(width - PAD - 120.0, y - 6.0, 120.0, 30.0);
+        self.rect(refresh, COLOR_CARD, 15.0);
+        self.text_center_bold(
+            refresh.center().0,
+            refresh.y + 8.0,
+            "Refresh devices",
+            1.0,
+            COLOR_ACCENT,
+        );
+        if self.rect_visible(refresh) {
+            self.tap(refresh, TapAction::RefreshDevices);
+        }
+        y += 34.0;
+
+        if devices.is_empty() {
+            // Distinguish the three empty cases: signed out, a failed load
+            // and a genuinely empty account. Only a pending load says so.
+            let message = if !self.spotify.is_logged_in() {
+                "Sign in to control devices"
+            } else if !self.playback_scopes_granted() {
+                "Sign in again to grant playback control"
+            } else if devices_error {
+                "Devices unavailable"
+            } else if devices_loaded {
+                "No devices available"
+            } else {
+                "Loading devices..."
+            };
+            self.text_center(width * 0.5, y + 8.0, message, 1.1, COLOR_TEXT_DIM);
+            return;
+        }
+        for (index, device) in devices.iter().enumerate() {
+            let row = Rect::new(
+                PAD,
+                y + index as f32 * ROW_H,
+                width - PAD * 2.0,
+                ROW_H - 6.0,
+            );
+            if !self.rect_visible(row) {
+                continue;
+            }
+            self.rect(
+                row,
+                if device.is_active {
+                    0x1A1D_B954
+                } else {
+                    COLOR_CARD
+                },
+                10.0,
+            );
+            let name = device.label();
+            self.text_max_bold(
+                row.x + 12.0,
+                row.y + 8.0,
+                name,
+                1.2,
+                COLOR_TEXT,
+                row.w - 110.0,
+            );
+            let mut meta = device.device_type.clone();
+            if let Some(volume) = device.volume_percent {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str(&format!("{volume}%"));
+            }
+            if device.is_restricted {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str("restricted");
+            }
+            self.text_max(
+                row.x + 12.0,
+                row.y + 26.0,
+                &meta,
+                1.0,
+                COLOR_TEXT_DIM,
+                row.w - 110.0,
+            );
+            if device.is_active {
+                self.text_bold(row.right() - 64.0, row.y + 8.0, "ACTIVE", 0.9, COLOR_ACCENT);
+            }
+            if !device.is_restricted {
+                self.tap(row, TapAction::TransferDevice(device.id.clone()));
+            }
+            self.visible_rows += 1;
+        }
     }
 
     fn draw_settings(&mut self) {
@@ -4458,20 +5659,42 @@ mod tests {
                                 .expect("read timeout");
                             let mut request = Vec::new();
                             let mut buf = [0u8; 4096];
+                            let mut header_len = None;
+                            let mut body_len = 0usize;
                             loop {
                                 let n = stream.read(&mut buf).unwrap_or(0);
                                 request.extend_from_slice(&buf[..n]);
-                                if n == 0 || request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                if header_len.is_none() {
+                                    if let Some(end) =
+                                        request.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_len = Some(end + 4);
+                                        let head = String::from_utf8_lossy(&request[..end + 4]);
+                                        body_len = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (name, value) = line.split_once(':')?;
+                                                if name.eq_ignore_ascii_case("content-length") {
+                                                    value.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                    }
+                                }
+                                if n == 0
+                                    || header_len.is_some_and(|len| request.len() >= len + body_len)
+                                {
                                     break;
                                 }
                             }
-                            let head = String::from_utf8_lossy(&request).into_owned();
-                            let request_line = head.lines().next().unwrap_or("").to_string();
+                            let request_text = String::from_utf8_lossy(&request).into_owned();
                             recorded
                                 .lock()
                                 .unwrap_or_else(|poison| poison.into_inner())
-                                .push(request_line);
-                            let (status, mut headers, body) = handler(&head);
+                                .push(request_text.clone());
+                            let (status, mut headers, body) = handler(&request_text);
                             headers.push(("Content-Length".to_string(), body.len().to_string()));
                             headers.push(("Connection".to_string(), "close".to_string()));
                             let reason = match status {
@@ -5255,6 +6478,26 @@ mod tests {
                 r#"{{"items":[{{"track":{}}}]}}"#,
                 track("t1", "Night Drive")
             )),
+            ("GET", "/v1/me/player/devices") => json_response(
+                r#"{"devices":[
+                    {"id":"dev-1","name":"Phone","type":"Smartphone","is_active":true,"is_restricted":false,"volume_percent":50},
+                    {"id":"dev-2","name":"Kitchen Speaker","type":"Speaker","is_active":false,"is_restricted":false,"volume_percent":30},
+                    {"id":"dev-3","name":"Locked Box","type":"Speaker","is_active":false,"is_restricted":true,"volume_percent":null}
+                ]}"#,
+            ),
+            ("GET", "/v1/me/player") => json_response(&format!(
+                r#"{{"device":{{"id":"dev-1","name":"Phone","type":"Smartphone","is_active":true,"is_restricted":false,"volume_percent":50}},"item":{},"is_playing":true,"progress_ms":30000,"shuffle_state":false,"repeat_state":"off"}}"#,
+                track("t1", "Night Drive")
+            )),
+            ("PUT", "/v1/me/player/play")
+            | ("PUT", "/v1/me/player/pause")
+            | ("POST", "/v1/me/player/next")
+            | ("POST", "/v1/me/player/previous")
+            | ("PUT", "/v1/me/player/seek")
+            | ("PUT", "/v1/me/player/shuffle")
+            | ("PUT", "/v1/me/player/repeat")
+            | ("PUT", "/v1/me/player/volume")
+            | ("PUT", "/v1/me/player") => (204, Vec::new(), Vec::new()),
             ("GET", "/art/cover.jpg") => (
                 200,
                 vec![("Content-Type".to_string(), "image/jpeg".to_string())],
@@ -5715,7 +6958,7 @@ mod tests {
     }
 
     #[test]
-    fn live_track_tap_never_starts_the_demo_synth() {
+    fn live_track_tap_sends_remote_play_and_never_starts_the_demo_synth() {
         let server = LoopbackServer::spawn(live_routes);
         let (_dir, mut app) = live_app(&server);
         app.resize(540, 960, 1.0);
@@ -5726,13 +6969,275 @@ mod tests {
 
         let row = find_target(&app, &TapAction::LivePlay(LiveSource::HomeRecent, 0));
         tap_rect(&mut app, row);
+        // Remote control never plays in-app audio.
         assert!(app.now_playing.is_none(), "live tap must not play anything");
         assert!(!app.playback_snapshot().playing);
+        assert!(app.textures.demo_by_seed.is_empty());
+
+        pump_until(&mut app, "remote play", |_| {
+            server.request_count("PUT /v1/me/player/play") == 1
+        });
+        let requests = server.requests();
+        let play = requests
+            .iter()
+            .find(|request| request.starts_with("PUT /v1/me/player/play"))
+            .expect("play request recorded");
+        // The tapped track's URI is what the active device is asked to play.
+        assert!(play.contains(r#""uris":["spotify:track:t1"]"#), "{play}");
+    }
+
+    #[test]
+    fn live_now_playing_is_remote_control_and_never_starts_audio() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote()
+                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+        });
+        let state = app.remote().expect("remote mode");
+        assert_eq!(state.devices.len(), 3);
+        assert_eq!(
+            state
+                .playback
+                .as_ref()
+                .unwrap()
+                .device
+                .as_ref()
+                .unwrap()
+                .name,
+            "Phone"
+        );
+        // Explicit remote label with the active device name (Rule 1).
+        assert_eq!(app.remote_device_label(), "REMOTE CONTROL · Phone");
+        // The remote track is shown, but nothing is played inside the app.
+        assert_eq!(app.current_track().unwrap().title, "Night Drive");
+        assert!(app.now_playing.is_none());
+        assert!(!app.playback_snapshot().playing);
+        assert!(!app.audio_engine().snapshot().playing);
+
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(app
+            .tap_targets
+            .iter()
+            .any(|target| matches!(target.action, TapAction::PlayPause)));
+        assert!(app.tap_targets.iter().any(
+            |target| matches!(&target.action, TapAction::TransferDevice(id) if id == "dev-2")
+        ));
+        // A restricted device is not tappable.
+        assert!(!app.tap_targets.iter().any(
+            |target| matches!(&target.action, TapAction::TransferDevice(id) if id == "dev-3")
+        ));
+    }
+
+    #[test]
+    fn live_remote_controls_hit_the_exact_endpoints() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote()
+                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+        });
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Transport: the device reports playing, so the button pauses.
+        let target = find_target(&app, &TapAction::PlayPause);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "pause", |_| {
+            server.request_count("PUT /v1/me/player/pause") == 1
+        });
+        let target = find_target(&app, &TapAction::NextTrack);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "next", |_| {
+            server.request_count("POST /v1/me/player/next") == 1
+        });
+        let target = find_target(&app, &TapAction::PrevTrack);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "previous", |_| {
+            server.request_count("POST /v1/me/player/previous") == 1
+        });
+        let target = find_target(&app, &TapAction::SeekBar);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "seek", |_| {
+            server.request_count("PUT /v1/me/player/seek") == 1
+        });
+        let target = find_target(&app, &TapAction::ToggleShuffle);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "shuffle", |_| {
+            server.request_count("PUT /v1/me/player/shuffle?state=true") == 1
+        });
+        let target = find_target(&app, &TapAction::ToggleRepeat);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "repeat", |_| {
+            server.request_count("PUT /v1/me/player/repeat?state=context") == 1
+        });
+        let target = find_target(&app, &TapAction::VolumeUp);
+        tap_rect(&mut app, target);
+        pump_until(&mut app, "volume", |_| {
+            server.request_count("PUT /v1/me/player/volume?volume_percent=60") == 1
+        });
+        let transfer = find_target(&app, &TapAction::TransferDevice("dev-2".into()));
+        tap_rect(&mut app, transfer);
+        pump_until(&mut app, "transfer", |_| {
+            server.request_count("PUT /v1/me/player ") == 1
+        });
+        let requests = server.requests();
+        let transfer = requests
+            .iter()
+            .find(|request| request.starts_with("PUT /v1/me/player "))
+            .expect("transfer request recorded");
+        assert!(transfer.contains(r#""device_ids":["dev-2"]"#), "{transfer}");
+    }
+
+    #[test]
+    fn now_playing_polls_playback_state_every_four_seconds() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote()
+                .is_some_and(|state| state.playback.is_some() && !state.state_in_flight)
+        });
+        let before = server.request_count("GET /v1/me/player ");
+
+        // Pretend the last poll is older than the interval: one fires.
+        if let Some(state) = app.remote_mut() {
+            state.last_poll = Some(Instant::now() - Duration::from_secs(5));
+        }
+        pump_until(&mut app, "second poll", |_| {
+            server.request_count("GET /v1/me/player ") > before
+        });
+        pump_until(&mut app, "poll applied", |app| {
+            app.remote().is_some_and(|state| !state.state_in_flight)
+        });
+        let after = server.request_count("GET /v1/me/player ");
+
+        // A rate-limited state pauses polling until the cooldown.
+        if let Some(state) = app.remote_mut() {
+            state.last_poll = Some(Instant::now() - Duration::from_secs(5));
+            state.rate_limit = Some((Instant::now(), Duration::from_secs(30)));
+        }
+        for _ in 0..5 {
+            let _ = app.tick_and_build_frame(0.016);
+        }
+        assert_eq!(server.request_count("GET /v1/me/player "), after);
+    }
+
+    #[test]
+    fn remote_404_shows_the_fixed_no_device_notice() {
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("");
+            if path == "/v1/me/player" || path == "/v1/me/player/devices" {
+                (
+                    404,
+                    json_headers(),
+                    br#"{"error":{"status":404,"message":"NO_ACTIVE_DEVICE <script>attack</script>"}}"#
+                        .to_vec(),
+                )
+            } else {
+                live_routes(head)
+            }
+        });
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "no device notice", |app| {
+            app.live_status.is_some()
+        });
+
         assert_eq!(
             app.live_status.as_deref(),
-            Some("Remote playback control coming in P2. Enable Demo mode for the local synth.")
+            Some("No active Spotify device — open Spotify on a device to remote control"),
+            "fixed message, never the server text (R-UI-1)"
         );
-        assert!(app.textures.demo_by_seed.is_empty());
+        assert!(!app.live_status.as_deref().unwrap().contains("attack"));
+        // A 404 means nothing is active: no remote track is kept.
+        assert!(app.remote().unwrap().playback.is_none());
+    }
+
+    #[test]
+    fn logout_clears_remote_state_and_discards_late_worker_results() {
+        let server = LoopbackServer::spawn(|head| {
+            let line = head.lines().next().unwrap_or("");
+            if line.starts_with("PUT /v1/me/player/") {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            live_routes(head)
+        });
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote()
+                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+        });
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Queue a remote command whose HTTP request stalls in the server.
+        let target = find_target(&app, &TapAction::PlayPause);
+        tap_rect(&mut app, target);
+
+        // Log out while it is in flight.
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let target = find_target(&app, &TapAction::AccountAction);
+        tap_rect(&mut app, target);
+        assert!(!app.spotify.is_logged_in());
+        let generation = app.current_gen();
+        // The mode stays remote (demo is off) but every remote field is gone.
+        assert!(app.remote().is_some());
+        assert!(app.remote().unwrap().devices.is_empty());
+        assert!(app.remote().unwrap().playback.is_none());
+        assert!(app.live_status.is_none());
+
+        // The stalled command result arrives now: older generation, dropped.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(app.remote().unwrap().devices.is_empty());
+        assert!(app.remote().unwrap().playback.is_none());
+        assert!(app.live_status.is_none());
+        assert_eq!(app.current_gen(), generation);
+    }
+
+    #[test]
+    fn refused_dispatch_keeps_an_earlier_pending_rollback_record() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote().is_some_and(|state| state.playback.is_some())
+        });
+
+        // An earlier shuffle command is still pending: its baseline is kept.
+        if let Some(state) = app.remote_mut() {
+            state.shuffle = false;
+        }
+        assert!(app.remember_remote_controls(RemoteCommand::SetShuffle));
+
+        // A grant without the playback scopes refuses the next dispatch.
+        let mut tokens = app.spotify.tokens().expect("logged in");
+        tokens.scope = "user-read-private".into();
+        app.spotify.restore_tokens(tokens);
+
+        app.perform_action(TapAction::ToggleShuffle, Rect::new(0.0, 0.0, 1.0, 1.0), 0.5);
+
+        // The refused tap must not retire the earlier command's record:
+        // otherwise a later 429 could not restore its optimistic change.
+        assert_eq!(app.remote().unwrap().revert.len(), 1);
+        assert!(!app.remote().unwrap().shuffle);
     }
 
     #[test]
@@ -5787,6 +7292,22 @@ mod tests {
         assert!(!app.spotify.is_logged_in());
         assert!(app.live_liked_tracks.is_empty());
         assert!(!dir.path().join("tokens.bin").exists());
+    }
+
+    #[test]
+    fn notice_wraps_long_messages_into_two_lines() {
+        let message = "No active Spotify device — open Spotify on a device to remote control";
+        let (first, rest) = wrap_notice(message, 300.0);
+        assert!(!first.is_empty());
+        assert!(!rest.is_empty());
+        assert!(font::measure_text(&first, 1.0) <= 300.0, "{first}");
+        assert_eq!(
+            format!("{first} {rest}").split_whitespace().count(),
+            message.split_whitespace().count()
+        );
+        let (short, none) = wrap_notice("Sign in required", 300.0);
+        assert_eq!(short, "Sign in required");
+        assert!(none.is_empty());
     }
 
     #[test]

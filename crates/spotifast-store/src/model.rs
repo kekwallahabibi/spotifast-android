@@ -30,6 +30,64 @@ impl RepeatMode {
             Self::Track => Self::Off,
         }
     }
+
+    /// Value of the Web API `state` parameter (`PUT /me/player/repeat`).
+    pub fn as_spotify_param(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Context => "context",
+            Self::Track => "track",
+        }
+    }
+
+    /// Parses the Web API `repeat_state` value; unknown values mean `Off`.
+    pub fn from_spotify_param(s: &str) -> Self {
+        match s {
+            "context" => Self::Context,
+            "track" => Self::Track,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// One Spotify Connect device that can be controlled remotely.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaybackDevice {
+    /// Device id used to target commands (`device_id` parameter).
+    pub id: String,
+    pub name: String,
+    /// `Computer`, `Smartphone`, `Speaker`, ...
+    pub device_type: String,
+    pub is_active: bool,
+    pub is_restricted: bool,
+    pub volume_percent: Option<u8>,
+}
+
+impl PlaybackDevice {
+    /// Short label for the mini player and Now Playing header.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.device_type
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// Playback state of the account's active device (`GET /me/player`).
+///
+/// This is Spotify Connect remote control: it describes another device, not
+/// in-app audio playback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemotePlaybackState {
+    /// Active device, absent when nothing is playing anywhere.
+    pub device: Option<PlaybackDevice>,
+    /// Currently playing track, absent for e.g. local files or ads.
+    pub track: Option<Track>,
+    pub is_playing: bool,
+    pub progress_ms: u32,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
 }
 
 /// One playable track.
@@ -514,6 +572,45 @@ mod tests {
             explicit: index.is_multiple_of(11),
             track_number: (index % 20) as u16,
         }
+    }
+
+    #[test]
+    fn repeat_mode_roundtrips_the_web_api_parameter() {
+        assert_eq!(RepeatMode::Off.as_spotify_param(), "off");
+        assert_eq!(RepeatMode::Context.as_spotify_param(), "context");
+        assert_eq!(RepeatMode::Track.as_spotify_param(), "track");
+        for mode in [RepeatMode::Off, RepeatMode::Context, RepeatMode::Track] {
+            assert_eq!(
+                RepeatMode::from_spotify_param(mode.as_spotify_param()),
+                mode
+            );
+        }
+        // Unknown values (a future API addition) degrade to Off.
+        assert_eq!(RepeatMode::from_spotify_param(""), RepeatMode::Off);
+        assert_eq!(
+            RepeatMode::from_spotify_param("something-new"),
+            RepeatMode::Off
+        );
+        assert_eq!(RepeatMode::Off.toggled(), RepeatMode::Context);
+        assert_eq!(RepeatMode::Track.toggled(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn playback_device_label_prefers_the_name() {
+        let device = PlaybackDevice {
+            id: "d1".into(),
+            name: "Kitchen".into(),
+            device_type: "Speaker".into(),
+            is_active: true,
+            is_restricted: false,
+            volume_percent: Some(40),
+        };
+        assert_eq!(device.label(), "Kitchen");
+        let unnamed = PlaybackDevice {
+            name: String::new(),
+            ..device
+        };
+        assert_eq!(unnamed.label(), "Speaker");
     }
 
     #[test]
