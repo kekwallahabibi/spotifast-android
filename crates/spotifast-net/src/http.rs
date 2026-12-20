@@ -52,6 +52,10 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Per-request response body cap; `None` uses [`MAX_BODY`].
+    pub max_body_bytes: Option<usize>,
+    /// Reject redirects that leave HTTPS.
+    pub https_only_redirects: bool,
 }
 
 impl HttpRequest {
@@ -62,7 +66,22 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            max_body_bytes: None,
+            https_only_redirects: false,
         }
+    }
+
+    /// Caps the response body for this request; a longer body fails while
+    /// being read instead of being buffered in full.
+    pub fn max_body_bytes(mut self, max: usize) -> Self {
+        self.max_body_bytes = Some(max);
+        self
+    }
+
+    /// Refuses any redirect whose target is not HTTPS.
+    pub fn https_only_redirects(mut self, enabled: bool) -> Self {
+        self.https_only_redirects = enabled;
+        self
     }
 
     /// Adds a header.
@@ -103,6 +122,15 @@ impl HttpResponse {
 }
 
 type PoolKey = (String, u16, bool);
+
+/// Pool identity of a URL: host, port and whether the connection uses TLS.
+fn pool_key(url: &Url) -> PoolKey {
+    (
+        url.host.clone(),
+        url.effective_port(),
+        url.scheme == "https",
+    )
+}
 
 struct PooledConn {
     conn: Box<dyn Connection>,
@@ -209,15 +237,23 @@ impl HttpClient {
 
     /// Sends a request, following up to five redirects.
     pub fn send(&self, request: HttpRequest) -> Result<HttpResponse, NetError> {
-        let mut url = Url::parse(&request.url)?;
-        let mut method = request.method;
-        let mut headers = request.headers;
-        let mut body = request.body;
+        let HttpRequest {
+            method,
+            url,
+            headers,
+            body,
+            max_body_bytes,
+            https_only_redirects,
+        } = request;
+        let mut url = Url::parse(&url)?;
+        let mut method = method;
+        let mut headers = headers;
+        let mut body = body;
         for _hop in 0..=MAX_REDIRECTS {
-            let response = self.execute(method, &url, &headers, &body)?;
+            let response = self.execute(method, &url, &headers, &body, max_body_bytes)?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = response.header("location").map(str::to_string) {
-                    let next = url.join(&location)?;
+                    let next = redirect_target(&url, &location, https_only_redirects)?;
                     if matches!(response.status, 301..=303) && method != Method::Head {
                         method = Method::Get;
                         body.clear();
@@ -244,13 +280,13 @@ impl HttpClient {
         url: &Url,
         headers: &[(String, String)],
         body: &[u8],
+        max_body_bytes: Option<usize>,
     ) -> Result<HttpResponse, NetError> {
-        let use_tls = match url.scheme.as_str() {
-            "https" => true,
-            "http" => false,
+        match url.scheme.as_str() {
+            "https" | "http" => {}
             other => return Err(NetError::Url(format!("unsupported scheme '{other}'"))),
-        };
-        let key: PoolKey = (url.host.clone(), url.effective_port(), use_tls);
+        }
+        let key = pool_key(url);
         let pooled = self.take_pooled(&key);
         let reused = pooled.is_some();
         if reused {
@@ -258,7 +294,7 @@ impl HttpClient {
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
         }
-        match self.exchange(pooled, &key, method, url, headers, body) {
+        match self.exchange(pooled, method, url, headers, body, max_body_bytes) {
             Ok((response, keep)) => {
                 if let Some(conn) = keep {
                     self.recycle(key, conn);
@@ -270,7 +306,8 @@ impl HttpClient {
                     return Err(first_err);
                 }
                 // The pooled socket was stale: retry once on a fresh connection.
-                let (response, keep) = self.exchange(None, &key, method, url, headers, body)?;
+                let (response, keep) =
+                    self.exchange(None, method, url, headers, body, max_body_bytes)?;
                 if let Some(conn) = keep {
                     self.recycle(key, conn);
                 }
@@ -312,20 +349,20 @@ impl HttpClient {
     fn exchange(
         &self,
         pooled: Option<Box<dyn Connection>>,
-        key: &PoolKey,
         method: Method,
         url: &Url,
         headers: &[(String, String)],
         body: &[u8],
+        max_body_bytes: Option<usize>,
     ) -> Result<(HttpResponse, Option<Box<dyn Connection>>), NetError> {
         let mut conn = match pooled {
             Some(conn) => conn,
-            None => self.open(key)?,
+            None => self.open(&pool_key(url))?,
         };
         conn.set_timeouts(Some(self.timeout))
             .map_err(NetError::from)?;
         write_request(conn.as_mut(), method, url, headers, body)?;
-        let (response, keep_alive) = read_response(conn.as_mut(), method)?;
+        let (response, keep_alive) = read_response(conn.as_mut(), method, max_body_bytes)?;
         Ok((response, if keep_alive { Some(conn) } else { None }))
     }
 
@@ -351,6 +388,18 @@ impl HttpClient {
         }
         Err(last_err.unwrap_or_else(|| NetError::Io(format!("could not resolve {}", key.0))))
     }
+}
+
+/// Resolves a `Location` header, enforcing the HTTPS-only redirect policy.
+fn redirect_target(current: &Url, location: &str, https_only: bool) -> Result<Url, NetError> {
+    let next = current.join(location)?;
+    if https_only && next.scheme != "https" {
+        return Err(http_err(format!(
+            "refusing redirect to non-https scheme '{}'",
+            next.scheme
+        )));
+    }
+    Ok(next)
 }
 
 fn write_request(
@@ -411,7 +460,7 @@ fn read_line(conn: &mut dyn Connection) -> Result<String, NetError> {
     String::from_utf8(line).map_err(|_| http_err("header line is not valid UTF-8"))
 }
 
-fn read_chunked(conn: &mut dyn Connection) -> Result<Vec<u8>, NetError> {
+fn read_chunked(conn: &mut dyn Connection, limit: usize) -> Result<Vec<u8>, NetError> {
     let mut body = Vec::new();
     loop {
         let line = read_line(conn)?;
@@ -427,8 +476,10 @@ fn read_chunked(conn: &mut dyn Connection) -> Result<Vec<u8>, NetError> {
             }
             return Ok(body);
         }
-        if body.len() + size > MAX_BODY {
-            return Err(http_err("chunked body exceeds size limit"));
+        if body.len() + size > limit {
+            return Err(http_err(format!(
+                "response body exceeds the {limit} byte limit"
+            )));
         }
         let start = body.len();
         body.resize(start + size, 0);
@@ -437,6 +488,31 @@ fn read_chunked(conn: &mut dyn Connection) -> Result<Vec<u8>, NetError> {
         if !read_line(conn)?.is_empty() {
             return Err(http_err("missing CRLF after chunk"));
         }
+    }
+}
+
+/// Appends the rest of `conn` to `body`, refusing to buffer past `limit`.
+///
+/// Used for close-delimited bodies: reading is incremental and stops as soon
+/// as one read would cross the cap, so a hostile peer cannot exhaust memory by
+/// never sending EOF.
+fn read_body_to_end_bounded(
+    conn: &mut dyn Connection,
+    body: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), NetError> {
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        let read = conn.read(&mut chunk).map_err(NetError::from)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if body.len() + read > limit {
+            return Err(http_err(format!(
+                "response body exceeds the {limit} byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -469,7 +545,9 @@ fn decode_content(response: &mut HttpResponse) -> Result<(), NetError> {
 fn read_response(
     conn: &mut dyn Connection,
     method: Method,
+    max_body_bytes: Option<usize>,
 ) -> Result<(HttpResponse, bool), NetError> {
+    let limit = max_body_bytes.unwrap_or(MAX_BODY);
     loop {
         let status_line = read_line(conn)?;
         if status_line.is_empty() {
@@ -510,20 +588,22 @@ fn read_response(
             .map(|value| value.to_ascii_lowercase().contains("chunked"))
             .unwrap_or(false)
         {
-            (read_chunked(conn)?, true)
+            (read_chunked(conn, limit)?, true)
         } else if let Some(length) = header("content-length") {
             let length: usize = length
                 .parse()
                 .map_err(|_| http_err("invalid Content-Length"))?;
-            if length > MAX_BODY {
-                return Err(http_err("response body exceeds size limit"));
+            if length > limit {
+                return Err(http_err(format!(
+                    "response body exceeds the {limit} byte limit"
+                )));
             }
             let mut body = vec![0u8; length];
             conn.read_exact(&mut body).map_err(NetError::from)?;
             (body, true)
         } else {
             let mut body = Vec::new();
-            conn.read_to_end(&mut body).map_err(NetError::from)?;
+            read_body_to_end_bounded(conn, &mut body, limit)?;
             (body, false)
         };
         let connection_header = header("connection").map(|value| value.to_ascii_lowercase());
@@ -588,7 +668,7 @@ mod tests {
     fn parses_chunked_response() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         let mut conn = FakeConn::new(raw);
-        let (response, keep_alive) = read_response(&mut conn, Method::Get).unwrap();
+        let (response, keep_alive) = read_response(&mut conn, Method::Get, None).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"Wikipedia");
         assert_eq!(response.header("content-type"), Some("text/plain"));
@@ -599,7 +679,7 @@ mod tests {
     fn parses_content_length_and_connection_close() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
         let mut conn = FakeConn::new(raw);
-        let (response, keep_alive) = read_response(&mut conn, Method::Get).unwrap();
+        let (response, keep_alive) = read_response(&mut conn, Method::Get, None).unwrap();
         assert_eq!(response.body, b"hello");
         assert!(!keep_alive);
         assert_eq!(response.text().unwrap(), "hello");
@@ -610,7 +690,7 @@ mod tests {
         let raw =
             b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok";
         let mut conn = FakeConn::new(raw);
-        let (response, _) = read_response(&mut conn, Method::Post).unwrap();
+        let (response, _) = read_response(&mut conn, Method::Post, None).unwrap();
         assert_eq!(response.status, 201);
         assert_eq!(response.body, b"ok");
     }
@@ -619,7 +699,7 @@ mod tests {
     fn head_response_has_no_body() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n";
         let mut conn = FakeConn::new(raw);
-        let (response, _) = read_response(&mut conn, Method::Head).unwrap();
+        let (response, _) = read_response(&mut conn, Method::Head, None).unwrap();
         assert!(response.body.is_empty());
     }
 
@@ -638,7 +718,7 @@ mod tests {
         .into_bytes();
         raw.extend_from_slice(&gz);
         let mut conn = FakeConn::new(&raw);
-        let (response, _) = read_response(&mut conn, Method::Get).unwrap();
+        let (response, _) = read_response(&mut conn, Method::Get, None).unwrap();
         assert_eq!(response.body, payload);
         assert!(response.header("content-encoding").is_none());
     }
@@ -654,7 +734,7 @@ mod tests {
         .into_bytes();
         raw.extend_from_slice(&zlib);
         let mut conn = FakeConn::new(&raw);
-        let (response, _) = read_response(&mut conn, Method::Get).unwrap();
+        let (response, _) = read_response(&mut conn, Method::Get, None).unwrap();
         assert_eq!(response.body, payload);
     }
 
@@ -679,5 +759,44 @@ mod tests {
         };
         assert_eq!(response.header("content-type"), Some("text/html"));
         assert_eq!(response.header("missing"), None);
+    }
+
+    #[test]
+    fn content_length_body_over_the_cap_is_rejected_before_reading() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n";
+        let mut conn = FakeConn::new(raw);
+        let err = read_response(&mut conn, Method::Get, Some(64)).unwrap_err();
+        assert!(matches!(err, NetError::Http(_)), "{err}");
+    }
+
+    #[test]
+    fn chunked_body_over_the_cap_is_rejected_before_resizing() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\n";
+        let mut conn = FakeConn::new(raw);
+        let err = read_response(&mut conn, Method::Get, Some(64)).unwrap_err();
+        assert!(matches!(err, NetError::Http(_)), "{err}");
+    }
+
+    #[test]
+    fn close_delimited_body_is_capped_while_reading() {
+        let mut raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        raw.extend_from_slice(&vec![b'x'; 1 << 20]);
+        let mut conn = FakeConn::new(&raw);
+        // Without the cap this 1 MiB body would be returned in full.
+        let err = read_response(&mut conn, Method::Get, Some(64)).unwrap_err();
+        assert!(matches!(err, NetError::Http(_)), "{err}");
+    }
+
+    #[test]
+    fn https_only_redirects_reject_cleartext_targets() {
+        let https = Url::parse("https://api.spotify.com/v1/me").unwrap();
+        let err = redirect_target(&https, "http://evil.example/x", true).unwrap_err();
+        assert!(matches!(err, NetError::Http(_)), "{err}");
+        // The same hop is followed when the policy is off...
+        let downgrade = redirect_target(&https, "http://127.0.0.1:9/x", false).unwrap();
+        assert_eq!(downgrade.scheme, "http");
+        // ...and HTTPS targets are always allowed.
+        let secure = redirect_target(&https, "https://i.scdn.co/a.jpg", true).unwrap();
+        assert_eq!(secure.host, "i.scdn.co");
     }
 }
