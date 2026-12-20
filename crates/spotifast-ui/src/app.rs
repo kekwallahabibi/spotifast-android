@@ -4121,16 +4121,22 @@ impl SpotifastApp {
         self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
         y += 30.0;
 
-        // Transport controls of the remote device. The fixed 296 dp layout
-        // is compressed uniformly when the inset-adjusted band is narrower,
-        // so every control and its tap target stays inside the usable area.
+        // Transport controls of the remote device. The control sizes are
+        // fixed, so the four gaps share the leftover band width (clamped to
+        // the original 22 dp): the group always fits the inset-adjusted band.
         let center = cx;
-        let span = (width / 296.0).min(1.0);
-        let shuffle_rect = Rect::new(center - 148.0 * span, y + 4.0, 28.0, 28.0);
-        let prev = Rect::new(center - 98.0 * span, y, 34.0, 34.0);
-        let play = Rect::new(center - 36.0 * span, y - 14.0, 72.0, 72.0);
-        let next = Rect::new(center + 64.0 * span, y, 34.0, 34.0);
-        let repeat_rect = Rect::new(center + 120.0 * span, y + 4.0, 28.0, 28.0);
+        let gap = ((width - 196.0) / 4.0).clamp(0.0, 22.0);
+        let group_w = 196.0 + gap * 4.0;
+        let mut control_x = center - group_w * 0.5;
+        let shuffle_rect = Rect::new(control_x, y + 4.0, 28.0, 28.0);
+        control_x += 28.0 + gap;
+        let prev = Rect::new(control_x, y, 34.0, 34.0);
+        control_x += 34.0 + gap;
+        let play = Rect::new(control_x, y - 14.0, 72.0, 72.0);
+        control_x += 72.0 + gap;
+        let next = Rect::new(control_x, y, 34.0, 34.0);
+        control_x += 34.0 + gap;
+        let repeat_rect = Rect::new(control_x, y + 4.0, 28.0, 28.0);
         self.icon(
             DrawKind::IconShuffle,
             shuffle_rect,
@@ -5247,6 +5253,12 @@ mod tests {
         app.set_screen(Screen::NowPlaying);
         let _ = app.tick_and_build_frame(0.016);
         assert_targets_within_insets(&app, insets);
+        // The transport group shares the leftover band width instead of
+        // overflowing it.
+        let shuffle = find_target(&app, &TapAction::ToggleShuffle);
+        let repeat = find_target(&app, &TapAction::ToggleRepeat);
+        assert!(shuffle.x >= insets.left + PAD - 0.5);
+        assert!(repeat.right() <= app.vw() - insets.right - PAD + 0.5);
     }
 
     #[test]
