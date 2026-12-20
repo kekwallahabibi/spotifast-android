@@ -499,24 +499,33 @@ impl SpotifyClient {
         // Only a durably saved grant may retire the sign-out marker.
         let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
 
-        let api = self.web_api_at(token_url, api_base)?;
-        // The grant that authenticates /me (a refresh inside web_api_at may
-        // have rotated it).
-        let grant_used = self.tokens();
+        // The grant snapshot and the API bearer are captured together under
+        // the session lock: reconciliation cannot switch accounts between
+        // them, so the /me response is validated against exactly the grant
+        // that authenticated it.
+        self.refresh_if_needed_at(token_url)?;
+        let (api, grant_used) = {
+            let _session = self.lock(&self.session_lock);
+            let namespace = self.cache.namespace();
+            let epoch = self.lock(&self.rate_limit_until).epoch;
+            let grant = self
+                .tokens()
+                .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
+            let api = self.web_api_with_token(api_base, &grant.access_token, namespace, epoch)?;
+            (api, grant)
+        };
         let profile = api.get_current_user()?;
         // The callback is not the only writer of account identity: a logout
         // or a second activity's login can land while /me is in flight. The
         // profile is committed only while the same grant still owns memory
         // and disk, and no sign-out is pending.
         let _session = self.lock(&self.session_lock);
-        let memory_owned = match (&grant_used, self.tokens()) {
-            (Some(used), Some(now)) => same_grant(used, &now),
-            _ => false,
-        };
+        let memory_owned = self
+            .tokens()
+            .as_ref()
+            .is_some_and(|now| same_grant(now, &grant_used));
         let disk_owned = match auth::load_tokens(&self.data_dir) {
-            Ok(Some(disk)) => grant_used
-                .as_ref()
-                .is_some_and(|used| same_grant(used, &disk)),
+            Ok(Some(disk)) => same_grant(&disk, &grant_used),
             Ok(None) => false,
             Err(_) => false,
         };
