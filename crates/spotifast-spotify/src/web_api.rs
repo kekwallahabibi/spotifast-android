@@ -89,6 +89,16 @@ impl SpotifyWebApi {
         self
     }
 
+    /// Overrides the namespace captured at construction.
+    ///
+    /// For a caller that must snapshot the namespace *before* reading the
+    /// bearer: if a logout runs between the two reads it then sees no token
+    /// instead of pairing an old bearer with the new namespace.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = namespace.into();
+        self
+    }
+
     /// Points the client at another origin (tests, proxies).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
@@ -143,9 +153,9 @@ impl SpotifyWebApi {
 
     /// Arms the shared cooldown after a `429` and maps it to the error.
     ///
-    /// `Retry-After` wins; `QUOTA_EXCEEDED` defaults to a minute because the
-    /// call rate itself must be redesigned, everything else to five seconds.
-    /// The cooldown is clamped to `1..=3600` seconds.
+    /// `Retry-After` wins and is kept in full; `QUOTA_EXCEEDED` defaults to a
+    /// minute because the call rate itself must be redesigned, everything else
+    /// to five seconds. An active longer cooldown is never shortened.
     fn rate_limited(&self, response: &HttpResponse) -> SpotifyError {
         let retry_after_secs = response
             .header("retry-after")
@@ -655,7 +665,17 @@ impl SpotifyWebApi {
         let response = self.http.send(request)?;
         match response.status {
             200..=299 => {}
-            429 => return Err(self.rate_limited(&response)),
+            // An artwork origin's 429 must not defer account operations: the
+            // shared cooldown is armed only by the Spotify API itself.
+            429 => {
+                let retry_after_secs = response
+                    .header("retry-after")
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                return Err(SpotifyError::RateLimited {
+                    retry_after_secs,
+                    quota_exceeded: false,
+                });
+            }
             status => {
                 return Err(SpotifyError::Api {
                     status,
