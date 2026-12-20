@@ -8,10 +8,9 @@
 //! touches a single atomic flag; the event thread observes it and reopens
 //! the stream away from the realtime path.
 //!
-//! Integration note: `spotifast_ui::SpotifastApp` owns its `AudioEngine`
-//! privately with no accessor, so this sink owns a standalone
-//! `Arc<AudioEngine>` (constructed by the event thread in `lib.rs` and
-//! playable through [`AAudioSink::engine`]).
+//! Integration note: the event thread in `lib.rs` constructs the sink from
+//! `SpotifastApp::audio_engine()`, so the sink and the UI share one
+//! `Arc<AudioEngine>`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

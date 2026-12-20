@@ -255,9 +255,10 @@ mod platform {
         DeepLink(String),
     }
 
-    /// Window handle shared with the event thread. `window` holds the one
+    /// Window handle owned by the event thread. `window` holds the one
     /// `ANativeWindow` reference the event thread acquired for the current
-    /// surface; only the event thread writes and releases it.
+    /// surface; only the event thread writes and releases it (framework
+    /// callbacks just forward the pointer through the command channel).
     struct SharedInner {
         window: usize,
     }
@@ -986,32 +987,39 @@ mod platform {
             Err(_) => 0,
         };
         if window != 0 {
-            // SAFETY: the reference was acquired in event_loop at creation.
+            // SAFETY: the reference was acquired by `track_shared_window`
+            // on this thread and is released exactly once here.
             unsafe {
                 ANativeWindow_release(window as *mut ANativeWindow);
             }
         }
     }
 
-    /// Binds the renderer to `window`: keeps exactly one `ANativeWindow`
-    /// reference in `shared`, creates the EGL surface when it is missing
-    /// (reusing the kept context, program and textures), and rebuilds the
-    /// renderer with a texture reseed when EGL cannot recover.
-    /// `replace_surface` destroys and recreates a live surface on `window`:
-    /// required for a duplicate `WindowCreated` and for every
-    /// `WindowResized`, because an existing EGL window surface keeps the
-    /// buffer geometry it was created with (measured on Pixel 9a) and would
-    /// keep reporting the stale size.
+    /// Binds the renderer to `window`: destroys any surface still bound to the
+    /// previously tracked window, keeps exactly one `ANativeWindow` reference
+    /// in `shared`, recreates the EGL surface on `window` (reusing the kept
+    /// context, program and textures) and rebuilds the renderer with a texture
+    /// reseed when EGL cannot recover.
+    ///
+    /// The surface is always recreated: an existing EGL window surface keeps
+    /// the buffer geometry it was created with (measured on Pixel 9a), so a
+    /// duplicate `WindowCreated` or any `WindowResized` would keep reporting
+    /// the stale size. Destroying it before the old window is released also
+    /// keeps the native window alive for the surface's whole lifetime (EGL 1.4
+    /// requires it).
     fn bind_window(
         shared: &Arc<Mutex<SharedInner>>,
         renderer: &mut Option<EglGlesRenderer>,
         app: &mut SpotifastApp,
         window: usize,
-        replace_surface: bool,
     ) {
         let win = window as *mut ANativeWindow;
         if win.is_null() {
             return;
+        }
+        if let Some(active) = renderer.as_mut() {
+            // SAFETY: the event thread owns the renderer's GL context.
+            unsafe { active.destroy_surface() };
         }
         track_shared_window(shared, window);
 
@@ -1029,7 +1037,7 @@ mod platform {
         }
 
         let recreate_failed = match renderer.as_mut() {
-            Some(active) if !active.has_surface() || replace_surface => {
+            Some(active) => {
                 // SAFETY: the event thread owns the renderer's GL context and
                 // the window reference tracked above.
                 match unsafe { active.recreate_surface(win) } {
@@ -1040,7 +1048,7 @@ mod platform {
                     }
                 }
             }
-            _ => false,
+            None => false,
         };
         if !recreate_failed {
             return;
@@ -1164,7 +1172,7 @@ mod platform {
                             // recreate the surface on it (the EGL context,
                             // program and textures survive), then lay the
                             // app out for the freshly queried size.
-                            bind_window(&shared, &mut renderer, &mut app, window, true);
+                            bind_window(&shared, &mut renderer, &mut app, window);
                             resize_app_to_surface(&renderer, &mut app, vm, activity_global);
                         }
                         Command::RedrawNeeded => {
@@ -1187,7 +1195,7 @@ mod platform {
                             let surface = renderer.as_ref().and_then(|active| active.query_size());
                             let window_px = window_size(window);
                             if window_px.is_some() && window_px != surface {
-                                bind_window(&shared, &mut renderer, &mut app, window, true);
+                                bind_window(&shared, &mut renderer, &mut app, window);
                             }
                             resize_app_to_surface(&renderer, &mut app, vm, activity_global);
                         }

@@ -436,8 +436,6 @@ pub type JniCallVoidMethodA = unsafe extern "C" fn(*mut JEnv, JObject, JMethodId
 /// `GetFieldID` slot (+0x2f0, index 94).
 pub type JniGetFieldId =
     unsafe extern "C" fn(*mut JEnv, JClass, *const c_char, *const c_char) -> JFieldId;
-/// `GetIntField` slot (+0x320, index 100).
-pub type JniGetIntField = unsafe extern "C" fn(*mut JEnv, JObject, JFieldId) -> c_int;
 /// `GetFloatField` slot (+0x330, index 102).
 pub type JniGetFloatField = unsafe extern "C" fn(*mut JEnv, JObject, JFieldId) -> f32;
 /// `GetStaticMethodID` slot (+0x388, index 113).
@@ -524,12 +522,8 @@ pub struct JNINativeInterface {
     pub reserved_64_93: [*mut c_void; 30],
     /// Slot 94, +0x2f0.
     pub get_field_id: Option<JniGetFieldId>,
-    /// Slots 95..=99 (reserved).
-    pub reserved_95_99: [*mut c_void; 5],
-    /// Slot 100, +0x320.
-    pub get_int_field: Option<JniGetIntField>,
-    /// Slot 101 (reserved).
-    pub reserved_101: [*mut c_void; 1],
+    /// Slots 95..=101 (reserved).
+    pub reserved_95_101: [*mut c_void; 7],
     /// Slot 102, +0x330.
     pub get_float_field: Option<JniGetFloatField>,
     /// Slots 103..=112 (reserved).
@@ -1383,7 +1377,6 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_v) == 0x1f0);
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_a) == 0x1f8);
     assert!(std::mem::offset_of!(JNINativeInterface, get_field_id) == 0x2f0);
-    assert!(std::mem::offset_of!(JNINativeInterface, get_int_field) == 0x320);
     assert!(std::mem::offset_of!(JNINativeInterface, get_float_field) == 0x330);
     assert!(std::mem::offset_of!(JNINativeInterface, get_static_method_id) == 0x388);
     assert!(std::mem::offset_of!(JNINativeInterface, call_static_object_method_a) == 0x3a0);
@@ -1511,7 +1504,6 @@ mod tests {
         assert_eq!(offset_of!(JNINativeInterface, call_void_method_v), 0x1f0);
         assert_eq!(offset_of!(JNINativeInterface, call_void_method_a), 0x1f8);
         assert_eq!(offset_of!(JNINativeInterface, get_field_id), 0x2f0);
-        assert_eq!(offset_of!(JNINativeInterface, get_int_field), 0x320);
         assert_eq!(offset_of!(JNINativeInterface, get_float_field), 0x330);
         assert_eq!(offset_of!(JNINativeInterface, get_static_method_id), 0x388);
         assert_eq!(
