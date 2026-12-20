@@ -2257,6 +2257,7 @@ impl SpotifastApp {
 
     /// Sends the volume of the remote device, updating the shown value first.
     fn send_remote_volume(&mut self, volume: u8) {
+        let created = self.remember_remote_controls(RemoteCommand::SetVolume);
         let (previous, percent) = {
             let Some(state) = self.remote_mut() else {
                 return;
@@ -2269,8 +2270,11 @@ impl SpotifastApp {
             if let Some(state) = self.remote_mut() {
                 state.volume_percent = previous;
             }
-            // Nothing is pending: the record would only mislead a later revert.
-            self.confirm_remote_controls(RemoteCommand::SetVolume);
+            if created {
+                // Nothing is pending for this dispatch: its record would only
+                // mislead a later revert. An earlier command keeps its own.
+                self.confirm_remote_controls(RemoteCommand::SetVolume);
+            }
         }
     }
 
@@ -2278,7 +2282,9 @@ impl SpotifastApp {
     ///
     /// The earliest record wins: a burst of taps on one control reverts to
     /// the values displayed before the burst, not to an intermediate one.
-    fn remember_remote_controls(&mut self, command: RemoteCommand) {
+    /// Returns whether this call created the record, so a refused dispatch
+    /// retires only its own record and never an earlier command's.
+    fn remember_remote_controls(&mut self, command: RemoteCommand) -> bool {
         let current = self.remote().map(|state| RemoteControls {
             shuffle: state.shuffle,
             repeat: state.repeat,
@@ -2291,8 +2297,10 @@ impl SpotifastApp {
             // from before the burst instead of an intermediate optimistic one.
             if !state.revert.iter().any(|(pending, _)| *pending == command) {
                 state.revert.push((command, current));
+                return true;
             }
         }
+        false
     }
 
     /// Retires the rollback record of a command that landed.
@@ -2741,13 +2749,13 @@ impl SpotifastApp {
                         // Optimistic only once the command was actually
                         // queued: the bar follows the finger, the next state
                         // load corrects it. A refused dispatch moves nothing.
-                        self.remember_remote_controls(RemoteCommand::Seek);
+                        let created = self.remember_remote_controls(RemoteCommand::Seek);
                         if self.send_remote_command(WorkKind::RemoteSeek(target)) {
                             if let Some(state) = self.remote_mut() {
                                 state.progress_base_ms = target;
                                 state.progress_at = Some(Instant::now());
                             }
-                        } else {
+                        } else if created {
                             self.confirm_remote_controls(RemoteCommand::Seek);
                         }
                     }
@@ -2811,7 +2819,7 @@ impl SpotifastApp {
                 self.persist_settings();
             }
             TapAction::ToggleShuffle => {
-                self.remember_remote_controls(RemoteCommand::SetShuffle);
+                let created = self.remember_remote_controls(RemoteCommand::SetShuffle);
                 let remote = self.remote_mut().map(|state| {
                     state.shuffle = !state.shuffle;
                     state.shuffle
@@ -2822,14 +2830,16 @@ impl SpotifastApp {
                             if let Some(state) = self.remote_mut() {
                                 state.shuffle = !enabled;
                             }
-                            self.confirm_remote_controls(RemoteCommand::SetShuffle);
+                            if created {
+                                self.confirm_remote_controls(RemoteCommand::SetShuffle);
+                            }
                         }
                     }
                     None => self.shuffle = !self.shuffle,
                 }
             }
             TapAction::ToggleRepeat => {
-                self.remember_remote_controls(RemoteCommand::SetRepeat);
+                let created = self.remember_remote_controls(RemoteCommand::SetRepeat);
                 let remote = self.remote_mut().map(|state| {
                     let previous = state.repeat;
                     state.repeat = previous.toggled();
@@ -2843,21 +2853,21 @@ impl SpotifastApp {
                             if let Some(state) = self.remote_mut() {
                                 state.repeat = previous;
                             }
-                            self.confirm_remote_controls(RemoteCommand::SetRepeat);
+                            if created {
+                                self.confirm_remote_controls(RemoteCommand::SetRepeat);
+                            }
                         }
                     }
                     None => self.repeat_mode = self.repeat_mode.toggled(),
                 }
             }
             TapAction::VolumeDown => {
-                self.remember_remote_controls(RemoteCommand::SetVolume);
                 let volume = self.remote().map_or(0, |state| {
                     state.volume_percent.saturating_sub(REMOTE_VOLUME_STEP)
                 });
                 self.send_remote_volume(volume);
             }
             TapAction::VolumeUp => {
-                self.remember_remote_controls(RemoteCommand::SetVolume);
                 let volume = self.remote().map_or(100, |state| {
                     state
                         .volume_percent
@@ -7199,6 +7209,35 @@ mod tests {
         assert!(app.remote().unwrap().playback.is_none());
         assert!(app.live_status.is_none());
         assert_eq!(app.current_gen(), generation);
+    }
+
+    #[test]
+    fn refused_dispatch_keeps_an_earlier_pending_rollback_record() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::NowPlaying);
+        pump_until(&mut app, "remote state", |app| {
+            app.remote().is_some_and(|state| state.playback.is_some())
+        });
+
+        // An earlier shuffle command is still pending: its baseline is kept.
+        if let Some(state) = app.remote_mut() {
+            state.shuffle = false;
+        }
+        assert!(app.remember_remote_controls(RemoteCommand::SetShuffle));
+
+        // A grant without the playback scopes refuses the next dispatch.
+        let mut tokens = app.spotify.tokens().expect("logged in");
+        tokens.scope = "user-read-private".into();
+        app.spotify.restore_tokens(tokens);
+
+        app.perform_action(TapAction::ToggleShuffle, Rect::new(0.0, 0.0, 1.0, 1.0), 0.5);
+
+        // The refused tap must not retire the earlier command's record:
+        // otherwise a later 429 could not restore its optimistic change.
+        assert_eq!(app.remote().unwrap().revert.len(), 1);
+        assert!(!app.remote().unwrap().shuffle);
     }
 
     #[test]
