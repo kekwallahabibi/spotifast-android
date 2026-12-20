@@ -52,6 +52,7 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 - **R-AND-1 `launchMode="standard"` requires resume resync.** A callback intent starts a new activity instance; the instance underneath must re-read the persisted session on resume instead of showing stale pre-login state, and the disk grant wins over its in-memory copy.
 - **R-AND-2 A failed logout is not undone by resume.** When credential deletion fails, suppress automatic session restore until a new login starts.
+- **R-AND-3 Transfer FFI state ownership with Box::into_raw.** Transfer an owned heap struct into an FFI user pointer via Box::into_raw only after all &mut setup writes complete; pair it with a single teardown that nulls the FFI slot first and reclaims ownership once via Box::from_raw.
 
 ## Process
 
