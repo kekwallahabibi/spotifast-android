@@ -3,7 +3,8 @@
 //! Reads are read-through with promotion (an L2 hit is copied into L1), writes
 //! are write-through (L1 and L2) so data survives restarts while staying hot.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::l1_cache::{CacheStats, L1Cache};
 use crate::l2_disk::{DiskCacheStats, L2DiskCache};
@@ -11,6 +12,9 @@ use crate::StoreError;
 
 /// Default TTL used when promoting an L2 hit into L1, in seconds.
 const DEFAULT_PROMOTE_TTL_SECS: u64 = 300;
+
+/// File holding the current cache namespace inside the cache directory.
+const NAMESPACE_FILE: &str = "namespace";
 
 /// Combined statistics for both tiers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -44,15 +48,20 @@ pub struct TieredCache {
     l1: L1Cache,
     l2: L2DiskCache,
     promote_ttl_secs: u64,
+    /// Prefix of every key. Rotated by [`TieredCache::clear`] so entries of a
+    /// retired account become unreachable even when their files survive.
+    namespace: Mutex<String>,
 }
 
 impl TieredCache {
     /// Builds a tiered cache rooted at `cache_dir`.
     pub fn new(cache_dir: PathBuf, l1_max_bytes: usize, l2_max_bytes: u64) -> Self {
+        let namespace = load_namespace(&cache_dir);
         Self {
             l1: L1Cache::new(l1_max_bytes),
             l2: L2DiskCache::open(cache_dir, l2_max_bytes),
             promote_ttl_secs: DEFAULT_PROMOTE_TTL_SECS,
+            namespace: Mutex::new(namespace),
         }
     }
 
@@ -64,24 +73,26 @@ impl TieredCache {
 
     /// Reads `key`: L1 first, then L2 with promotion back into L1.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
-        if let Some(value) = self.l1.get(key) {
+        let key = self.scoped(key);
+        if let Some(value) = self.l1.get(&key) {
             return Some(value);
         }
-        let value = self.l2.get(key)?;
-        self.l1
-            .insert(key.to_string(), value.clone(), self.promote_ttl_secs);
+        let value = self.l2.get(&key)?;
+        self.l1.insert(key, value.clone(), self.promote_ttl_secs);
         Some(value)
     }
 
     /// Writes through both tiers. Disk errors are ignored (best-effort cache);
     /// use [`TieredCache::try_insert`] when the caller must observe them.
     pub fn insert(&self, key: String, value: Vec<u8>, ttl_secs: u64) {
+        let key = self.scoped(&key);
         let _ = self.l2.put(&key, &value);
         self.l1.insert(key, value, ttl_secs);
     }
 
     /// Like [`TieredCache::insert`] but propagates L2 write errors.
     pub fn try_insert(&self, key: String, value: Vec<u8>, ttl_secs: u64) -> Result<(), StoreError> {
+        let key = self.scoped(&key);
         self.l2.put(&key, &value)?;
         self.l1.insert(key, value, ttl_secs);
         Ok(())
@@ -110,11 +121,77 @@ impl TieredCache {
         &self.l2
     }
 
-    /// Clears both tiers.
+    /// Clears both tiers and retires the current namespace.
+    ///
+    /// Even if unlinking an L2 file fails, its key can never be produced again:
+    /// a later `get` uses the new namespace, and a restarted process reads it
+    /// from the namespace file. The retired files are reclaimed by the disk
+    /// budget.
     pub fn clear(&self) {
         self.l1.clear();
         self.l2.clear();
+        let mut namespace = self.namespace();
+        *namespace = fresh_namespace();
+        persist_namespace(self.l2.dir(), namespace.as_str());
     }
+
+    /// Re-reads the persisted namespace and drops L1 when another instance
+    /// retired it (for example a logout in a second activity).
+    pub fn refresh_namespace(&self) {
+        let persisted = load_namespace(self.l2.dir());
+        let mut namespace = self.namespace();
+        if *namespace != persisted {
+            *namespace = persisted;
+            self.l1.clear();
+            // Rebuild the L2 index: the other instance may have written or
+            // removed files while this one held a stale view.
+            self.l2.rescan();
+        }
+    }
+
+    /// Key with the current namespace prefix.
+    fn scoped(&self, key: &str) -> String {
+        format!("{}:{key}", *self.namespace())
+    }
+
+    fn namespace(&self) -> MutexGuard<'_, String> {
+        self.namespace
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// A process-unique namespace: wall clock, pid and a counter.
+fn fresh_namespace() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{nanos:x}-{}-{:x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Reads the persisted namespace, creating one when absent.
+fn load_namespace(cache_dir: &Path) -> String {
+    if let Ok(text) = std::fs::read_to_string(cache_dir.join(NAMESPACE_FILE)) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let namespace = fresh_namespace();
+    persist_namespace(cache_dir, &namespace);
+    namespace
+}
+
+/// Best-effort persistence: an in-memory rotation still protects this process.
+fn persist_namespace(cache_dir: &Path, namespace: &str) {
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = std::fs::write(cache_dir.join(NAMESPACE_FILE), namespace);
 }
 
 #[cfg(test)]
@@ -159,6 +236,54 @@ mod tests {
     }
 
     #[test]
+    fn clear_retires_the_namespace_even_when_l2_files_survive() {
+        let dir = TempDir::new("retire");
+        let cache = tiered(&dir);
+        cache.insert("account".to_string(), vec![1, 2, 3], 60);
+        let old_namespace = std::fs::read_to_string(dir.path().join(NAMESPACE_FILE)).unwrap();
+
+        cache.clear();
+        // Simulate a failed unlink: the old entry is still on disk and would
+        // be readable if keys were not namespaced.
+        cache
+            .l2()
+            .put(&format!("{old_namespace}:account"), &[1, 2, 3])
+            .unwrap();
+        assert_eq!(
+            cache.get("account"),
+            None,
+            "a retired account's entry must never be served"
+        );
+
+        // A restarted process reads the retired namespace from disk.
+        let restarted = tiered(&dir);
+        assert_eq!(restarted.get("account"), None);
+    }
+
+    #[test]
+    fn clear_is_visible_to_another_instance_sharing_the_directory() {
+        let dir = TempDir::new("shared-retire");
+        let first = tiered(&dir);
+        let second = tiered(&dir);
+        first.insert("account".to_string(), vec![1, 2, 3], 60);
+        assert_eq!(second.get("account"), Some(vec![1, 2, 3]));
+
+        first.clear();
+        second.refresh_namespace();
+        assert_eq!(
+            second.get("account"),
+            None,
+            "an instance must observe another instance's retirement"
+        );
+
+        // Entries the other instance wrote under the new namespace are
+        // visible after the rescan, not silently missing from the index.
+        first.insert("fresh".to_string(), vec![9], 60);
+        second.refresh_namespace();
+        assert_eq!(second.get("fresh"), Some(vec![9]));
+    }
+
+    #[test]
     fn miss_returns_none_from_both_tiers() {
         let dir = TempDir::new("miss");
         let cache = tiered(&dir);
@@ -176,7 +301,7 @@ mod tests {
         assert!(cache.get("a").is_some()); // L1 hit
 
         // Seed L2 directly so the next read must come from disk.
-        cache.l2().put("b", &[2]).expect("l2 write");
+        cache.l2().put(&cache.scoped("b"), &[2]).expect("l2 write");
         assert!(cache.get("b").is_some()); // L1 miss, L2 hit + promotion
         assert!(cache.get("missing").is_none()); // miss in both tiers
 

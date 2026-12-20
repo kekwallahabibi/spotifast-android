@@ -17,8 +17,10 @@ use std::time::Instant;
 use spotifast_audio::engine::{AudioEngine, PlaybackSnapshot};
 use spotifast_codec::image::RgbaImage;
 use spotifast_spotify::client::SpotifyClient;
+use spotifast_spotify::SpotifyError;
 use spotifast_store::demo_data::{build_stress_liked_tracks, generate_procedural_album_art};
-use spotifast_store::model::{AppSettings, AudioQuality, HomeFeed, Playlist, RepeatMode, Track};
+use spotifast_store::model::{AppSettings, HomeFeed, Playlist, RepeatMode, Track, UserProfile};
+use spotifast_store::secure_file::SettingsStore;
 
 use crate::draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
 use crate::font;
@@ -45,6 +47,10 @@ pub const COLOR_TEXT_FAINT: u32 = 0xFF72_7272;
 pub const COLOR_DIVIDER: u32 = 0x1AFF_FFFF;
 /// Playback bar background.
 pub const COLOR_TRACK_BG: u32 = 0x33FF_FFFF;
+/// Demo-mode badge: amber marks content that is not the real account.
+pub const COLOR_DEMO_BADGE: u32 = 0xFFE9_A23B;
+/// Error feedback (auth failures, unreadable session).
+pub const COLOR_ERROR: u32 = 0xFFE0_507A;
 
 // ---------------------------------------------------------------------------
 // Public event types
@@ -87,15 +93,46 @@ impl Screen {
 /// Pointer coordinates are in physical surface pixels; the app converts them
 /// to logical units using the DPI scale passed to
 /// [`SpotifastApp::resize`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
-    PointerDown { x: f32, y: f32, time_ms: u64 },
-    PointerMove { x: f32, y: f32, time_ms: u64 },
-    PointerUp { x: f32, y: f32, time_ms: u64 },
-    Scroll { delta_y: f32 },
+    PointerDown {
+        x: f32,
+        y: f32,
+        time_ms: u64,
+    },
+    PointerMove {
+        x: f32,
+        y: f32,
+        time_ms: u64,
+    },
+    PointerUp {
+        x: f32,
+        y: f32,
+        time_ms: u64,
+    },
+    Scroll {
+        delta_y: f32,
+    },
     TextInput(char),
     Backspace,
     BackKey,
+    /// OAuth redirect URI delivered by an Android intent.
+    DeepLink(String),
+    /// The platform could not open the browser for an OAuth login.
+    BrowserOpenFailed,
+}
+
+/// Login state of the Spotify account backing the UI.
+///
+/// Explicit states instead of booleans: a pending browser flow and a failed
+/// one are visibly different, and only [`AccountStatus::LoggedIn`] carries a
+/// profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountStatus {
+    LoggedOut,
+    AuthInProgress,
+    LoggedIn(UserProfile),
+    AuthError(String),
 }
 
 /// Requests the platform layer must fulfill after an input event.
@@ -188,10 +225,10 @@ enum TapAction {
     ToggleLikeCurrent,
     ToggleDemoMode,
     TogglePerfHud,
-    CycleQuality,
     ToggleShuffle,
     ToggleRepeat,
-    OAuthLogin,
+    AccountAction,
+    FocusClientId,
     Back,
     FocusSearch,
     ClearSearch,
@@ -308,6 +345,25 @@ fn format_time(ms: u32) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// Short, token-free user-facing text for an auth failure.
+///
+/// Redirect URIs carry `code`/`state` and token responses carry credentials,
+/// so the raw error is never rendered: each case maps to a fixed message.
+fn auth_error_text(err: &SpotifyError) -> String {
+    match err {
+        SpotifyError::InvalidGrant(_) => "Session expired. Log in again.".to_string(),
+        // The Auth message can contain callback-controlled text
+        // (`error_description`): render a fixed message instead.
+        SpotifyError::Auth(_) => "Login failed. Check the Client ID and redirect URI.".to_string(),
+        SpotifyError::Net(_) => "Login failed: network error".to_string(),
+        SpotifyError::RateLimited { .. } => "Login failed: Spotify rate limit".to_string(),
+        SpotifyError::Api { status, .. } => format!("Login failed: Spotify API error {status}"),
+        SpotifyError::Codec(_) | SpotifyError::Crypto(_) | SpotifyError::Protocol(_) => {
+            "Login failed: invalid response from Spotify".to_string()
+        }
+    }
+}
+
 fn empty_snapshot() -> PlaybackSnapshot {
     PlaybackSnapshot {
         playing: false,
@@ -338,7 +394,9 @@ const SETTINGS_ROW_H: f32 = 62.0;
 const SEARCH_FIELD_H: f32 = 48.0;
 const HOME_CONTENT_H: f32 = 1_180.0;
 const SEARCH_BROWSE_H: f32 = 560.0;
-const SETTINGS_CONTENT_H: f32 = 8.0 * SETTINGS_ROW_H + 120.0;
+// Six settings rows (two toggles, client id, account, feedback, disk cache)
+// plus the telemetry block and footer.
+const SETTINGS_CONTENT_H: f32 = 6.0 * SETTINGS_ROW_H + 150.0;
 
 // ---------------------------------------------------------------------------
 // The application
@@ -362,7 +420,21 @@ pub struct SpotifastApp {
     pointer: PointerState,
     repeat_mode: RepeatMode,
     shuffle: bool,
-    settings: AppSettings,
+    client_id_focused: bool,
+    account_status: AccountStatus,
+    settings_error: Option<String>,
+    /// Warning about the account session itself (profile or disk check),
+    /// kept apart from settings-save errors so a successful check clears it.
+    session_warning: Option<String>,
+    /// True when `session_warning` is about a missing profile rather than a
+    /// failed disk check.
+    profile_warning: bool,
+    /// Set after a demo/account mode change: the content lists are reloaded
+    /// when a screen that shows them is next opened.
+    content_stale: bool,
+    /// State of the PKCE attempt whose browser launch is outstanding, so a
+    /// launch failure cancels exactly that attempt.
+    pending_login_state: Option<String>,
     audio: Arc<AudioEngine>,
     spotify: SpotifyClient,
     snapshot: PlaybackSnapshot,
@@ -382,14 +454,36 @@ pub struct SpotifastApp {
 }
 
 impl SpotifastApp {
-    /// Creates the app, loading demo content and generating the initial
-    /// texture pool. Target cold start: well under 50 ms.
-    pub fn new(cache_dir: PathBuf) -> Self {
+    /// Creates the app from the persistent data directory: loads the saved
+    /// settings, restores a persisted login, then loads content and warms the
+    /// initial texture pool. Target cold start: well under 50 ms.
+    pub fn new(data_dir: PathBuf) -> Self {
         let started = Instant::now();
-        let settings = AppSettings::default();
-        let spotify = SpotifyClient::new(cache_dir, settings.clone());
-        let home = spotify.load_home_feed();
-        let playlists = spotify.load_playlists();
+        // A real I/O failure is surfaced in Settings; corruption falls back to
+        // defaults inside `SettingsStore::load`.
+        let (settings, settings_error) = match SettingsStore::load(&data_dir) {
+            Ok(settings) => (settings, None),
+            Err(err) => (
+                AppSettings::default(),
+                Some(format!("Could not load settings: {err}")),
+            ),
+        };
+        let mut spotify = SpotifyClient::new(data_dir, settings);
+        // Corruption must never panic the app: it becomes a visible status.
+        let account_status = match spotify.restore_persisted_session() {
+            Ok(true) => AccountStatus::LoggedIn(spotify.profile().unwrap_or_default()),
+            Ok(false) => AccountStatus::LoggedOut,
+            Err(err) => {
+                AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"))
+            }
+        };
+        // P0 only renders demo content; live content would be a blocking
+        // network call for screens that show a placeholder.
+        let (home, playlists) = if spotify.settings.demo_mode {
+            (spotify.load_home_feed(), spotify.load_playlists())
+        } else {
+            (HomeFeed::default(), Vec::new())
+        };
         let liked_tracks = build_stress_liked_tracks(10_000);
         let audio = Arc::new(AudioEngine::new());
         let width = 1080u32;
@@ -422,7 +516,13 @@ impl SpotifastApp {
             pointer: PointerState::default(),
             repeat_mode: RepeatMode::Off,
             shuffle: false,
-            settings,
+            client_id_focused: false,
+            account_status,
+            settings_error,
+            session_warning: None,
+            profile_warning: false,
+            content_stale: false,
+            pending_login_state: None,
             audio,
             spotify,
             snapshot: empty_snapshot(),
@@ -523,7 +623,12 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::TextInput(ch) => {
-                if self.screen == Screen::Search {
+                if self.client_id_focused && ch.is_ascii_graphic() {
+                    // Persisted on focus loss, not per keystroke: an fsync per
+                    // character would block the event loop.
+                    self.spotify.settings.client_id.push(ch);
+                    self.dirty = true;
+                } else if self.screen == Screen::Search {
                     self.search_focused = true;
                     self.search_query.push(ch);
                     self.refilter_search();
@@ -531,14 +636,20 @@ impl SpotifastApp {
                 }
             }
             InputEvent::Backspace => {
-                if self.screen == Screen::Search && self.search_focused {
+                if self.client_id_focused && self.spotify.settings.client_id.pop().is_some() {
+                    self.dirty = true;
+                } else if self.screen == Screen::Search && self.search_focused {
                     self.search_query.pop();
                     self.refilter_search();
                     self.dirty = true;
                 }
             }
             InputEvent::BackKey => {
-                if self.search_focused {
+                if self.client_id_focused {
+                    self.client_id_focused = false;
+                    self.persist_settings();
+                    actions.push(PlatformAction::HideSoftKeyboard);
+                } else if self.search_focused {
                     self.search_focused = false;
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if let Some(previous) = self.history.pop() {
@@ -547,6 +658,25 @@ impl SpotifastApp {
                     actions.push(PlatformAction::RequestExit);
                 }
                 self.dirty = true;
+            }
+            InputEvent::DeepLink(uri) => {
+                let result = self.spotify.handle_oauth_redirect(&uri);
+                if self.apply_oauth_redirect_result(result).is_err() {
+                    // The clean, token-free message is already in
+                    // `account_status` and rendered by the settings screen.
+                    self.dirty = true;
+                }
+            }
+            InputEvent::BrowserOpenFailed => {
+                if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                    if let Some(state) = self.pending_login_state.take() {
+                        self.spotify.cancel_pending_login(&state);
+                    }
+                    self.account_status = AccountStatus::AuthError(
+                        "Could not open the browser. Check that one is installed.".to_string(),
+                    );
+                    self.dirty = true;
+                }
             }
         }
         actions
@@ -610,7 +740,22 @@ impl SpotifastApp {
         if matches!(screen, Screen::PlaylistDetail(i) if i >= self.playlists.len()) {
             return;
         }
+        if screen != Screen::Settings && self.client_id_focused {
+            self.client_id_focused = false;
+            self.persist_settings();
+        }
         self.screen = screen;
+        if self.content_stale
+            && matches!(
+                self.screen,
+                Screen::Home | Screen::Library | Screen::Search | Screen::PlaylistDetail(_)
+            )
+        {
+            // Deferred reload: never do content work while a non-content
+            // screen (Settings) is visible.
+            self.reload_content();
+            self.content_stale = false;
+        }
         if screen.is_tab() {
             self.history.clear();
             if screen != Screen::Search {
@@ -647,6 +792,138 @@ impl SpotifastApp {
     /// Current playback snapshot (position, RMS, playing state).
     pub fn playback_snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.clone()
+    }
+
+    /// Records the outcome of an OAuth redirect in the account UI state.
+    ///
+    /// Returns the clean, token-free error text on failure; the same message
+    /// is stored in [`AccountStatus::AuthError`] for the settings screen.
+    fn apply_oauth_redirect_result(
+        &mut self,
+        result: Result<UserProfile, SpotifyError>,
+    ) -> Result<UserProfile, String> {
+        self.pending_login_state = None;
+        match result {
+            Ok(profile) => {
+                self.account_status = AccountStatus::LoggedIn(profile.clone());
+                self.settings_error = None;
+                self.session_warning = None;
+                self.profile_warning = false;
+                self.dirty = true;
+                Ok(profile)
+            }
+            Err(err) => {
+                let message = auth_error_text(&err);
+                if self.spotify.is_logged_in() {
+                    // The grant is saved; only the identity is unverified.
+                    // Never claim the login failed while the token is live.
+                    self.account_status =
+                        AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
+                    self.session_warning =
+                        Some(format!("{message} Profile unavailable, retry later."));
+                    self.profile_warning = true;
+                } else {
+                    self.account_status = AccountStatus::AuthError(message.clone());
+                }
+                self.dirty = true;
+                Err(message)
+            }
+        }
+    }
+
+    /// Handles an OAuth redirect end to end against explicit endpoints.
+    ///
+    /// Exposed so integration tests can run the whole
+    /// Settings -> Login -> DeepLink -> `/v1/me` -> restart flow against a
+    /// loopback server. On success the profile is shown as logged in; on
+    /// failure the clean error message is shown and no login is faked.
+    pub fn handle_oauth_callback_at(
+        &mut self,
+        token_url: &str,
+        api_base: &str,
+        uri: &str,
+    ) -> Result<UserProfile, String> {
+        let result = self
+            .spotify
+            .handle_oauth_redirect_at(token_url, api_base, uri);
+        self.apply_oauth_redirect_result(result)
+    }
+
+    /// Reloads the content lists for the current demo/account mode.
+    ///
+    /// Demo mode is served from synthetic data; with it off, P0 renders an
+    /// honest placeholder, so no blocking network load is started for content
+    /// the screen does not show.
+    fn reload_content(&mut self) {
+        if self.spotify.settings.demo_mode {
+            self.home = self.spotify.load_home_feed();
+            self.playlists = self.spotify.load_playlists();
+        } else {
+            self.home = HomeFeed::default();
+            self.playlists.clear();
+        }
+        for playlist in &self.playlists {
+            self.textures.get_or_create(seed_for(&playlist.id));
+        }
+        self.refilter_search();
+    }
+
+    /// Mirrors the current settings into the client and persists them.
+    ///
+    /// Failure is surfaced in the settings feedback row, never swallowed.
+    fn persist_settings(&mut self) {
+        match self.spotify.save_settings() {
+            Ok(()) => self.settings_error = None,
+            Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
+        }
+    }
+
+    /// Re-syncs the account state when the activity resumes.
+    ///
+    /// With `launchMode="standard"` an OAuth callback runs in a new activity
+    /// instance; the instance underneath must pick up the tokens the callback
+    /// persisted instead of keeping stale logged-out state.
+    pub fn on_resume(&mut self) {
+        // Disk is the shared source of truth: another activity may have
+        // logged in or out while this one was stopped.
+        match self.spotify.reconcile_persisted_session() {
+            Ok(()) => {
+                // A disk-check warning clears now; a profile warning only
+                // once the profile is actually available again.
+                if !(self.profile_warning && self.spotify.profile().is_none()) {
+                    self.session_warning = None;
+                    self.profile_warning = false;
+                }
+                if self.spotify.is_logged_in() {
+                    self.account_status =
+                        AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
+                } else if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                    // A browser round-trip that produced no session (denied
+                    // or malformed callback) must not leave the UI waiting.
+                    self.account_status =
+                        AccountStatus::AuthError("Login was not completed. Try again.".to_string());
+                } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
+                    self.account_status = AccountStatus::LoggedOut;
+                }
+                self.dirty = true;
+            }
+            Err(err) => {
+                if self.spotify.is_logged_in() {
+                    // The grant in memory is usable; only the disk check
+                    // failed. Report a warning, never a login error.
+                    self.account_status =
+                        AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
+                    self.session_warning =
+                        Some(format!("Could not verify the saved session: {err}"));
+                    self.profile_warning = false;
+                } else {
+                    self.account_status = AccountStatus::AuthError(format!(
+                        "Saved session could not be loaded: {err}"
+                    ));
+                }
+                self.dirty = true;
+            }
+        }
     }
 
     // -- geometry ----------------------------------------------------------
@@ -810,25 +1087,67 @@ impl SpotifastApp {
                 }
             }
             TapAction::ToggleDemoMode => {
-                self.settings.demo_mode = !self.settings.demo_mode;
-                self.spotify.settings.demo_mode = self.settings.demo_mode;
+                let demo = !self.spotify.settings.demo_mode;
+                self.spotify.settings.demo_mode = demo;
+                if !demo {
+                    // Demo playback must never keep running (or stay on the
+                    // now-playing bar) once the DEMO badge is gone.
+                    self.audio.stop();
+                    self.now_playing = None;
+                    self.snapshot = self.audio.snapshot();
+                }
+                // Demo and account content never share a list: the matching
+                // source is reloaded lazily when a content screen opens.
+                self.content_stale = true;
+                self.refilter_search();
+                self.persist_settings();
             }
             TapAction::TogglePerfHud => {
-                self.settings.show_perf_hud = !self.settings.show_perf_hud;
-                self.spotify.settings.show_perf_hud = self.settings.show_perf_hud;
-            }
-            TapAction::CycleQuality => {
-                self.settings.quality = match self.settings.quality {
-                    AudioQuality::Low96 => AudioQuality::Normal160,
-                    AudioQuality::Normal160 => AudioQuality::High320,
-                    AudioQuality::High320 => AudioQuality::Low96,
-                };
-                self.spotify.settings.quality = self.settings.quality;
+                self.spotify.settings.show_perf_hud = !self.spotify.settings.show_perf_hud;
+                self.persist_settings();
             }
             TapAction::ToggleShuffle => self.shuffle = !self.shuffle,
             TapAction::ToggleRepeat => self.repeat_mode = self.repeat_mode.toggled(),
-            TapAction::OAuthLogin => {
-                actions.push(PlatformAction::OpenBrowser(self.spotify.begin_oauth_url()));
+            TapAction::AccountAction => {
+                if self.spotify.is_logged_in() {
+                    match self.spotify.logout() {
+                        Ok(()) => self.account_status = AccountStatus::LoggedOut,
+                        Err(err) => {
+                            // The in-memory session is gone; the durable
+                            // sign-out marker keeps the leftover files from
+                            // being reloaded on the next resume.
+                            self.account_status =
+                                AccountStatus::AuthError(format!("Log out incomplete: {err}"));
+                        }
+                    }
+                } else if self.spotify.settings.client_id.trim().is_empty() {
+                    self.client_id_focused = true;
+                    actions.push(PlatformAction::ShowSoftKeyboard);
+                } else {
+                    // The browser leaves the app: persist the client id first
+                    // and never start a login whose client id is not saved.
+                    self.persist_settings();
+                    if let Some(err) = self.settings_error.clone() {
+                        self.account_status = AccountStatus::AuthError(err);
+                    } else {
+                        match self.spotify.try_begin_oauth_url() {
+                            Ok(url) => {
+                                self.account_status = AccountStatus::AuthInProgress;
+                                self.pending_login_state =
+                                    self.spotify.pending_pkce().map(|pending| pending.state);
+                                actions.push(PlatformAction::OpenBrowser(url));
+                            }
+                            Err(err) => {
+                                self.account_status =
+                                    AccountStatus::AuthError(auth_error_text(&err));
+                            }
+                        }
+                    }
+                }
+            }
+            TapAction::FocusClientId => {
+                self.client_id_focused = true;
+                actions.push(PlatformAction::ShowSoftKeyboard);
             }
             TapAction::Back => {
                 if let Some(previous) = self.history.pop() {
@@ -851,7 +1170,9 @@ impl SpotifastApp {
     fn refilter_search(&mut self) {
         let needle = self.search_query.to_ascii_lowercase();
         self.search_filtered.clear();
-        if needle.is_empty() {
+        // The only searchable data in P0 is the synthetic demo library; with
+        // Demo mode off it must not be filtered or offered for playback.
+        if needle.is_empty() || !self.spotify.settings.demo_mode {
             return;
         }
         for (index, track) in self.liked_tracks.iter().enumerate() {
@@ -878,6 +1199,11 @@ impl SpotifastApp {
     // -- playback ----------------------------------------------------------
 
     fn play_track(&mut self, track: Track) {
+        // The only audio source in P0 is the demo synth: never start it once
+        // demo mode is off, even from a tap target laid out before the change.
+        if !self.spotify.settings.demo_mode {
+            return;
+        }
         let seed = seed_for(&track.id);
         let duration = track.duration_ms.max(1_000);
         self.audio.play_demo_synth(track.id.clone(), seed, duration);
@@ -1033,7 +1359,7 @@ impl SpotifastApp {
             self.draw_mini_player();
             self.draw_tab_bar();
         }
-        if self.settings.show_perf_hud {
+        if self.spotify.settings.show_perf_hud {
             self.draw_perf_hud();
         }
     }
@@ -1089,7 +1415,18 @@ impl SpotifastApp {
             Screen::NowPlaying => "Now Playing".to_string(),
             Screen::Settings => "Settings".to_string(),
         };
-        self.text_bold(if back { 48.0 } else { PAD }, 18.0, &title, 1.9, COLOR_TEXT);
+        let title_x = if back { 48.0 } else { PAD };
+        self.text_bold(title_x, 18.0, &title, 1.9, COLOR_TEXT);
+        if self.spotify.settings.demo_mode {
+            let badge = Rect::new(
+                title_x + font::measure_text_bold(&title, 1.9) + 10.0,
+                17.0,
+                50.0,
+                21.0,
+            );
+            self.rect(badge, COLOR_DEMO_BADGE, 6.0);
+            self.text_center_bold(badge.center().0, badge.y + 4.0, "DEMO", 1.0, 0xFF00_0000);
+        }
         if matches!(self.screen, Screen::Home) {
             let gear = Rect::new(width - 44.0, 12.0, 28.0, 28.0);
             self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
@@ -1256,7 +1593,47 @@ impl SpotifastApp {
 
     // -- screens -----------------------------------------------------------
 
+    /// Honest empty state for Home/Library when demo content is disabled.
+    ///
+    /// Without Web API data there is nothing truthful to show: demo tracks
+    /// must never masquerade as the user's library.
+    fn draw_content_placeholder(&mut self) {
+        let (title, subtitle) = if self.spotify.is_logged_in() {
+            ("Signed in", "Your library is not loaded yet")
+        } else {
+            (
+                "Sign in to Spotify",
+                "Sign in under Settings or enable Demo mode",
+            )
+        };
+        self.draw_empty_state(title, subtitle);
+    }
+
+    /// Centered empty state with a Settings shortcut.
+    fn draw_empty_state(&mut self, title: &str, subtitle: &str) {
+        let content = self.content_rect();
+        let cx = self.vw() * 0.5;
+        let mut y = content.y + content.h * 0.30;
+        self.icon(
+            DrawKind::IconLibrary,
+            Rect::new(cx - 18.0, y, 36.0, 36.0),
+            COLOR_TEXT_FAINT,
+        );
+        y += 52.0;
+        self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
+        y += 28.0;
+        self.text_center(cx, y, subtitle, 1.1, COLOR_TEXT_DIM);
+        let button = Rect::new(cx - 90.0, y + 24.0, 180.0, 40.0);
+        self.rect(button, COLOR_ACCENT, 20.0);
+        self.text_center_bold(cx, button.y + 12.0, "Open Settings", 1.2, 0xFF00_0000);
+        self.tap(button, TapAction::Tab(Screen::Settings));
+    }
+
     fn draw_home(&mut self) {
+        if !self.spotify.settings.demo_mode {
+            self.draw_content_placeholder();
+            return;
+        }
         let content = self.content_rect();
         let offset = self.scroll[0].offset;
         let x = PAD;
@@ -1373,6 +1750,10 @@ impl SpotifastApp {
     }
 
     fn draw_library(&mut self) {
+        if !self.spotify.settings.demo_mode {
+            self.draw_content_placeholder();
+            return;
+        }
         let content = self.content_rect();
         let offset = self.scroll[2].offset;
         let x = PAD;
@@ -1455,6 +1836,17 @@ impl SpotifastApp {
         self.tap(field, TapAction::FocusSearch);
         y += SEARCH_FIELD_H + 12.0;
 
+        if !self.spotify.settings.demo_mode {
+            // P0 has no live search yet: the demo library is the only data,
+            // and it must not be listed, filtered or played when Demo mode is
+            // off.
+            self.draw_empty_state(
+                "No live search yet",
+                "Enable Demo mode or wait for P1 live search/library",
+            );
+            return;
+        }
+
         if self.search_query.is_empty() {
             self.text_bold(x, y, "Browse all", 1.8, COLOR_TEXT);
             y += 26.0;
@@ -1516,6 +1908,15 @@ impl SpotifastApp {
     }
 
     fn draw_playlist_detail(&mut self, index: usize) {
+        if !self.spotify.settings.demo_mode {
+            // The playlist list itself is demo content until P1 live data:
+            // never show its tracks without Demo mode.
+            self.draw_empty_state(
+                "No live library yet",
+                "Enable Demo mode or wait for P1 live search/library",
+            );
+            return;
+        }
         let Some(playlist) = self.playlists.get(index) else {
             return;
         };
@@ -1735,85 +2136,61 @@ impl SpotifastApp {
         let width = self.vw() - PAD * 2.0;
         let mut y = content.y + 10.0 - offset;
 
-        let rows: [(&str, String, Option<TapAction>, bool); 5] = [
-            (
-                "Demo mode",
-                if self.settings.demo_mode {
-                    "On".to_string()
-                } else {
-                    "Off".to_string()
-                },
-                Some(TapAction::ToggleDemoMode),
-                self.settings.demo_mode,
-            ),
-            (
-                "Performance HUD",
-                if self.settings.show_perf_hud {
-                    "On".to_string()
-                } else {
-                    "Off".to_string()
-                },
-                Some(TapAction::TogglePerfHud),
-                self.settings.show_perf_hud,
-            ),
-            (
-                "Audio quality",
-                self.settings.quality.label().to_string(),
-                Some(TapAction::CycleQuality),
-                true,
-            ),
-            (
-                "Spotify account",
-                if self.spotify.logged_in {
-                    "Connected".to_string()
-                } else {
-                    "Log in".to_string()
-                },
-                Some(TapAction::OAuthLogin),
-                self.spotify.logged_in,
-            ),
-            (
-                "Disk cache",
-                format!("{} MB", self.settings.disk_cache_mb),
-                None,
-                true,
-            ),
-        ];
+        let demo_mode = self.spotify.settings.demo_mode;
+        self.settings_toggle_row(
+            x,
+            y,
+            width,
+            "Demo mode",
+            demo_mode,
+            TapAction::ToggleDemoMode,
+        );
+        y += SETTINGS_ROW_H;
 
-        for (label, value, action, on) in rows {
+        let perf_hud = self.spotify.settings.show_perf_hud;
+        self.settings_toggle_row(
+            x,
+            y,
+            width,
+            "Performance HUD",
+            perf_hud,
+            TapAction::TogglePerfHud,
+        );
+        y += SETTINGS_ROW_H;
+
+        self.client_id_settings_row(x, y, width);
+        y += SETTINGS_ROW_H;
+
+        self.account_settings_row(x, y, width);
+        y += SETTINGS_ROW_H;
+
+        if let Some((message, color)) = self.settings_feedback() {
             let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
             self.rect(row, COLOR_SURFACE, 10.0);
-            self.text(row.x + 14.0, row.y + 18.0, label, 1.3, COLOR_TEXT);
-            match action {
-                Some(action @ (TapAction::ToggleDemoMode | TapAction::TogglePerfHud)) => {
-                    let toggle = Rect::new(row.right() - 62.0, row.y + 16.0, 48.0, 24.0);
-                    self.draw_toggle(toggle, on);
-                    self.tap(row, action);
-                }
-                Some(action) => {
-                    let value_w = font::measure_text(&value, 1.1);
-                    self.text(
-                        row.right() - 14.0 - value_w,
-                        row.y + 20.0,
-                        &value,
-                        1.1,
-                        if on { COLOR_ACCENT } else { COLOR_TEXT_DIM },
-                    );
-                    self.tap(row, action);
-                }
-                None => {
-                    let value_w = font::measure_text(&value, 1.1);
-                    self.text(
-                        row.right() - 14.0 - value_w,
-                        row.y + 20.0,
-                        &value,
-                        1.1,
-                        COLOR_TEXT_DIM,
-                    );
-                }
-            }
+            self.text_max(
+                row.x + 14.0,
+                row.y + 20.0,
+                &message,
+                1.0,
+                color,
+                row.w - 28.0,
+            );
             y += SETTINGS_ROW_H;
         }
+
+        let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+        self.rect(row, COLOR_SURFACE, 10.0);
+        self.text(row.x + 14.0, row.y + 18.0, "Disk cache", 1.3, COLOR_TEXT);
+        let value = format!("{} MB", self.spotify.settings.disk_cache_mb);
+        let value_w = font::measure_text(&value, 1.1);
+        self.text(
+            row.right() - 14.0 - value_w,
+            row.y + 20.0,
+            &value,
+            1.1,
+            COLOR_TEXT_DIM,
+        );
+        y += SETTINGS_ROW_H;
 
         // Live cache + telemetry block.
         let stats = Rect::new(x, y + 4.0, width, 96.0);
@@ -1848,6 +2225,142 @@ impl SpotifastApp {
             1.0,
             COLOR_TEXT_FAINT,
         );
+    }
+
+    fn settings_toggle_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        label: &str,
+        on: bool,
+        action: TapAction,
+    ) {
+        let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+        self.rect(row, COLOR_SURFACE, 10.0);
+        self.text(row.x + 14.0, row.y + 18.0, label, 1.3, COLOR_TEXT);
+        let toggle = Rect::new(row.right() - 62.0, row.y + 16.0, 48.0, 24.0);
+        self.draw_toggle(toggle, on);
+        self.tap(row, action);
+    }
+
+    fn client_id_settings_row(&mut self, x: f32, y: f32, width: f32) {
+        let client_id = self.spotify.settings.client_id.clone();
+        let focused = self.client_id_focused;
+        let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+        self.rect(row, COLOR_SURFACE, 10.0);
+        self.text(
+            row.x + 14.0,
+            row.y + 9.0,
+            "Client ID (config, not login)",
+            1.1,
+            COLOR_TEXT,
+        );
+        let (shown, color) = if client_id.is_empty() {
+            (
+                "Tap to enter Spotify Client ID".to_string(),
+                COLOR_TEXT_FAINT,
+            )
+        } else {
+            (client_id, COLOR_TEXT)
+        };
+        self.text_max(row.x + 14.0, row.y + 31.0, &shown, 1.0, color, row.w - 28.0);
+        if focused {
+            self.rect(
+                Rect::new(row.x + 14.0, row.bottom() - 7.0, row.w - 28.0, 2.0),
+                COLOR_ACCENT,
+                1.0,
+            );
+        }
+        self.tap(row, TapAction::FocusClientId);
+    }
+
+    fn account_settings_row(&mut self, x: f32, y: f32, width: f32) {
+        let (value, action_label, action) = self.account_row();
+        let logged_in = self.spotify.is_logged_in();
+        let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+        self.rect(row, COLOR_SURFACE, 10.0);
+        self.text(
+            row.x + 14.0,
+            row.y + 9.0,
+            "Spotify account",
+            1.1,
+            COLOR_TEXT,
+        );
+        let action_w = font::measure_text(action_label, 1.0);
+        self.text(
+            row.right() - 14.0 - action_w,
+            row.y + 9.0,
+            action_label,
+            1.0,
+            COLOR_ACCENT,
+        );
+        self.text_max(
+            row.x + 14.0,
+            row.y + 31.0,
+            &value,
+            1.0,
+            if logged_in {
+                COLOR_ACCENT
+            } else {
+                COLOR_TEXT_DIM
+            },
+            row.w - 28.0,
+        );
+        self.tap(row, action);
+    }
+
+    /// Primary account row: `(value, action label, tap action)`.
+    fn account_row(&self) -> (String, &'static str, TapAction) {
+        if self.spotify.is_logged_in() {
+            let profile = self
+                .spotify
+                .profile()
+                .or_else(|| match &self.account_status {
+                    AccountStatus::LoggedIn(profile) => Some(profile.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let name = if profile.display_name.is_empty() {
+                profile.id.clone()
+            } else {
+                profile.display_name
+            };
+            let value = if profile.id.is_empty() {
+                "Connected".to_string()
+            } else {
+                format!("{name} (@{})", profile.id)
+            };
+            (value, "Log out", TapAction::AccountAction)
+        } else if self.spotify.settings.client_id.trim().is_empty() {
+            (
+                "Set Client ID first".to_string(),
+                "Set",
+                TapAction::AccountAction,
+            )
+        } else {
+            (
+                "Log in with Spotify".to_string(),
+                "Log in",
+                TapAction::AccountAction,
+            )
+        }
+    }
+
+    /// Feedback row text: login progress/errors first, then settings errors.
+    fn settings_feedback(&self) -> Option<(String, u32)> {
+        match &self.account_status {
+            AccountStatus::AuthInProgress => Some((
+                "Waiting for browser callback...".to_string(),
+                COLOR_TEXT_DIM,
+            )),
+            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
+            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => self
+                .session_warning
+                .clone()
+                .or_else(|| self.settings_error.clone())
+                .map(|message| (message, COLOR_ERROR)),
+        }
     }
 
     fn draw_toggle(&mut self, rect: Rect, on: bool) {
@@ -1899,15 +2412,41 @@ mod tests {
     use super::*;
     use crate::sw_render::SoftwareRenderer;
 
-    fn test_app() -> SpotifastApp {
-        let dir = std::env::temp_dir().join(format!("spotifast-ui-test-{}", std::process::id()));
-        SpotifastApp::new(dir)
+    /// Unique temp directory removed on drop.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("spotifast-ui-{label}-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.clone()
+        }
     }
 
-    fn tap_rect(app: &mut SpotifastApp, rect: Rect) {
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_app() -> (TestDir, SpotifastApp) {
+        let dir = TestDir::new("app");
+        let app = SpotifastApp::new(dir.path());
+        (dir, app)
+    }
+
+    fn tap_rect(app: &mut SpotifastApp, rect: Rect) -> Vec<PlatformAction> {
         let (x, y) = rect.center();
         app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
-        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 1 });
+        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 1 })
     }
 
     fn find_target(app: &SpotifastApp, action: &TapAction) -> Rect {
@@ -1918,9 +2457,89 @@ mod tests {
             .unwrap_or_else(|| panic!("missing tap target {action:?}"))
     }
 
+    /// Loopback HTTP server answering the OAuth token exchange and `/v1/me`.
+    struct LoopbackServer {
+        address: std::net::SocketAddr,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackServer {
+        fn spawn() -> Self {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let address = listener.local_addr().expect("address");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                .expect("read timeout");
+                            let mut request = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            loop {
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                request.extend_from_slice(&buf[..n]);
+                                if n == 0 || request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&request);
+                            let body = if head.starts_with("POST /api/token") {
+                                r#"{"access_token":"AT","token_type":"Bearer","expires_in":3600,"refresh_token":"RT"}"#
+                            } else if head.starts_with("GET /v1/me") {
+                                r#"{"id":"user-1","display_name":"User One","email":null}"#
+                            } else {
+                                ""
+                            };
+                            let status = if body.is_empty() {
+                                "404 Not Found"
+                            } else {
+                                "200 OK"
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                address,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.address, path)
+        }
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     #[test]
     fn library_10k_scroll_stays_o_visible_under_120_structural_cmds() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Library);
         // Warm-up frame creates the texture pool.
@@ -1960,7 +2579,7 @@ mod tests {
 
     #[test]
     fn touch_tap_plays_track_and_toggle_pauses() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Library);
         let _ = app.tick_and_build_frame(0.016);
@@ -1985,7 +2604,7 @@ mod tests {
 
     #[test]
     fn drag_and_fling_scrolls_library() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Library);
         let _ = app.tick_and_build_frame(0.016);
@@ -2021,7 +2640,7 @@ mod tests {
 
     #[test]
     fn tab_and_back_navigation() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         let _ = app.tick_and_build_frame(0.016);
 
@@ -2051,7 +2670,7 @@ mod tests {
 
     #[test]
     fn search_filters_instantly_and_backspace_clears() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Search);
         let needle: String = app.liked_tracks[0]
@@ -2084,8 +2703,32 @@ mod tests {
     }
 
     #[test]
+    fn search_with_demo_mode_off_lists_nothing_and_cannot_play() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.spotify.settings.demo_mode = false;
+        app.set_screen(Screen::Search);
+
+        let needle: String = app.liked_tracks[0].title.chars().take(3).collect();
+        for ch in needle.chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        assert_eq!(app.search_query, needle);
+        // The synthetic demo library is neither filtered nor offered.
+        assert!(app.search_filtered.is_empty());
+        let _ = app.tick_and_build_frame(0.016);
+        assert_eq!(app.visible_rows, 0);
+        assert!(!app.tap_targets.iter().any(|target| matches!(
+            target.action,
+            TapAction::PlayLiked(_) | TapAction::ToggleLikeRow(_)
+        )));
+        assert!(app.now_playing.is_none());
+        assert!(!app.playback_snapshot().playing);
+    }
+
+    #[test]
     fn texture_uploads_start_with_glyph_atlas_then_album_art() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         let uploads = app.take_pending_texture_uploads();
         assert_eq!(uploads[0].0, font::ATLAS_TEXTURE_ID);
         assert_eq!(
@@ -2106,7 +2749,7 @@ mod tests {
 
     #[test]
     fn software_renderer_outputs_valid_rgba_frames_for_all_screens() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
         let track = app.liked_tracks[5].clone();
         app.play_track(track);
@@ -2151,7 +2794,7 @@ mod tests {
 
     #[test]
     fn dpi_scaling_maps_physical_taps_to_logical_targets() {
-        let mut app = test_app();
+        let (_dir, mut app) = test_app();
         app.resize(1080, 2400, 2.75);
         let _ = app.tick_and_build_frame(0.016);
         let tab = find_target(&app, &TapAction::Tab(Screen::Settings));
@@ -2173,5 +2816,322 @@ mod tests {
         assert_eq!((dl.width, dl.height), (1080, 2400));
         // Commands are emitted in physical pixels after the DPI transform.
         assert!(dl.cmds.iter().any(|cmd| cmd.x > 540.0));
+    }
+
+    #[test]
+    fn client_id_edits_persist_across_restart_without_login() {
+        let dir = TestDir::new("client-id");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let actions = tap_rect(&mut app, row);
+        assert_eq!(actions, vec![PlatformAction::ShowSoftKeyboard]);
+        assert!(app.client_id_focused);
+
+        for ch in "client-abc".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        // Non-ASCII input is rejected: client ids are ASCII.
+        app.handle_input(InputEvent::TextInput('é'));
+        assert_eq!(app.spotify.settings.client_id, "client-abc");
+        app.handle_input(InputEvent::Backspace);
+        assert_eq!(app.spotify.settings.client_id, "client-ab");
+
+        let actions = app.handle_input(InputEvent::BackKey);
+        assert_eq!(actions, vec![PlatformAction::HideSoftKeyboard]);
+        assert!(!app.client_id_focused);
+        // Unfocused text input no longer edits the field.
+        app.handle_input(InputEvent::TextInput('x'));
+        assert_eq!(app.spotify.settings.client_id, "client-ab");
+
+        // A restart on the same data directory restores the client id but
+        // never invents a login.
+        let restarted = SpotifastApp::new(dir.path());
+        assert_eq!(restarted.spotify.settings.client_id, "client-ab");
+        assert!(!restarted.spotify.is_logged_in());
+        assert!(matches!(
+            &restarted.account_status,
+            AccountStatus::LoggedOut
+        ));
+    }
+
+    #[test]
+    fn resume_picks_up_session_persisted_by_another_activity_instance() {
+        let dir = TestDir::new("resume");
+        let mut app = SpotifastApp::new(dir.path());
+        assert!(!app.spotify.is_logged_in());
+
+        // The OAuth callback runs in a second activity instance which
+        // persists the tokens; the instance underneath only sees them on
+        // resume.
+        let tokens = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).unwrap();
+
+        app.on_resume();
+        assert!(app.spotify.is_logged_in());
+        assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
+
+        // A successful check clears the session warning again.
+        app.session_warning = Some("stale".to_string());
+        app.on_resume();
+        assert!(app.session_warning.is_none());
+
+        // A resume with no persisted session changes nothing.
+        let empty = TestDir::new("resume-empty");
+        let mut app = SpotifastApp::new(empty.path());
+        app.on_resume();
+        assert!(!app.spotify.is_logged_in());
+        assert!(matches!(app.account_status, AccountStatus::LoggedOut));
+
+        // A browser round-trip that produced no session must not leave the
+        // UI waiting forever.
+        app.account_status = AccountStatus::AuthInProgress;
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+    }
+
+    #[test]
+    fn browser_open_failure_resolves_a_pending_login() {
+        let (_dir, mut app) = test_app();
+        app.spotify.settings.client_id = "client-abc".into();
+        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.account_status = AccountStatus::AuthInProgress;
+
+        app.handle_input(InputEvent::BrowserOpenFailed);
+
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        // The dead attempt is not left on disk for a later callback.
+        assert!(app.spotify.pending_pkce().is_none());
+    }
+
+    #[test]
+    fn resume_does_not_undo_a_failed_logout() {
+        let dir = TestDir::new("resume-logout");
+        let tokens = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: None,
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).unwrap();
+        let mut app = SpotifastApp::new(dir.path());
+        assert!(app.spotify.is_logged_in());
+
+        // Make credential deletion fail: the leftover file must not be
+        // reloaded by the next resume.
+        std::fs::remove_file(dir.path().join("tokens.bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tokens.bin")).unwrap();
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::AccountAction);
+        tap_rect(&mut app, row);
+        assert!(!app.spotify.is_logged_in());
+
+        // The sign-out decision is durable: a restart does not restore it.
+        assert!(dir.path().join("logout_pending.marker").exists());
+        let restarted = SpotifastApp::new(dir.path());
+        assert!(!restarted.spotify.is_logged_in());
+
+        // Resume retries the cleanup and still does not restore the grant.
+        app.on_resume();
+        assert!(!app.spotify.is_logged_in());
+    }
+
+    #[test]
+    fn disabling_demo_mode_stops_demo_playback() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        let track = app.liked_tracks[0].clone();
+        app.play_track(track);
+        assert!(app.now_playing.is_some());
+
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::ToggleDemoMode);
+        tap_rect(&mut app, row);
+
+        assert!(!app.spotify.settings.demo_mode);
+        // No demo track stays visible or audible without the DEMO badge.
+        assert!(app.now_playing.is_none());
+        assert!(!app.playback_snapshot().playing);
+    }
+
+    #[test]
+    fn login_tap_requires_client_id_and_never_fakes_login() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Empty client id: the account row focuses the field instead of
+        // opening a broken browser URL.
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+        assert!(app.client_id_focused);
+        assert_eq!(actions, vec![PlatformAction::ShowSoftKeyboard]);
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+
+        // Configured client id: the browser opens the PKCE authorize URL.
+        for ch in "client-abc".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+        let url = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::OpenBrowser(url) => Some(url.clone()),
+                _ => None,
+            })
+            .expect("login must open the browser");
+        assert!(url.contains("code_challenge="), "{url}");
+        assert!(url.contains("state="), "{url}");
+        assert!(!app.spotify.is_logged_in());
+        assert!(matches!(&app.account_status, AccountStatus::AuthInProgress));
+    }
+
+    #[test]
+    fn oauth_loopback_login_persists_profile_and_logout_clears_session() {
+        let server = LoopbackServer::spawn();
+        let token_url = server.url("/api/token");
+        let api_base = server.url("/v1");
+
+        let dir = TestDir::new("oauth-e2e");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        tap_rect(&mut app, row);
+        for ch in "client-abc".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+
+        // Deep link -> token exchange -> /v1/me, exactly as the Android
+        // intent path does it.
+        let state = app.spotify.pending_pkce().expect("pending pkce").state;
+        let redirect = format!("spotifast://callback?code=the-code&state={state}");
+        let profile = app
+            .handle_oauth_callback_at(&token_url, &api_base, &redirect)
+            .expect("loopback login");
+        assert_eq!(profile.id, "user-1");
+        assert_eq!(profile.display_name, "User One");
+        assert!(app.spotify.is_logged_in());
+        assert!(matches!(
+            &app.account_status,
+            AccountStatus::LoggedIn(profile) if profile.display_name == "User One"
+        ));
+
+        // Settings shows the account, not a fake generic "Connected".
+        let (label, action_label, action) = app.account_row();
+        assert!(label.contains("User One (@user-1)"), "{label}");
+        assert_eq!(action_label, "Log out");
+        assert_eq!(action, TapAction::AccountAction);
+        assert!(dir.path().join("tokens.bin").exists());
+
+        // Restart: session and profile come back from disk.
+        let mut restarted = SpotifastApp::new(dir.path());
+        assert!(restarted.spotify.is_logged_in());
+        assert_eq!(
+            restarted
+                .spotify
+                .profile()
+                .expect("profile restored from disk")
+                .display_name,
+            "User One"
+        );
+        assert!(matches!(
+            &restarted.account_status,
+            AccountStatus::LoggedIn(profile) if profile.id == "user-1"
+        ));
+
+        // Log out from Settings: session gone, tokens.bin removed.
+        restarted.resize(540, 960, 1.0);
+        restarted.set_screen(Screen::Settings);
+        let _ = restarted.tick_and_build_frame(0.016);
+        let account = find_target(&restarted, &TapAction::AccountAction);
+        tap_rect(&mut restarted, account);
+        assert!(!restarted.spotify.is_logged_in());
+        assert!(matches!(
+            &restarted.account_status,
+            AccountStatus::LoggedOut
+        ));
+        assert!(!dir.path().join("tokens.bin").exists());
+    }
+
+    #[test]
+    fn demo_mode_off_and_logged_out_hides_demo_content() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        let (dl, _) = app.tick_and_build_frame(0.016);
+        assert!(
+            dl.cmds.iter().any(|cmd| cmd.color0 == COLOR_DEMO_BADGE),
+            "demo content must carry the DEMO badge"
+        );
+
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let toggle = find_target(&app, &TapAction::ToggleDemoMode);
+        tap_rect(&mut app, toggle);
+        assert!(!app.spotify.settings.demo_mode);
+
+        // Library: no demo rows dressed up as the user's liked songs.
+        app.set_screen(Screen::Library);
+        let (dl, _) = app.tick_and_build_frame(0.016);
+        assert!(!dl.cmds.iter().any(|cmd| cmd.color0 == COLOR_DEMO_BADGE));
+        assert!(!app
+            .tap_targets
+            .iter()
+            .any(|target| matches!(target.action, TapAction::PlayLiked(_))));
+        assert_eq!(app.visible_rows, 0);
+        assert!(
+            app.tap_targets
+                .iter()
+                .any(|target| target.action == TapAction::Tab(Screen::Settings)
+                    && target.rect.y > HEADER_H
+                    && target.rect.bottom() < app.vh() - TAB_H),
+            "empty state must offer a Settings button"
+        );
+
+        // Home: no demo playlists or tracks either.
+        app.set_screen(Screen::Home);
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(!app
+            .tap_targets
+            .iter()
+            .any(|target| matches!(target.action, TapAction::PlayHome(_))));
+        assert!(!app
+            .tap_targets
+            .iter()
+            .any(|target| matches!(target.action, TapAction::OpenPlaylist(_))));
+
+        // Playlist detail: no demo tracks without Demo mode.
+        app.set_screen(Screen::PlaylistDetail(0));
+        let _ = app.tick_and_build_frame(0.016);
+        assert_eq!(app.visible_rows, 0);
+        assert!(!app
+            .tap_targets
+            .iter()
+            .any(|target| matches!(target.action, TapAction::PlayPlaylist(..))));
     }
 }

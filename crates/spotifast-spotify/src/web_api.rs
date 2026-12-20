@@ -11,7 +11,9 @@ use spotifast_codec::json::{self, JsonValue};
 use spotifast_net::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use spotifast_net::url::percent_encode;
 use spotifast_store::cache::TieredCache;
-use spotifast_store::model::{Album, Artist, HomeFeed, Playlist, SearchResults, Track};
+use spotifast_store::model::{
+    Album, Artist, HomeFeed, Playlist, SearchResults, Track, UserProfile,
+};
 
 use crate::{unix_now, SpotifyError};
 
@@ -108,13 +110,16 @@ impl SpotifyWebApi {
         match response.status {
             200..=299 => Ok(response),
             429 => {
-                let message = response
+                let retry_after_secs = response
                     .header("retry-after")
-                    .map(|secs| format!("rate limited, retry after {secs} s"))
-                    .unwrap_or_else(|| "rate limited".into());
-                Err(SpotifyError::Api {
-                    status: 429,
-                    message,
+                    .and_then(|value| value.trim().parse::<u64>().ok());
+                let text = String::from_utf8_lossy(&response.body);
+                let quota_exceeded = json::parse(&text)
+                    .map(|value| reports_quota_exceeded(&value))
+                    .unwrap_or(false);
+                Err(SpotifyError::RateLimited {
+                    retry_after_secs,
+                    quota_exceeded,
                 })
             }
             status => Err(SpotifyError::Api {
@@ -213,6 +218,27 @@ impl SpotifyWebApi {
             new_releases,
             made_for_you,
         })
+    }
+
+    /// The signed-in user's profile (`/v1/me`).
+    ///
+    /// Always hits the network: `/me` identifies the *current account*, so a
+    /// cached answer could show another user's profile after an account
+    /// switch. `id` is required; `display_name` is optional and falls back to
+    /// the id because the Personal tier withholds email, country and product.
+    pub fn get_current_user(&self) -> Result<UserProfile, SpotifyError> {
+        let response = self.send(Method::Get, "/me", None)?;
+        let text = String::from_utf8_lossy(&response.body);
+        let value = json::parse(&text)?;
+        let id = string_field(&value, "id")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                SpotifyError::Auth("profile response is missing the user id".to_string())
+            })?;
+        let display_name = string_field(&value, "display_name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| id.clone());
+        Ok(UserProfile { id, display_name })
     }
 
     /// Liked songs (`/me/tracks`).
@@ -390,6 +416,17 @@ fn parse_cached(bytes: &[u8]) -> Option<JsonValue> {
     json::parse(text).ok()
 }
 
+fn json_reason(value: &JsonValue) -> Option<&str> {
+    value.get("reason").and_then(JsonValue::as_str)
+}
+
+fn reports_quota_exceeded(value: &JsonValue) -> bool {
+    json_reason(value) == Some("QUOTA_EXCEEDED")
+        || value
+            .get("error")
+            .is_some_and(|error| json_reason(error) == Some("QUOTA_EXCEEDED"))
+}
+
 fn response_error_message(response: &HttpResponse) -> String {
     let text = String::from_utf8_lossy(&response.body);
     if let Ok(value) = json::parse(&text) {
@@ -482,7 +519,6 @@ fn parse_track(value: &JsonValue) -> Option<Track> {
             .unwrap_or(0)
             .min(u64::from(u32::MAX)) as u32,
         artwork_url: value.get("album").and_then(first_image),
-        preview_url: string_field(value, "preview_url"),
         liked: false,
         explicit: value
             .get("explicit")
@@ -598,7 +634,6 @@ mod tests {
         assert_eq!(track.album_id, "album-1");
         assert_eq!(track.duration_ms, 213573);
         assert_eq!(track.artwork_url.as_deref(), Some("https://img/1.jpg"));
-        assert!(track.preview_url.is_none());
 
         let playlist = json::parse(
             r#"{"id":"p1","name":"Focus","description":"deep","owner":{"display_name":"bob"},"tracks":{"total":42},"images":[{"url":"https://img/p.jpg"}]}"#,
@@ -830,6 +865,84 @@ mod tests {
         assert_eq!(feed.quick_picks.len(), 1);
         assert_eq!(feed.made_for_you.len(), 1);
         assert_eq!(server.requests(), 3);
+    }
+
+    #[test]
+    fn current_user_parses_id_and_optional_display_name() {
+        let server = TestHttpServer::spawn(move |head| {
+            assert!(request_path(head).starts_with("/v1/me"));
+            (
+                200,
+                Vec::new(),
+                br#"{"id":"user-1","display_name":"User One","country":"DE","product":"premium"}"#
+                    .to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-me");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        let profile = api.get_current_user().unwrap();
+        assert_eq!(profile.id, "user-1");
+        assert_eq!(profile.display_name, "User One");
+    }
+
+    #[test]
+    fn current_user_falls_back_to_id_when_display_name_is_withheld() {
+        let server = TestHttpServer::spawn(move |_head| {
+            (
+                200,
+                Vec::new(),
+                br#"{"id":"user-2","display_name":null,"email":null}"#.to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-me-null");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        let profile = api.get_current_user().unwrap();
+        assert_eq!(profile.id, "user-2");
+        assert_eq!(profile.display_name, "user-2");
+    }
+
+    #[test]
+    fn rate_limit_maps_retry_after_and_quota_exceeded() {
+        let server = TestHttpServer::spawn(move |_head| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "7".to_string())],
+                br#"{"error":{"status":429,"message":"API rate limit exceeded"},"reason":"QUOTA_EXCEEDED"}"#
+                    .to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-429");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        let err = api.get_user_playlists(10, 0).unwrap_err();
+        assert_eq!(
+            err,
+            SpotifyError::RateLimited {
+                retry_after_secs: Some(7),
+                quota_exceeded: true
+            }
+        );
+        assert!(err.to_string().contains("retry after 7 s"));
+        assert!(err.to_string().contains("quota exceeded"));
+    }
+
+    #[test]
+    fn plain_rate_limit_without_headers_still_maps() {
+        let server = TestHttpServer::spawn(move |_head| {
+            (429, Vec::new(), br#"{"error":{"status":429}}"#.to_vec())
+        });
+        let dir = TempDir::new("webapi-429-plain");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        assert_eq!(
+            api.get_user_playlists(10, 0).unwrap_err(),
+            SpotifyError::RateLimited {
+                retry_after_secs: None,
+                quota_exceeded: false
+            }
+        );
     }
 
     #[test]

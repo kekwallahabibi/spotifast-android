@@ -74,7 +74,7 @@ struct DiskState {
 }
 
 impl DiskState {
-    fn load_from_disk(&mut self, dir: &Path, max_bytes: u64) {
+    fn load_from_disk(&mut self, dir: &Path, max_bytes: u64, cleanup_tmp: bool) {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return;
         };
@@ -89,7 +89,11 @@ impl DiskState {
             }
             if name.ends_with(TMP_SUFFIX) {
                 // Leftover from an interrupted write: never a valid entry.
-                let _ = fs::remove_file(&path);
+                // During a live rescan a temp file may still be written by
+                // another instance, so only startup removes them.
+                if cleanup_tmp {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             if let Ok(metadata) = entry.metadata() {
@@ -131,7 +135,7 @@ impl L2DiskCache {
     pub fn open(dir: PathBuf, max_bytes: u64) -> Self {
         let _ = fs::create_dir_all(&dir);
         let mut state = DiskState::default();
-        state.load_from_disk(&dir, max_bytes);
+        state.load_from_disk(&dir, max_bytes, true);
         Self {
             dir,
             max_bytes,
@@ -144,6 +148,16 @@ impl L2DiskCache {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Rebuilds the in-memory index from the directory.
+    ///
+    /// Needed when another instance changed the shared cache: files it wrote
+    /// become visible and files it removed leave the budget accounting.
+    pub fn rescan(&self) {
+        let mut state = self.lock();
+        *state = DiskState::default();
+        state.load_from_disk(&self.dir, self.max_bytes, false);
     }
 
     /// Cache directory.

@@ -1,0 +1,60 @@
+# Spotifast rule book
+
+Every issue raised at any stage of `$babysit` (self-review, CodeRabbit, cubic, human review) becomes an `R-*` rule here so it cannot silently recur. A finding that does not warrant a rule is closed with a one-line reason instead ("not applicable: ..."). Rules are grouped by area; cite the ID in code comments, PR replies and commit messages.
+
+The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its review rounds (self-review, cubic, CodeRabbit).
+
+## Auth and secrets
+
+- **R-AUTH-1 Byte-for-byte redirect validation.** Compare the base redirect URI (fragment ignored) exactly; never trim, lowercase or otherwise normalize it. A lookalike (`spotifast://callbackevil`, surrounding whitespace) is a mismatch.
+- **R-AUTH-2 Validate `state` before honoring `error`.** A spoofed error callback must not be able to burn a pending login or impersonate the real OAuth error.
+- **R-AUTH-3 Consume PKCE exactly once, atomically.** Validate the callback URI and `state` against the *newest* pending attempt (the persisted record wins over a stale local copy) before claiming it; claim with an atomic rename and consume it even when decoding fails, so a replay can never redeem it twice and an older callback cannot burn a newer login.
+- **R-AUTH-4 `invalid_grant` is terminal.** Wipe the grant (tokens, profile, username, AP session, account-scoped cache, persisted files) and return the error once. Never retry it and never loop.
+- **R-AUTH-5 Serialize token refresh.** Concurrent callers must not rotate or erase each other's tokens; one refresh at a time behind a dedicated lock, re-reading state after acquiring it.
+- **R-AUTH-6 One authoritative login predicate.** `is_logged_in()` (derived from held tokens) is the source of truth. A boolean mirror may exist for UI, but no consumer may branch on it for security or data decisions.
+- **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B. The cache retires its key namespace on clear, so a failed unlink still cannot resurrect old entries.
+- **R-AUTH-8 A cache never fails a login.** A corrupt cached profile is discarded, not propagated as a restore error; tokens and cached metadata must not end up in contradictory states.
+- **R-AUTH-9 Compare before committing a shared grant.** Several activity instances share the persisted tokens: before writing a refresh result, committing a login exchange, or destroying a grant, re-check that memory and disk still hold the grant you started from; otherwise discard the result.
+- **R-AUTH-10 Identity follows the grant.** A new grant clears the previous profile, username, device session and cache; a cached profile is never paired with a different account's token. Retiring the old profile is part of the grant transition: if it fails, the transition fails.
+- **R-AUTH-11 No detached work outlives the session.** Web API refreshes run blocking on the caller's path; a spawned thread holding an old token and the shared cache is forbidden.
+- **R-AUTH-12 Disk is the shared truth between instances.** Every instance re-reads the persisted grant (and cache namespace) on resume; a retired sign-out marker is superseded only by a newer grant.
+- **R-AUTH-13 A newer in-memory grant survives reconciliation.** When persisting a login or refresh result fails, the in-memory grant is marked unpersisted and reconciliation must not replace it with the older disk grant.
+- **R-SEC-1 One-shot secrets never survive a failed claim.** If a claimed credential cannot be deleted, wipe its contents and report the exact path. Never rename it back (that can clobber a newer credential) and never leave the secret at an untracked temp location.
+- **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync` the file, rename, then `fsync` the directory so the rename itself is durable. A post-rename durability failure is reported but never hides the committed grant: callers keep the new state in memory.
+- **R-SEC-3 Redact secrets in `Debug`.** Every type carrying a token, verifier or code implements `Debug` by hand with `[REDACTED]`.
+- **R-SEC-4 Never log redirect URIs or token payloads.** They carry codes, states and credentials; log only a classification ("received spotifast://callback intent").
+- **R-SEC-5 A sign-out is a durable decision.** When credential deletion fails, record it on disk and refuse to restore the grant on the next start or resume; clear the record only after successful cleanup or a new grant.
+
+## Storage
+
+- **R-STORE-1 Distinguish "absent/corrupt" from "I/O failed".** A missing or undecodable file may fall back to defaults; a permission or disk error must be surfaced, never silently treated as empty.
+
+## UI
+
+- **R-UI-1 Never render raw callback or error-response text.** Map OAuth errors and HTTP error bodies to fixed messages; `error_description` and token responses can carry attacker-chosen content. Typed Spotify content (track titles, playlist names) parsed into model fields is legitimate UI content.
+- **R-UI-2 Persist settings on focus loss, not per keystroke.** An `fsync` per character blocks the event loop.
+- **R-UI-3 Demo mode off means no demo anywhere.** Stop demo playback, clear `now_playing`, hide demo lists; the DEMO badge and the content must always agree. Demo and account content never share a list: switch mode by reloading the matching source, never by relabelling the old data.
+- **R-UI-4 No blocking network I/O on the event loop** once a worker exists, and never load content the current screen does not display. Until a worker exists, any blocking call on the UI thread must be named and justified in the PR.
+- **R-UI-5 Account state is never contradictory or stuck.** A pending login resolves to logged-in or an error on resume; a restored token is never paired with an auth-error status; a saved grant with an unverified profile is reported as connected-with-warning, not as a failed login.
+- **R-UI-6 Guard actions, not just redraws.** A mode change must also block already-laid-out tap actions (for example demo playback after demo mode is disabled), not only the next frame's rendering.
+
+## Android
+
+- **R-AND-1 `launchMode="standard"` requires resume resync.** A callback intent starts a new activity instance; the instance underneath must re-read the persisted session on resume instead of showing stale pre-login state, and the disk grant wins over its in-memory copy.
+- **R-AND-2 A failed logout is not undone by resume.** When credential deletion fails, suppress automatic session restore until a new login starts.
+
+## Process
+
+- **R-PROC-1 Findings become rules.** Every issue from any `$babysit` stage is recorded as an `R-*` rule (or closed with a reason) in the same change that fixes it.
+- **R-PROC-2 Every security fix ships its regression test.** A fix without a test that fails before and passes after is not done.
+
+## Deferred with reason
+
+Findings that are valid but out of P0 scope, tracked for P1:
+
+- Cross-activity refresh serialization: compare-before-commit plus a pre-save sign-out check narrow the window, but a logout can still complete between the check and the save and recreate the token file; resume reconciliation does not prevent that race. A process-wide lock arrives with the P1 worker (see R-AUTH-9).
+- Profile recovery after a grant-only login: `/me` is fetched only while handling the callback, and a later authenticated call does not retry it. The account stays connected without a profile (warning shown) until the next login; a retry path is P1.
+- Moving OAuth and Web API calls off the event loop: needs the P1 worker thread (see R-UI-4).
+- Fsyncing every ancestor directory created by `create_dir_all`: the app data directory exists before any credential is written; the immediate parent sync covers the rename.
+- Failing closed when the cache namespace file cannot be rewritten (read-only cache dir): credential deletion has priority and the in-memory namespace rotates, but if both the namespace write and the L2 unlink fail, the next resume or restart can reload the old namespace and read surviving entries. Requires a doubly failed purge on a read-only cache directory.
+- Binding the Client ID to the pending attempt and the grant: a mismatched ID makes the exchange or refresh fail with `invalid_client` (no wrong-account access), and the shared settings file is the P0 configuration model. A per-attempt ID is P1.

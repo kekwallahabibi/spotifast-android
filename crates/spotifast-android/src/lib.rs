@@ -126,6 +126,39 @@ pub fn scroll_delta_to_input(delta_y: f32) -> Option<InputEvent> {
     }
 }
 
+/// True when `uri` is exactly a `spotifast://callback` OAuth redirect.
+///
+/// The suffix must be empty or start the query/fragment, so a lookalike host
+/// such as `spotifast://callbackevil` is rejected.
+pub fn is_oauth_callback_uri(uri: &str) -> bool {
+    match uri.strip_prefix("spotifast://callback") {
+        Some(rest) => rest.is_empty() || rest.starts_with('?') || rest.starts_with('#'),
+        None => false,
+    }
+}
+
+/// One-shot deduplicator for OAuth callback URIs.
+///
+/// The launch intent stays attached to the activity, so `onCreate` and every
+/// `onResume` observe the same URI: only the first observation may be
+/// processed, otherwise one browser round-trip would redeem the one-shot
+/// PKCE verifier twice.
+#[derive(Debug, Default)]
+pub struct DeepLinkDedup {
+    last: Option<String>,
+}
+
+impl DeepLinkDedup {
+    /// Returns `true` exactly once per distinct OAuth callback URI.
+    pub fn accept(&mut self, uri: &str) -> bool {
+        if !is_oauth_callback_uri(uri) || self.last.as_deref() == Some(uri) {
+            return false;
+        }
+        self.last = Some(uri.to_string());
+        true
+    }
+}
+
 /// Converts an `AMotionEvent`/`AKeyEvent` timestamp (nanoseconds in the
 /// `System.nanoTime()` base, per the NDK headers) to milliseconds.
 pub fn nanos_to_ms(time_ns: i64) -> u64 {
@@ -173,7 +206,10 @@ mod platform {
     use crate::ffi::*;
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
-    use crate::{key_event_to_input, motion_action_to_input, nanos_to_ms, scroll_delta_to_input};
+    use crate::{
+        is_oauth_callback_uri, key_event_to_input, motion_action_to_input, nanos_to_ms,
+        scroll_delta_to_input, DeepLinkDedup,
+    };
 
     /// Self-pipe looper ident ('SWAK').
     const IDENT_WAKE: c_int = 0x5357_414b;
@@ -193,6 +229,8 @@ mod platform {
         Resume,
         Destroy,
         Input(InputEvent),
+        /// OAuth callback URI delivered by an activity intent.
+        DeepLink(String),
     }
 
     struct SharedInner {
@@ -311,8 +349,15 @@ mod platform {
             } else {
                 jni_helpers::new_global_ref(env, (*act).clazz)
             };
-            if let Some(uri) = jni_helpers::get_activity_intent_data_uri(env, (*act).clazz) {
-                log_info(&format!("launch intent data: {uri}"));
+            // Never log the raw URI: it carries the OAuth code and state.
+            let launch_uri = if env.is_null() {
+                None
+            } else {
+                jni_helpers::get_activity_intent_data_uri(env, (*act).clazz)
+                    .filter(|uri| is_oauth_callback_uri(uri))
+            };
+            if launch_uri.is_some() {
+                log_info("received spotifast://callback intent");
             }
             let cache_dir =
                 cstr_to_path((*act).internal_data_path).unwrap_or_else(|| PathBuf::from("."));
@@ -324,6 +369,11 @@ mod platform {
             }
 
             let (tx, rx) = channel::<Command>();
+            if let Some(uri) = launch_uri {
+                if let Err(err) = tx.send(Command::DeepLink(uri)) {
+                    log_error(&format!("failed to queue launch intent: {err}"));
+                }
+            }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
@@ -679,6 +729,7 @@ mod platform {
     /// attached once per batch and detached afterwards.
     fn dispatch_actions(
         actions: &[PlatformAction],
+        app: &mut SpotifastApp,
         act: *mut ANativeActivity,
         vm: *mut JavaVm,
         activity_global: JObject,
@@ -704,6 +755,9 @@ mod platform {
                             unsafe { jni_helpers::open_browser(env_ptr, activity_global, url) };
                         if !ok {
                             log_error("open_browser (ACTION_VIEW) failed");
+                            // Tell the UI so a pending login is not left
+                            // waiting for a browser that never opened.
+                            let _ = app.handle_input(InputEvent::BrowserOpenFailed);
                         }
                     }
                 }
@@ -777,6 +831,21 @@ mod platform {
             }
         }
         (width_px as f32 / 405.0).clamp(1.0, 3.0)
+    }
+
+    /// Reads the activity's current intent data URI, or `None`.
+    ///
+    /// The event thread is not a JVM thread: attach around the JNI calls and
+    /// detach immediately after.
+    fn read_intent_data_uri(vm: *mut JavaVm, activity_global: JObject) -> Option<String> {
+        // SAFETY: vm/activity_global come from onCreate; attach is balanced
+        // by the detach below.
+        unsafe {
+            let env = jni_helpers::attach_current_thread(vm)?;
+            let uri = jni_helpers::get_activity_intent_data_uri(env, activity_global);
+            jni_helpers::detach_current_thread(vm);
+            uri
+        }
     }
 
     fn drain_wake_pipe(read_fd: c_int) {
@@ -854,6 +923,7 @@ mod platform {
             let mut destroyed = false;
             let mut force_frame = false;
             let mut last_tick = Instant::now();
+            let mut deep_links = DeepLinkDedup::default();
 
             while !destroyed {
                 if let Err(e) = sink.reopen_if_disconnected() {
@@ -913,6 +983,15 @@ mod platform {
                             if let Err(e) = sink.start_stream() {
                                 log_error(&format!("AAudio start on resume failed: {e}"));
                             }
+                            // A callback intent arriving while the app runs
+                            // (standard launch mode) is only visible here.
+                            let intent_uri = read_intent_data_uri(vm, activity_global);
+                            if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
+                                actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
+                            }
+                            // The activity underneath a callback instance must
+                            // pick up the persisted login on return.
+                            app.on_resume();
                         }
                         Command::Destroy => {
                             destroyed = true;
@@ -920,11 +999,16 @@ mod platform {
                         Command::Input(event) => {
                             actions.extend(app.handle_input(event));
                         }
+                        Command::DeepLink(uri) => {
+                            if deep_links.accept(&uri) {
+                                actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
+                            }
+                        }
                     }
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(&actions, act, vm, activity_global);
+                    dispatch_actions(&actions, &mut app, act, vm, activity_global);
                 }
 
                 if !destroyed && !paused {
@@ -1084,5 +1168,31 @@ mod tests {
         assert_eq!(nanos_to_ms(1_999_999_999), 1999);
         assert_eq!(nanos_to_ms(-5), 0);
         assert_eq!(nanos_to_ms(0), 0);
+    }
+
+    #[test]
+    fn oauth_callback_uris_are_classified_strictly() {
+        assert!(is_oauth_callback_uri("spotifast://callback"));
+        assert!(is_oauth_callback_uri(
+            "spotifast://callback?code=abc&state=def"
+        ));
+        assert!(is_oauth_callback_uri("spotifast://callback#fragment"));
+        assert!(!is_oauth_callback_uri("spotifast://callbackevil?code=abc"));
+        assert!(!is_oauth_callback_uri("spotifast://other?code=abc"));
+        assert!(!is_oauth_callback_uri("https://open.spotify.com/"));
+        assert!(!is_oauth_callback_uri(""));
+    }
+
+    #[test]
+    fn deep_link_dedup_delivers_each_uri_once() {
+        let mut dedup = DeepLinkDedup::default();
+        assert!(dedup.accept("spotifast://callback?code=a&state=b"));
+        // The launch intent is re-observed on every resume.
+        assert!(!dedup.accept("spotifast://callback?code=a&state=b"));
+        // A new round-trip carries a new code/state and is delivered again.
+        assert!(dedup.accept("spotifast://callback?code=c&state=d"));
+        assert!(!dedup.accept("spotifast://callback?code=c&state=d"));
+        // Non-callback URIs are never delivered.
+        assert!(!dedup.accept("https://example.com"));
     }
 }
