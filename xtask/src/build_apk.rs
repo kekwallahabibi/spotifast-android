@@ -89,7 +89,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some(build_android_lib(&root, &tools, X86_64_TRIPLE)?)
     };
 
-    // 2. Link the manifest (and android.jar resources) into a bare APK.
+    // 2. Compile android/res, then link the manifest (and android.jar
+    //    resources) into a bare APK. `-R` takes a compiled resource unit, not
+    //    a raw directory, so the resource dir is compiled to a zip first.
+    let compiled_res = apk_dir.join("res.zip");
+    run_command(
+        Command::new(tools.tool("aapt2"))
+            .current_dir(&root)
+            .arg("compile")
+            .arg("--dir")
+            .arg(root.join("android/res"))
+            .arg("-o")
+            .arg(&compiled_res),
+    )?;
     let unsigned = apk_dir.join("unsigned-raw.apk");
     run_command(
         Command::new(tools.tool("aapt2"))
@@ -103,6 +115,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .arg(MIN_SDK)
             .arg("--target-sdk-version")
             .arg(TARGET_SDK)
+            .arg("-R")
+            .arg(&compiled_res)
             .arg("-o")
             .arg(&unsigned),
     )?;
