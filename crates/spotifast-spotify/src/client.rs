@@ -311,6 +311,12 @@ impl SpotifyClient {
         // Serialized with commits that write account-scoped identity, so one
         // cannot recreate what this just cleared.
         let _session = self.lock(&self.session_lock);
+        self.clear_account_state_locked();
+    }
+
+    /// [`SpotifyClient::clear_account_state`] for a caller already holding the
+    /// session lock.
+    fn clear_account_state_locked(&self) {
         *self.lock(&self.tokens) = None;
         *self.lock(&self.profile) = None;
         *self.lock(&self.username) = None;
@@ -346,6 +352,10 @@ impl SpotifyClient {
     /// files is returned and recorded durably so a restart does not log the
     /// user back in.
     pub fn logout(&self) -> Result<(), SpotifyError> {
+        // Held across the ownership decision, the clear and the file deletion:
+        // a refresh committing in between can no longer leave a usable grant
+        // on disk after sign-out.
+        let _session = self.lock(&self.session_lock);
         let memory = self.tokens();
         // Only a readable, different grant means another instance owns the
         // session now. An unreadable file cannot be verified, so the explicit
@@ -357,7 +367,7 @@ impl SpotifyClient {
         };
         self.unpersisted_grant
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.clear_account_state();
+        self.clear_account_state_locked();
         *self.lock(&self.pkce) = None;
         if !owns_persisted_grant {
             // Another instance owns a different grant now: retire only this
@@ -708,18 +718,14 @@ impl SpotifyClient {
             .add_track_to_playlist(playlist_id, track_uri)
     }
 
-    /// Creates a playlist, recovering the `/me` profile first if it is missing.
+    /// Creates a playlist on the signed-in account.
     pub fn create_playlist_live(
         &self,
         name: &str,
         description: &str,
         public: bool,
     ) -> Result<Playlist, SpotifyError> {
-        let profile = self
-            .recover_profile_if_missing()?
-            .ok_or_else(|| SpotifyError::Auth("no profile available; log in again".into()))?;
-        self.web_api()?
-            .create_playlist(&profile.id, name, description, public)
+        self.web_api()?.create_playlist(name, description, public)
     }
 
     /// Artwork bytes through the live Web API client (cached, HTTPS-only).
@@ -1576,22 +1582,16 @@ mod tests {
     }
 
     #[test]
-    fn create_playlist_live_recovers_the_profile_first() {
+    fn create_playlist_live_posts_to_me_playlists() {
         use crate::test_support::TestHttpServer;
 
         let server = TestHttpServer::spawn(move |head| {
             let request_line = head.lines().next().unwrap_or("");
-            if request_line.starts_with("GET /v1/me") {
-                (
-                    200,
-                    Vec::new(),
-                    br#"{"id":"user-7","display_name":"User Seven"}"#.to_vec(),
-                )
-            } else if request_line.starts_with("POST /v1/users/user-7/playlists") {
+            if request_line.starts_with("POST /v1/me/playlists") {
                 (
                     201,
                     Vec::new(),
-                    br#"{"id":"p9","name":"Roadtrip","tracks":{"total":0}}"#.to_vec(),
+                    br#"{"id":"p9","name":"Roadtrip","items":{"total":0}}"#.to_vec(),
                 )
             } else {
                 (404, Vec::new(), Vec::new())
@@ -1607,10 +1607,7 @@ mod tests {
             .expect("playlist created");
         assert_eq!(playlist.id, "p9");
         assert_eq!(playlist.name, "Roadtrip");
-        assert_eq!(
-            client.profile().map(|profile| profile.id),
-            Some("user-7".into())
-        );
+        assert_eq!(server.requests(), 1, "no profile round-trip is needed");
     }
 
     #[test]
@@ -1640,7 +1637,7 @@ mod tests {
                     Vec::new(),
                     br#"{"items":[{"id":"p1","name":"Mix"}]}"#.to_vec(),
                 )
-            } else if request_line.starts_with("GET /v1/playlists/p1/tracks") {
+            } else if request_line.starts_with("GET /v1/playlists/p1/items") {
                 (
                     200,
                     Vec::new(),

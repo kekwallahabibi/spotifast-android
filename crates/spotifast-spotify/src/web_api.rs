@@ -245,6 +245,12 @@ impl SpotifyWebApi {
             text.into_bytes(),
             self.stale_ttl_secs,
         );
+        // A mutation that ran between the check above and these writes purged
+        // the prefix and then the writes restored the pre-mutation body:
+        // purge it again so it can never be served as fresh.
+        if self.cache.invalidation_generation() != generation {
+            self.invalidate_cached(path);
+        }
         Ok(value)
     }
 
@@ -471,7 +477,10 @@ impl SpotifyWebApi {
             .collect())
     }
 
-    /// Tracks of one playlist (`/playlists/{id}/tracks`).
+    /// Tracks of one playlist (`/playlists/{id}/items`).
+    ///
+    /// The Web API renamed the route from `/tracks` to `/items`; each entry
+    /// names its track `item` (`track` is the deprecated alias).
     pub fn get_playlist_tracks(
         &self,
         playlist_id: &str,
@@ -479,7 +488,7 @@ impl SpotifyWebApi {
         offset: usize,
     ) -> Result<Vec<Track>, SpotifyError> {
         let path = format!(
-            "/playlists/{}/tracks?limit={}&offset={}",
+            "/playlists/{}/items?limit={}&offset={}",
             percent_encode(playlist_id),
             clamp_limit(limit),
             offset
@@ -487,7 +496,11 @@ impl SpotifyWebApi {
         let value = self.cached_json(&path)?;
         Ok(paging_items(Some(&value))
             .iter()
-            .map(|item| item.get("track").unwrap_or(item))
+            .map(|item| {
+                item.get("item")
+                    .or_else(|| item.get("track"))
+                    .unwrap_or(item)
+            })
             .filter_map(parse_track)
             .collect())
     }
@@ -539,10 +552,11 @@ impl SpotifyWebApi {
         Ok(!currently_liked)
     }
 
-    /// Creates a playlist for `user_id` (`POST /users/{id}/playlists`).
+    /// Creates a playlist for the signed-in user (`POST /me/playlists`).
+    ///
+    /// The old `POST /users/{id}/playlists` route was removed from the Web API.
     pub fn create_playlist(
         &self,
-        user_id: &str,
         name: &str,
         description: &str,
         public: bool,
@@ -552,8 +566,7 @@ impl SpotifyWebApi {
             json_string(name),
             json_string(description)
         );
-        let path = format!("/users/{}/playlists", percent_encode(user_id));
-        let response = self.send(Method::Post, &path, Some(body.as_bytes()))?;
+        let response = self.send(Method::Post, "/me/playlists", Some(body.as_bytes()))?;
         // The playlist list changed even if the response is malformed.
         self.invalidate_cached("/me/playlists");
         let text = String::from_utf8_lossy(&response.body);
@@ -561,20 +574,17 @@ impl SpotifyWebApi {
         parse_playlist(&value).ok_or_else(|| missing_id("playlist"))
     }
 
-    /// Appends one track to a playlist (`POST /playlists/{id}/tracks`).
+    /// Appends one track to a playlist (`POST /playlists/{id}/items`).
     pub fn add_track_to_playlist(
         &self,
         playlist_id: &str,
         track_uri: &str,
     ) -> Result<(), SpotifyError> {
         let body = format!("{{\"uris\":[{}]}}", json_string(track_uri));
-        let path = format!("/playlists/{}/tracks", percent_encode(playlist_id));
+        let path = format!("/playlists/{}/items", percent_encode(playlist_id));
         self.send(Method::Post, &path, Some(body.as_bytes()))?;
-        self.invalidate_cached(&format!(
-            "/playlists/{}/tracks",
-            percent_encode(playlist_id)
-        ));
-        // The playlist list caches `tracks.total`: refresh it too.
+        self.invalidate_cached(&format!("/playlists/{}/items", percent_encode(playlist_id)));
+        // The playlist list caches its item count: refresh it too.
         self.invalidate_cached("/me/playlists");
         Ok(())
     }
@@ -892,8 +902,9 @@ fn parse_playlist(value: &JsonValue) -> Option<Playlist> {
             .and_then(|owner| string_field(owner, "display_name"))
             .unwrap_or_default(),
         track_count: value
-            .get("tracks")
-            .and_then(|tracks| tracks.get("total"))
+            .get("items")
+            .or_else(|| value.get("tracks"))
+            .and_then(|paging| paging.get("total"))
             .and_then(JsonValue::as_u64)
             .unwrap_or(0)
             .min(u64::from(u32::MAX)) as u32,
@@ -1490,7 +1501,7 @@ mod tests {
         let recorder = Arc::clone(&requests);
         let server = TestHttpServer::spawn(move |head| {
             recorder.lock().unwrap().push(head.to_string());
-            if head.starts_with("POST /v1/users/u1/playlists") {
+            if head.starts_with("POST /v1/me/playlists") {
                 (
                     201,
                     Vec::new(),
@@ -1513,7 +1524,7 @@ mod tests {
         assert_eq!(api.get_user_playlists(10, 0).unwrap().len(), 1);
         assert_eq!(server.requests(), 1, "second read is cached");
 
-        let playlist = api.create_playlist("u1", "New", "desc", false).unwrap();
+        let playlist = api.create_playlist("New", "desc", false).unwrap();
         assert_eq!(playlist.id, "p1");
         assert_eq!(server.requests(), 2);
 
@@ -1524,7 +1535,7 @@ mod tests {
         let recorded = requests.lock().unwrap();
         let post = recorded
             .iter()
-            .find(|head| head.starts_with("POST /v1/users/u1/playlists"))
+            .find(|head| head.starts_with("POST /v1/me/playlists"))
             .expect("POST recorded");
         assert!(post.contains(r#""name":"New""#), "{post}");
         assert!(post.contains(r#""description":"desc""#), "{post}");
@@ -1537,7 +1548,7 @@ mod tests {
         let recorder = Arc::clone(&requests);
         let server = TestHttpServer::spawn(move |head| {
             recorder.lock().unwrap().push(head.to_string());
-            if head.starts_with("POST /v1/playlists/p1/tracks") {
+            if head.starts_with("POST /v1/playlists/p1/items") {
                 (201, Vec::new(), br#"{"snapshot_id":"s1"}"#.to_vec())
             } else {
                 (
@@ -1563,7 +1574,7 @@ mod tests {
         let recorded = requests.lock().unwrap();
         let post = recorded
             .iter()
-            .find(|head| head.starts_with("POST /v1/playlists/p1/tracks"))
+            .find(|head| head.starts_with("POST /v1/playlists/p1/items"))
             .expect("POST recorded");
         assert!(post.contains(r#""uris":["spotify:track:t1"]"#), "{post}");
     }

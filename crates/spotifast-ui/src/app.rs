@@ -673,6 +673,9 @@ pub struct SpotifastApp {
     live_playlist_open: Option<String>,
     live_album_detail: Option<Album>,
     live_artist_detail: Option<ArtistDetail>,
+    /// The Library worker result arrived at least once (the picker uses it to
+    /// tell "loading" from "no playlists").
+    library_loaded: bool,
     /// Fixed one-line feedback for live actions (never server text).
     live_status: Option<String>,
     library_filter: LibraryFilter,
@@ -809,6 +812,7 @@ impl SpotifastApp {
             live_playlist_open: None,
             live_album_detail: None,
             live_artist_detail: None,
+            library_loaded: false,
             live_status: None,
             library_filter: LibraryFilter::default(),
             pending_likes: HashSet::new(),
@@ -1249,7 +1253,15 @@ impl SpotifastApp {
                 self.dirty = true;
             }
         }
-        if self.account_identity() != before {
+        if self.login_in_flight && self.spotify.is_logged_in() {
+            // The worker finished the exchange while resume reconciled, but
+            // its queued result carries the pre-login generation: complete
+            // the transition from the installed session here instead of
+            // discarding it.
+            self.bump_session_gen();
+            let profile = self.spotify.profile().unwrap_or_default();
+            self.apply_login_result(Ok(profile));
+        } else if self.account_identity() != before {
             // The account changed underneath this instance: results of the
             // old session must never be applied to the new one.
             self.bump_session_gen();
@@ -1318,18 +1330,21 @@ impl SpotifastApp {
                     false
                 }
             },
-            WorkResult::Library { result, .. } => match result {
-                Ok(page) => {
-                    self.live_liked_tracks = page.tracks;
-                    self.live_playlists = page.playlists;
-                    self.live_albums = page.albums;
-                    true
+            WorkResult::Library { result, .. } => {
+                self.library_loaded = true;
+                match result {
+                    Ok(page) => {
+                        self.live_liked_tracks = page.tracks;
+                        self.live_playlists = page.playlists;
+                        self.live_albums = page.albums;
+                        true
+                    }
+                    Err(err) => {
+                        self.report_work_error(err);
+                        false
+                    }
                 }
-                Err(err) => {
-                    self.report_work_error(err);
-                    false
-                }
-            },
+            }
             WorkResult::PlaylistTracks {
                 playlist_id,
                 result,
@@ -1521,6 +1536,7 @@ impl SpotifastApp {
         self.live_album_detail = None;
         self.live_artist_detail = None;
         self.live_status = None;
+        self.library_loaded = false;
         self.pending_likes.clear();
         self.search_due = None;
         self.search_requested.clear();
@@ -1544,11 +1560,22 @@ impl SpotifastApp {
             Screen::Home => self.worker.request(gen, WorkKind::LoadHome),
             Screen::Library => self.worker.request(gen, WorkKind::LoadLibrary),
             Screen::PlaylistDetail(index) => {
-                if let Some(playlist) = self.live_playlists.get(index) {
-                    self.live_playlist_open = Some(playlist.id.clone());
+                // Back navigation restores an index that a late refresh may
+                // have reordered: the already-open id wins over the index.
+                let playlist_id = self
+                    .live_playlist_open
+                    .clone()
+                    .filter(|open| self.live_playlists.iter().any(|pl| pl.id == *open))
+                    .or_else(|| {
+                        self.live_playlists
+                            .get(index)
+                            .map(|playlist| playlist.id.clone())
+                    });
+                if let Some(playlist_id) = playlist_id {
+                    self.live_playlist_open = Some(playlist_id.clone());
                     self.live_playlist_tracks.clear();
                     self.worker
-                        .request(gen, WorkKind::LoadPlaylistTracks(playlist.id.clone()));
+                        .request(gen, WorkKind::LoadPlaylistTracks(playlist_id));
                 }
             }
             Screen::AlbumDetail(album_id) => {
@@ -1603,10 +1630,13 @@ impl SpotifastApp {
         {
             Some(index) => index,
             None => {
-                self.live_playlists.push(playlist);
+                self.live_playlists.push(playlist.clone());
                 self.live_playlists.len() - 1
             }
         };
+        // The open id, not the list index, identifies the detail screen: a
+        // late Library refresh may reorder the list.
+        self.live_playlist_open = Some(playlist.id);
         self.set_screen(Screen::PlaylistDetail(index));
     }
 
@@ -2079,10 +2109,12 @@ impl SpotifastApp {
             }
             TapAction::ChoosePlaylistFor(track_uri) => {
                 if self.live_playlists.is_empty() {
-                    self.live_status = Some("No playlist yet. Create one first.".to_string());
-                } else {
-                    self.set_screen(Screen::AddToPlaylist(track_uri));
+                    // Home keeps its playlists in `live_home`; the picker
+                    // needs the library's list, so load it on open.
+                    self.worker
+                        .request(self.current_gen(), WorkKind::LoadLibrary);
                 }
+                self.set_screen(Screen::AddToPlaylist(track_uri));
             }
             TapAction::LibraryFilter(filter) => self.library_filter = filter,
         }
@@ -3814,13 +3846,12 @@ impl SpotifastApp {
         self.text(x, y, "Choose where the track goes", 1.1, COLOR_TEXT_DIM);
         y += 30.0;
         if self.live_playlists.is_empty() {
-            self.text(
-                x,
-                y,
-                "No playlist available. Create one in Library.",
-                1.1,
-                COLOR_TEXT_DIM,
-            );
+            let message = if self.library_loaded {
+                "No playlist available. Create one in Library."
+            } else {
+                "Loading your playlists..."
+            };
+            self.text(x, y, message, 1.1, COLOR_TEXT_DIM);
             return;
         }
         for index in 0..self.live_playlists.len() {
@@ -5180,7 +5211,7 @@ mod tests {
                     {{"id":"album-2","name":"Album Two","artists":[{{"name":"Artist One"}}],"release_date":"2022-01-01","images":[]}}
                 ]}}"#
             )),
-            ("GET", "/v1/playlists/p1/tracks") => json_response(&format!(
+            ("GET", "/v1/playlists/p1/items") => json_response(&format!(
                 r#"{{"items":[{{"track":{}}}]}}"#,
                 track("t1", "Night Drive")
             )),
@@ -5190,12 +5221,12 @@ mod tests {
                 COVER_JPEG.to_vec(),
             ),
             ("PUT", "/v1/me/tracks") | ("DELETE", "/v1/me/tracks") => (204, Vec::new(), Vec::new()),
-            ("POST", "/v1/users/user-1/playlists") => (
+            ("POST", "/v1/me/playlists") => (
                 201,
                 json_headers(),
-                br#"{"id":"p-new","name":"Spotifast Mix 4","tracks":{"total":0}}"#.to_vec(),
+                br#"{"id":"p-new","name":"Spotifast Mix 4","items":{"total":0}}"#.to_vec(),
             ),
-            ("POST", "/v1/playlists/p1/tracks") => (
+            ("POST", "/v1/playlists/p1/items") => (
                 201,
                 json_headers(),
                 br#"{"snapshot_id":"snapshot-1"}"#.to_vec(),
@@ -5529,7 +5560,7 @@ mod tests {
                 .iter()
                 .any(|playlist| playlist.id == "p-new")
         });
-        assert_eq!(server.request_count("POST /v1/users/user-1/playlists"), 1);
+        assert_eq!(server.request_count("POST /v1/me/playlists"), 1);
         assert_eq!(app.library_filter, LibraryFilter::Playlists);
         assert_eq!(app.live_status.as_deref(), Some("Playlist created"));
 
@@ -5566,7 +5597,7 @@ mod tests {
         pump_until(&mut app, "track added", |app| {
             app.live_status.as_deref() == Some("Added to playlist")
         });
-        assert_eq!(server.request_count("POST /v1/playlists/p1/tracks"), 1);
+        assert_eq!(server.request_count("POST /v1/playlists/p1/items"), 1);
         // The picker returns to the album it was opened from.
         assert!(matches!(app.screen, Screen::AlbumDetail(_)));
     }
