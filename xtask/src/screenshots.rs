@@ -18,9 +18,18 @@ const DPI_SCALE: f32 = 1.35;
 
 /// Glyph quads (all text, including the header title and tab labels) must stay
 /// inside the content area left over after the system-bar/cutout insets.
+///
+/// Insets arrive in dp, the draw list is already scaled to physical pixels by
+/// the dpi transform, so the bounds are converted to physical pixels first.
 fn assert_text_within_content(draw_list: &DrawList, insets: Insets) -> Result<(), String> {
-    let (min_x, max_x) = (insets.left, WIDTH as f32 - insets.right);
-    let (min_y, max_y) = (insets.top, HEIGHT as f32 - insets.bottom);
+    let (min_x, max_x) = (
+        insets.left * DPI_SCALE,
+        WIDTH as f32 - insets.right * DPI_SCALE,
+    );
+    let (min_y, max_y) = (
+        insets.top * DPI_SCALE,
+        HEIGHT as f32 - insets.bottom * DPI_SCALE,
+    );
     for cmd in &draw_list.cmds {
         if cmd.kind != DrawKind::GlyphRect.as_u32() {
             continue;
