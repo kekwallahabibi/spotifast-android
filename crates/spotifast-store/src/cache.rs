@@ -135,6 +135,17 @@ impl TieredCache {
         persist_namespace(self.l2.dir(), namespace.as_str());
     }
 
+    /// Re-reads the persisted namespace and drops L1 when another instance
+    /// retired it (for example a logout in a second activity).
+    pub fn refresh_namespace(&self) {
+        let persisted = load_namespace(self.l2.dir());
+        let mut namespace = self.namespace();
+        if *namespace != persisted {
+            *namespace = persisted;
+            self.l1.clear();
+        }
+    }
+
     /// Key with the current namespace prefix.
     fn scoped(&self, key: &str) -> String {
         format!("{}:{key}", *self.namespace())
@@ -244,6 +255,23 @@ mod tests {
         // A restarted process reads the retired namespace from disk.
         let restarted = tiered(&dir);
         assert_eq!(restarted.get("account"), None);
+    }
+
+    #[test]
+    fn clear_is_visible_to_another_instance_sharing_the_directory() {
+        let dir = TempDir::new("shared-retire");
+        let first = tiered(&dir);
+        let second = tiered(&dir);
+        first.insert("account".to_string(), vec![1, 2, 3], 60);
+        assert_eq!(second.get("account"), Some(vec![1, 2, 3]));
+
+        first.clear();
+        second.refresh_namespace();
+        assert_eq!(
+            second.get("account"),
+            None,
+            "an instance must observe another instance's retirement"
+        );
     }
 
     #[test]

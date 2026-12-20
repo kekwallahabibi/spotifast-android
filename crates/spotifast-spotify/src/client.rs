@@ -186,18 +186,9 @@ impl SpotifyClient {
     ///
     /// Returns whether tokens were found; a missing file is not an error.
     pub fn restore_persisted_session(&mut self) -> Result<bool, SpotifyError> {
-        if logout_pending(&self.data_dir) {
-            // The user signed out but deletion failed: retry the cleanup and
-            // never restore the grant in the meantime. A login in progress
-            // owns the PKCE file, so it is left alone.
-            let login_in_progress = self.lock(&self.pkce).is_some()
-                || auth::load_pending_pkce(&self.data_dir)
-                    .ok()
-                    .flatten()
-                    .is_some();
-            if !login_in_progress && delete_credentials(&self.data_dir).is_ok() {
-                let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
-            }
+        if retry_pending_logout(&self.data_dir) {
+            // The user signed out but deletion keeps failing: never restore
+            // the grant in the meantime.
             return Ok(false);
         }
         let Some(tokens) = auth::load_tokens(&self.data_dir)? else {
@@ -235,7 +226,9 @@ impl SpotifyClient {
     /// grant written by a callback activity is adopted here, and a logout in
     /// another activity clears this one instead of leaving a stale token.
     pub fn reconcile_persisted_session(&mut self) -> Result<(), SpotifyError> {
-        if logout_pending(&self.data_dir) {
+        // Another activity may have retired the cache namespace.
+        self.cache.refresh_namespace();
+        if retry_pending_logout(&self.data_dir) {
             self.clear_account_state();
             return Ok(());
         }
@@ -246,6 +239,9 @@ impl SpotifyClient {
                     .as_ref()
                     .is_some_and(|memory| same_grant(memory, &disk));
                 if !same {
+                    // A different grant: the old account's identity, device
+                    // session and cache must not survive the switch.
+                    self.clear_account_state();
                     *self.lock(&self.tokens) = Some(disk);
                     self.logged_in = true;
                     self.reload_profile();
@@ -321,37 +317,42 @@ impl SpotifyClient {
         uri: &str,
     ) -> Result<UserProfile, SpotifyError> {
         let config = self.oauth_config();
-        // 1. Validate against the pending attempt before consuming it: a
-        //    spoofed or stale callback must not burn the genuine login.
-        let peeked = match self.lock(&self.pkce).clone() {
-            Some(pkce) => pkce,
-            None => auth::load_pending_pkce(&self.data_dir)?
-                .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?,
-        };
-        let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &peeked.state)?;
-
-        // 2. Claim exactly once; a concurrent attempt may have replaced it.
-        let persisted = auth::take_pending_pkce(&self.data_dir)?;
-        let pkce = self
-            .lock(&self.pkce)
-            .take()
-            .or(persisted)
+        // 1. Validate against the newest pending attempt before consuming it.
+        //    The persisted file is the shared newest attempt; a stale local
+        //    copy must never let an older callback consume a newer verifier.
+        let local = self.lock(&self.pkce).clone();
+        let persisted_peek = auth::load_pending_pkce(&self.data_dir)?;
+        let newest = persisted_peek
+            .clone()
+            .or(local)
             .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
-        if pkce.state != peeked.state {
+        let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &newest.state)?;
+
+        // 2. Claim exactly once, then confirm the claim is the validated one.
+        let persisted = auth::take_pending_pkce(&self.data_dir)?;
+        let local = self.lock(&self.pkce).take();
+        let pkce = persisted
+            .or(local)
+            .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
+        if pkce.state != newest.state {
             return Err(SpotifyError::Auth(
                 "pending login changed while completing it".into(),
             ));
         }
 
         let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
-        auth::save_tokens(&self.data_dir, &tokens)?;
-        // The new grant never inherits the previous account's identity,
-        // device session or cached responses.
+        // Retire the previous identity before the new grant becomes durable:
+        // a stale profile must never be restored next to another account.
+        delete_profile(&self.data_dir)?;
+        // Keep the grant in memory even when persisting fails: the code is
+        // already redeemed and the caller must see a usable session.
+        let saved = auth::save_tokens(&self.data_dir, &tokens);
         self.clear_account_state();
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
+        // Best effort: a leftover marker is superseded by the newer grant.
         let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
-        let _ = delete_profile(&self.data_dir);
+        saved?;
 
         let profile = self.web_api_at(token_url, api_base)?.get_current_user()?;
         save_profile(&self.data_dir, &profile)?;
@@ -608,8 +609,38 @@ fn delete_credentials(data_dir: &Path) -> Result<(), SpotifyError> {
 }
 
 /// True when a previous logout could not remove its credential files.
+///
+/// A token file newer than the marker means a later login superseded the
+/// sign-out decision; the marker is then retired instead of blocking it.
 fn logout_pending(data_dir: &Path) -> bool {
-    logout_marker_path(data_dir).exists()
+    let marker = logout_marker_path(data_dir);
+    let Ok(marker_meta) = std::fs::metadata(&marker) else {
+        return false;
+    };
+    let tokens = data_dir.join(auth::TOKENS_FILE);
+    if let (Ok(marker_time), Ok(tokens_time)) = (
+        marker_meta.modified(),
+        std::fs::metadata(&tokens).and_then(|meta| meta.modified()),
+    ) {
+        if tokens_time > marker_time {
+            let _ = std::fs::remove_file(&marker);
+            return false;
+        }
+    }
+    true
+}
+
+/// Retries the deletion behind a pending sign-out; returns whether it is
+/// still pending. A login in progress owns the PKCE file and is never deleted.
+fn retry_pending_logout(data_dir: &Path) -> bool {
+    if !logout_pending(data_dir) {
+        return false;
+    }
+    let pkce_pending = !matches!(auth::load_pending_pkce(data_dir), Ok(None));
+    if !pkce_pending && delete_credentials(data_dir).is_ok() {
+        let _ = secure_file::remove_if_exists(&logout_marker_path(data_dir));
+    }
+    logout_pending(data_dir)
 }
 
 fn logout_marker_path(data_dir: &Path) -> PathBuf {
@@ -768,6 +799,28 @@ mod tests {
         assert_eq!(client.profile(), Some(profile));
         // The pending challenge is consumed.
         assert!(client.pending_pkce().is_none());
+    }
+
+    #[test]
+    fn stale_callback_cannot_consume_a_newer_persisted_attempt() {
+        let dir = TempDir::new("client-pkce-newest");
+        let mut client = client(&dir);
+        let older = PkceChallenge::generate().unwrap();
+        let newer = PkceChallenge::generate().unwrap();
+        *client.lock(&client.pkce) = Some(older.clone());
+        auth::save_pending_pkce(dir.path(), &newer).unwrap();
+
+        let redirect = format!("spotifast://callback?code=c&state={}", older.state);
+        let err = client
+            .handle_oauth_redirect_at(
+                "http://127.0.0.1:9/api/token",
+                "http://127.0.0.1:9/v1",
+                &redirect,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SpotifyError::Auth(_)), "{err}");
+        // The newer attempt is untouched and can still complete.
+        assert_eq!(auth::take_pending_pkce(dir.path()).unwrap(), Some(newer));
     }
 
     #[test]

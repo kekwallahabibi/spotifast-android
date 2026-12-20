@@ -8,17 +8,18 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 - **R-AUTH-1 Byte-for-byte redirect validation.** Compare the base redirect URI (fragment ignored) exactly; never trim, lowercase or otherwise normalize it. A lookalike (`spotifast://callbackevil`, surrounding whitespace) is a mismatch.
 - **R-AUTH-2 Validate `state` before honoring `error`.** A spoofed error callback must not be able to burn a pending login or impersonate the real OAuth error.
-- **R-AUTH-3 Consume PKCE exactly once, atomically.** Validate the callback URI and `state` against the pending attempt *before* claiming the persisted verifier; claim it with an atomic rename and consume it even when decoding fails, so a replay can never redeem it twice and a spoofed callback cannot burn the genuine login.
+- **R-AUTH-3 Consume PKCE exactly once, atomically.** Validate the callback URI and `state` against the *newest* pending attempt (the persisted record wins over a stale local copy) before claiming it; claim with an atomic rename and consume it even when decoding fails, so a replay can never redeem it twice and an older callback cannot burn a newer login.
 - **R-AUTH-4 `invalid_grant` is terminal.** Wipe the grant (tokens, profile, username, AP session, account-scoped cache, persisted files) and return the error once. Never retry it and never loop.
 - **R-AUTH-5 Serialize token refresh.** Concurrent callers must not rotate or erase each other's tokens; one refresh at a time behind a dedicated lock, re-reading state after acquiring it.
 - **R-AUTH-6 One authoritative login predicate.** `is_logged_in()` (derived from held tokens) is the source of truth. A boolean mirror may exist for UI, but no consumer may branch on it for security or data decisions.
 - **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B. The cache retires its key namespace on clear, so a failed unlink still cannot resurrect old entries.
 - **R-AUTH-8 A cache never fails a login.** A corrupt cached profile is discarded, not propagated as a restore error; tokens and cached metadata must not end up in contradictory states.
 - **R-AUTH-9 Compare before committing a shared grant.** Several activity instances share the persisted tokens: before writing a refresh result or destroying a grant, re-check that memory and disk still hold the grant you started from; otherwise discard the result.
-- **R-AUTH-10 Identity follows the grant.** A new grant clears the previous profile, username, device session and cache; a cached profile is never paired with a different account's token.
+- **R-AUTH-10 Identity follows the grant.** A new grant clears the previous profile, username, device session and cache; a cached profile is never paired with a different account's token. Retiring the old profile is part of the grant transition: if it fails, the transition fails.
 - **R-AUTH-11 No detached work outlives the session.** Web API refreshes run blocking on the caller's path; a spawned thread holding an old token and the shared cache is forbidden.
+- **R-AUTH-12 Disk is the shared truth between instances.** Every instance re-reads the persisted grant (and cache namespace) on resume; a retired sign-out marker is superseded only by a newer grant.
 - **R-SEC-1 One-shot secrets never survive a failed claim.** If a claimed credential cannot be deleted, wipe its contents and report the exact path. Never rename it back (that can clobber a newer credential) and never leave the secret at an untracked temp location.
-- **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync` the file, rename, then `fsync` the directory so the rename itself is durable.
+- **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync` the file, rename, then `fsync` the directory so the rename itself is durable. A post-rename durability failure is reported but never hides the committed grant: callers keep the new state in memory.
 - **R-SEC-3 Redact secrets in `Debug`.** Every type carrying a token, verifier or code implements `Debug` by hand with `[REDACTED]`.
 - **R-SEC-4 Never log redirect URIs or token payloads.** They carry codes, states and credentials; log only a classification ("received spotifast://callback intent").
 - **R-SEC-5 A sign-out is a durable decision.** When credential deletion fails, record it on disk and refuse to restore the grant on the next start or resume; clear the record only after successful cleanup or a new grant.
@@ -45,3 +46,14 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 - **R-PROC-1 Findings become rules.** Every issue from any `$babysit` stage is recorded as an `R-*` rule (or closed with a reason) in the same change that fixes it.
 - **R-PROC-2 Every security fix ships its regression test.** A fix without a test that fails before and passes after is not done.
+
+## Deferred with reason
+
+Findings that are valid but out of P0 scope, tracked for P1:
+
+- Cross-activity refresh serialization and fully account-namespaced sessions: compare-before-commit plus resume reconciliation cover the practical races; a process-wide lock arrives with the P1 worker (see R-AUTH-9).
+- A profile retry button after a grant-only login: the grant stays usable and the next authenticated call refills the profile.
+- Browser-dispatch failure feedback: the platform logs it, resume resolves the pending state, and tapping the account row retries.
+- Moving OAuth and Web API calls off the event loop: needs the P1 worker thread (see R-UI-4).
+- Fsyncing every ancestor directory created by `create_dir_all`: the app data directory exists before any credential is written; the immediate parent sync covers the rename.
+- Failing closed when the cache namespace file itself cannot be rewritten (read-only cache dir): deletion of the credential files has priority and the in-memory namespace already rotates; the residual risk is a restart after a doubly failed purge.

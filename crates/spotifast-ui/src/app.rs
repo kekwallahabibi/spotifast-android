@@ -421,9 +421,9 @@ pub struct SpotifastApp {
     client_id_focused: bool,
     account_status: AccountStatus,
     settings_error: Option<String>,
-    /// Set after a logout whose credential deletion failed: the files are
-    /// still readable, so resume must not silently log the user back in.
-    session_restore_suppressed: bool,
+    /// Set after a demo/account mode change: the content lists are reloaded
+    /// when a screen that shows them is next opened.
+    content_stale: bool,
     audio: Arc<AudioEngine>,
     spotify: SpotifyClient,
     snapshot: PlaybackSnapshot,
@@ -508,7 +508,7 @@ impl SpotifastApp {
             client_id_focused: false,
             account_status,
             settings_error,
-            session_restore_suppressed: false,
+            content_stale: false,
             audio,
             spotify,
             snapshot: empty_snapshot(),
@@ -720,6 +720,17 @@ impl SpotifastApp {
             self.persist_settings();
         }
         self.screen = screen;
+        if self.content_stale
+            && matches!(
+                self.screen,
+                Screen::Home | Screen::Library | Screen::Search | Screen::PlaylistDetail(_)
+            )
+        {
+            // Deferred reload: never do content work while a non-content
+            // screen (Settings) is visible.
+            self.reload_content();
+            self.content_stale = false;
+        }
         if screen.is_tab() {
             self.history.clear();
             if screen != Screen::Search {
@@ -844,9 +855,6 @@ impl SpotifastApp {
     /// instance; the instance underneath must pick up the tokens the callback
     /// persisted instead of keeping stale logged-out state.
     pub fn on_resume(&mut self) {
-        if self.session_restore_suppressed {
-            return;
-        }
         // Disk is the shared source of truth: another activity may have
         // logged in or out while this one was stopped.
         match self.spotify.reconcile_persisted_session() {
@@ -865,8 +873,18 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             Err(err) => {
-                self.account_status =
-                    AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"));
+                if self.spotify.is_logged_in() {
+                    // The grant in memory is usable; only the disk check
+                    // failed. Report a warning, never a login error.
+                    self.account_status =
+                        AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
+                    self.settings_error =
+                        Some(format!("Could not verify the saved session: {err}"));
+                } else {
+                    self.account_status = AccountStatus::AuthError(format!(
+                        "Saved session could not be loaded: {err}"
+                    ));
+                }
                 self.dirty = true;
             }
         }
@@ -1042,9 +1060,10 @@ impl SpotifastApp {
                     self.now_playing = None;
                     self.snapshot = self.audio.snapshot();
                 }
-                // Demo and account content never share a list: reload the
-                // matching source instead of relabelling the old data.
-                self.reload_content();
+                // Demo and account content never share a list: the matching
+                // source is reloaded lazily when a content screen opens.
+                self.content_stale = true;
+                self.refilter_search();
                 self.persist_settings();
             }
             TapAction::TogglePerfHud => {
@@ -1056,17 +1075,13 @@ impl SpotifastApp {
             TapAction::AccountAction => {
                 if self.spotify.is_logged_in() {
                     match self.spotify.logout() {
-                        Ok(()) => {
-                            self.account_status = AccountStatus::LoggedOut;
-                            self.session_restore_suppressed = false;
-                        }
+                        Ok(()) => self.account_status = AccountStatus::LoggedOut,
                         Err(err) => {
-                            // The in-memory session is already gone; the
-                            // leftover files are the visible problem and must
-                            // not be reloaded on the next resume.
+                            // The in-memory session is gone; the durable
+                            // sign-out marker keeps the leftover files from
+                            // being reloaded on the next resume.
                             self.account_status =
                                 AccountStatus::AuthError(format!("Log out incomplete: {err}"));
-                            self.session_restore_suppressed = true;
                         }
                     }
                 } else if self.spotify.settings.client_id.trim().is_empty() {
@@ -1079,7 +1094,6 @@ impl SpotifastApp {
                     if let Some(err) = self.settings_error.clone() {
                         self.account_status = AccountStatus::AuthError(err);
                     } else {
-                        self.session_restore_suppressed = false;
                         match self.spotify.try_begin_oauth_url() {
                             Ok(url) => {
                                 self.account_status = AccountStatus::AuthInProgress;
@@ -2864,23 +2878,15 @@ mod tests {
         let row = find_target(&app, &TapAction::AccountAction);
         tap_rect(&mut app, row);
         assert!(!app.spotify.is_logged_in());
-        assert!(app.session_restore_suppressed);
 
         // The sign-out decision is durable: a restart does not restore it.
         assert!(dir.path().join("logout_pending.marker").exists());
         let restarted = SpotifastApp::new(dir.path());
         assert!(!restarted.spotify.is_logged_in());
 
-        // The in-memory suppression alone also holds: with the marker gone
-        // and valid credentials readable again, resume still must not log in.
-        std::fs::remove_file(dir.path().join("logout_pending.marker")).unwrap();
-        std::fs::remove_dir_all(dir.path().join("tokens.bin")).unwrap();
-        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).unwrap();
+        // Resume retries the cleanup and still does not restore the grant.
         app.on_resume();
-        assert!(
-            !app.spotify.is_logged_in(),
-            "resume must not undo a failed logout"
-        );
+        assert!(!app.spotify.is_logged_in());
     }
 
     #[test]
