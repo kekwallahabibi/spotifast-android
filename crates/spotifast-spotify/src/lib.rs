@@ -43,6 +43,19 @@ pub enum SpotifyError {
     Crypto(CryptoError),
     /// Authentication was rejected or is missing.
     Auth(String),
+    /// The refresh token is no longer valid (expired, revoked or reused).
+    ///
+    /// The stored grant is dead: discard the credentials and run a fresh
+    /// login. Never retry it.
+    InvalidGrant(String),
+    /// The Web API asked us to slow down (`429`).
+    RateLimited {
+        /// Value of the `Retry-After` header in seconds, when present.
+        retry_after_secs: Option<u64>,
+        /// True when the body reported `QUOTA_EXCEEDED`: the call rate itself
+        /// must be redesigned, retrying harder cannot help.
+        quota_exceeded: bool,
+    },
     /// The Web API answered with a non-success status.
     Api {
         /// HTTP status code.
@@ -61,6 +74,22 @@ impl fmt::Display for SpotifyError {
             Self::Codec(err) => write!(f, "codec error: {err}"),
             Self::Crypto(err) => write!(f, "crypto error: {err}"),
             Self::Auth(msg) => write!(f, "authentication error: {msg}"),
+            Self::InvalidGrant(msg) => {
+                write!(f, "authorization grant is no longer valid: {msg}")
+            }
+            Self::RateLimited {
+                retry_after_secs,
+                quota_exceeded,
+            } => {
+                write!(f, "spotify rate limit hit")?;
+                if let Some(secs) = retry_after_secs {
+                    write!(f, ", retry after {secs} s")?;
+                }
+                if *quota_exceeded {
+                    write!(f, " (quota exceeded: reduce the call rate)")?;
+                }
+                Ok(())
+            }
             Self::Api { status, message } => {
                 write!(f, "spotify api error (status {status}): {message}")
             }

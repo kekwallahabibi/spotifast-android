@@ -4,13 +4,15 @@
 //! optional Access Point session, and falls back to bundled demo content so
 //! the app is fully usable offline.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use spotifast_net::http::HttpClient;
 use spotifast_store::cache::TieredCache;
 use spotifast_store::demo_data::{build_demo_home, build_demo_playlists};
-use spotifast_store::model::{AppSettings, HomeFeed, Playlist};
+use spotifast_store::model::{AppSettings, HomeFeed, Playlist, TlvCodec, UserProfile};
+use spotifast_store::secure_file::{self, SettingsStore};
+use spotifast_store::StoreError;
 
 use crate::ap::{self, ApEndpoint, ApSession, ApWelcome};
 use crate::auth::{
@@ -23,19 +25,24 @@ use crate::SpotifyError;
 
 const HOME_FEED_CACHE_KEY: &str = "spotify:home_feed";
 const HOME_FEED_TTL_SECS: u64 = 300;
+/// File name of the cached [`UserProfile`] inside the data directory.
+const PROFILE_FILE: &str = "profile.bin";
 
 /// Unified Spotify client: instant cached reads, background refresh, live
 /// search and audio source resolution.
 pub struct SpotifyClient {
     /// Two-tier cache shared by the Web API, CDN and offline content.
     pub cache: Arc<TieredCache>,
-    /// User settings (client id, quality, demo mode, ...).
+    /// User settings (client id, demo mode, ...).
     pub settings: AppSettings,
-    /// Whether OAuth tokens are currently held.
+    /// UI mirror of the login state. It cannot be updated by `&self` methods,
+    /// so [`SpotifyClient::is_logged_in`] is the authoritative check.
     pub logged_in: bool,
+    data_dir: PathBuf,
     http: HttpClient,
     tokens: Mutex<Option<AuthTokens>>,
     pkce: Mutex<Option<PkceChallenge>>,
+    profile: Mutex<Option<UserProfile>>,
     access_points: Mutex<Vec<ApEndpoint>>,
     ap_session: Mutex<Option<ApSession>>,
     username: Mutex<Option<String>>,
@@ -43,17 +50,26 @@ pub struct SpotifyClient {
 }
 
 impl SpotifyClient {
-    /// Creates the client with a tiered cache rooted at `cache_dir`.
-    pub fn new(cache_dir: PathBuf, settings: AppSettings) -> Self {
+    /// Creates the client with its evictable cache under `<data_dir>/cache`.
+    ///
+    /// Credentials and settings live directly in `data_dir`, never inside the
+    /// L2 cache, so cache eviction cannot destroy a login.
+    pub fn new(data_dir: PathBuf, settings: AppSettings) -> Self {
         let l2_bytes = u64::from(settings.disk_cache_mb.max(8)) * 1024 * 1024;
-        let cache = Arc::new(TieredCache::new(cache_dir, 16 * 1024 * 1024, l2_bytes));
+        let cache = Arc::new(TieredCache::new(
+            data_dir.join("cache"),
+            16 * 1024 * 1024,
+            l2_bytes,
+        ));
         Self {
             cache,
             settings,
             logged_in: false,
+            data_dir,
             http: HttpClient::new(),
             tokens: Mutex::new(None),
             pkce: Mutex::new(None),
+            profile: Mutex::new(None),
             access_points: Mutex::new(Vec::new()),
             ap_session: Mutex::new(None),
             username: Mutex::new(None),
@@ -106,23 +122,19 @@ impl SpotifyClient {
         self.cache.stats().hit_pct()
     }
 
-    /// Starts the OAuth PKCE flow and returns the browser URL.
-    ///
-    /// The generated challenge is remembered so [`SpotifyClient::complete_login`]
-    /// can redeem the returned code.
-    pub fn begin_oauth_url(&self) -> String {
-        let config = self.oauth_config();
-        match PkceChallenge::generate() {
-            Ok(pkce) => {
-                let url = authorize_url(&config, &pkce);
-                *self.lock(&self.pkce) = Some(pkce);
-                url
-            }
-            Err(_) => format!(
-                "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri={}",
-                config.client_id, config.redirect_uri
-            ),
+    /// Starts the OAuth PKCE flow, persisting the verifier so an in-flight
+    /// login survives a process restart.
+    pub fn try_begin_oauth_url(&self) -> Result<String, SpotifyError> {
+        if self.settings.client_id.trim().is_empty() {
+            return Err(SpotifyError::Auth(
+                "Spotify client id is not configured".into(),
+            ));
         }
+        let pkce = PkceChallenge::generate()?;
+        auth::save_pending_pkce(&self.data_dir, &pkce)?;
+        let url = authorize_url(&self.oauth_config(), &pkce);
+        *self.lock(&self.pkce) = Some(pkce);
+        Ok(url)
     }
 
     /// OAuth configuration derived from the current settings.
@@ -147,39 +159,98 @@ impl SpotifyClient {
         self.lock(&self.tokens).clone()
     }
 
-    /// Restores previously persisted tokens.
+    /// True iff OAuth tokens are currently held: the authoritative check.
+    pub fn is_logged_in(&self) -> bool {
+        self.lock(&self.tokens).is_some()
+    }
+
+    /// Cached profile of the signed-in account, if known.
+    pub fn profile(&self) -> Option<UserProfile> {
+        self.lock(&self.profile).clone()
+    }
+
+    /// Restores a persisted login (tokens plus cached profile) from disk.
+    ///
+    /// Returns whether tokens were found; a missing file is not an error.
+    pub fn restore_persisted_session(&mut self) -> Result<bool, SpotifyError> {
+        let Some(tokens) = auth::load_tokens(&self.data_dir)? else {
+            return Ok(false);
+        };
+        *self.lock(&self.tokens) = Some(tokens);
+        self.logged_in = true;
+        if let Some(profile) = load_profile(&self.data_dir)? {
+            self.set_username(&profile.id);
+            *self.lock(&self.profile) = Some(profile);
+        }
+        Ok(true)
+    }
+
+    /// Injects tokens into the in-memory session without touching disk.
     pub fn restore_tokens(&mut self, tokens: AuthTokens) {
         self.logged_in = true;
         *self.lock(&self.tokens) = Some(tokens);
     }
 
-    /// Drops tokens and the AP session.
-    pub fn logout(&mut self) {
+    /// Drops the session, the cached data and every persisted credential.
+    ///
+    /// In-memory state is cleared first; a failure to delete the persisted
+    /// credential files is returned so the caller can surface it instead of
+    /// silently leaving stale secrets on disk.
+    pub fn logout(&mut self) -> Result<(), SpotifyError> {
         self.logged_in = false;
         *self.lock(&self.tokens) = None;
+        *self.lock(&self.pkce) = None;
+        *self.lock(&self.profile) = None;
+        *self.lock(&self.username) = None;
         *self.lock(&self.ap_session) = None;
+        // Cached responses belong to the account that just logged out.
+        self.cache.clear();
+        delete_credentials(&self.data_dir)
     }
 
-    /// Completes the PKCE flow against the production token endpoint.
-    pub fn complete_login(&mut self, code: &str) -> Result<AuthTokens, SpotifyError> {
-        self.complete_login_at(auth::SPOTIFY_TOKEN_URL, code)
+    /// Handles the OAuth redirect end to end against the production endpoints.
+    pub fn handle_oauth_redirect(&mut self, uri: &str) -> Result<UserProfile, SpotifyError> {
+        self.handle_oauth_redirect_at(
+            auth::SPOTIFY_TOKEN_URL,
+            crate::web_api::SPOTIFY_API_BASE,
+            uri,
+        )
     }
 
-    /// [`SpotifyClient::complete_login`] against an explicit token endpoint.
-    pub fn complete_login_at(
+    /// [`SpotifyClient::handle_oauth_redirect`] against explicit endpoints.
+    ///
+    /// Consumes the one-shot PKCE verifier, verifies the redirect URI and
+    /// state, exchanges the code, persists the tokens (`0o600`), fetches
+    /// `/v1/me` and caches the profile. When the profile fetch fails the
+    /// tokens stay saved so the caller can retry without a new code.
+    pub fn handle_oauth_redirect_at(
         &mut self,
         token_url: &str,
-        code: &str,
-    ) -> Result<AuthTokens, SpotifyError> {
+        api_base: &str,
+        uri: &str,
+    ) -> Result<UserProfile, SpotifyError> {
+        // The verifier is one-shot: the persisted copy is consumed before the
+        // redirect is inspected, so a replay can never redeem it twice.
+        let persisted = auth::take_pending_pkce(&self.data_dir)?;
         let pkce = self
             .lock(&self.pkce)
             .take()
+            .or(persisted)
             .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
+
         let config = self.oauth_config();
-        let tokens = auth::exchange_code_at(&self.http, token_url, &config, code, &pkce.verifier)?;
+        let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &pkce.state)?;
+
+        let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
+        auth::save_tokens(&self.data_dir, &tokens)?;
+        *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
-        *self.lock(&self.tokens) = Some(tokens.clone());
-        Ok(tokens)
+
+        let profile = self.web_api_at(token_url, api_base)?.get_current_user()?;
+        save_profile(&self.data_dir, &profile)?;
+        self.set_username(&profile.id);
+        *self.lock(&self.profile) = Some(profile.clone());
+        Ok(profile)
     }
 
     /// Refreshes the access token if it is expired. Returns whether it did.
@@ -188,6 +259,10 @@ impl SpotifyClient {
     }
 
     /// [`SpotifyClient::refresh_if_needed`] against an explicit endpoint.
+    ///
+    /// Rotated tokens are persisted immediately. `InvalidGrant` means the
+    /// refresh token is dead: the session and every credential are discarded
+    /// and the error is returned once, never retried.
     pub fn refresh_if_needed_at(&self, token_url: &str) -> Result<bool, SpotifyError> {
         let current = self.lock(&self.tokens).clone();
         let Some(tokens) = current else {
@@ -200,23 +275,61 @@ impl SpotifyClient {
             return Ok(false);
         };
         let config = self.oauth_config();
-        let refreshed = auth::refresh_token_at(&self.http, token_url, &config, &refresh)?;
-        *self.lock(&self.tokens) = Some(refreshed);
-        Ok(true)
+        match auth::refresh_token_at(&self.http, token_url, &config, &refresh) {
+            Ok(refreshed) => {
+                auth::save_tokens(&self.data_dir, &refreshed)?;
+                *self.lock(&self.tokens) = Some(refreshed);
+                Ok(true)
+            }
+            Err(SpotifyError::InvalidGrant(message)) => {
+                *self.lock(&self.tokens) = None;
+                *self.lock(&self.profile) = None;
+                // `logged_in` is a `&mut self` mirror and cannot be updated
+                // here; `is_logged_in()` already reports false.
+                let cleanup = delete_credentials(&self.data_dir);
+                Err(match cleanup {
+                    Ok(()) => SpotifyError::InvalidGrant(message),
+                    Err(err) => SpotifyError::InvalidGrant(format!(
+                        "{message} (credential cleanup failed: {err})"
+                    )),
+                })
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Web API client using the current bearer token.
     pub fn web_api(&self) -> Result<SpotifyWebApi, SpotifyError> {
+        self.refresh_if_needed()?;
+        self.web_api_with_base(crate::web_api::SPOTIFY_API_BASE)
+    }
+
+    /// [`SpotifyClient::web_api`] against explicit token and API endpoints.
+    pub fn web_api_at(
+        &self,
+        token_url: &str,
+        api_base: &str,
+    ) -> Result<SpotifyWebApi, SpotifyError> {
+        self.refresh_if_needed_at(token_url)?;
+        self.web_api_with_base(api_base)
+    }
+
+    /// Builds the API client from the current token without refreshing.
+    fn web_api_with_base(&self, api_base: &str) -> Result<SpotifyWebApi, SpotifyError> {
         let token = self
             .lock(&self.tokens)
             .as_ref()
             .map(|tokens| tokens.access_token.clone())
             .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
-        Ok(SpotifyWebApi::new(
-            self.http.clone(),
-            Arc::clone(&self.cache),
-            token,
-        ))
+        Ok(
+            SpotifyWebApi::new(self.http.clone(), Arc::clone(&self.cache), token)
+                .with_base_url(api_base),
+        )
+    }
+
+    /// Persists the current settings to `<data_dir>/settings.bin`.
+    pub fn save_settings(&self) -> Result<(), StoreError> {
+        SettingsStore::save(&self.data_dir, &self.settings)
     }
 
     /// Live search through the Web API.
@@ -313,6 +426,37 @@ impl SpotifyClient {
     }
 }
 
+fn profile_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PROFILE_FILE)
+}
+
+fn save_profile(data_dir: &Path, profile: &UserProfile) -> Result<(), SpotifyError> {
+    secure_file::write_atomic_private(&profile_path(data_dir), &profile.to_bytes())?;
+    Ok(())
+}
+
+fn load_profile(data_dir: &Path) -> Result<Option<UserProfile>, SpotifyError> {
+    let Some(bytes) = secure_file::read_optional(&profile_path(data_dir))? else {
+        return Ok(None);
+    };
+    Ok(Some(UserProfile::from_bytes(&bytes)?))
+}
+
+fn delete_profile(data_dir: &Path) -> Result<(), SpotifyError> {
+    secure_file::remove_if_exists(&profile_path(data_dir))?;
+    Ok(())
+}
+
+/// Removes every persisted credential: tokens, pending PKCE and profile.
+fn delete_credentials(data_dir: &Path) -> Result<(), SpotifyError> {
+    let tokens = auth::delete_tokens(data_dir);
+    let pkce = secure_file::remove_if_exists(&data_dir.join(auth::PKCE_FILE));
+    let profile = delete_profile(data_dir);
+    tokens?;
+    pkce?;
+    profile
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,7 +511,7 @@ mod tests {
         let hit_pct = client.cache_hit_pct();
         assert!((0.0..=100.0).contains(&hit_pct));
 
-        let url = client.begin_oauth_url();
+        let url = client.try_begin_oauth_url().expect("configured client id");
         assert!(url.starts_with("https://accounts.spotify.com/authorize?"));
         assert!(url.contains("client_id=my-client-id"));
         assert!(url.contains("code_challenge_method=S256"));
@@ -387,31 +531,67 @@ mod tests {
     }
 
     #[test]
-    fn complete_login_at_stores_tokens() {
+    fn handle_oauth_redirect_at_stores_tokens_and_profile() {
+        use crate::test_support::TestHttpServer;
+
+        let server = TestHttpServer::spawn(|head| {
+            let request_line = head.lines().next().unwrap_or("");
+            if request_line.starts_with("POST /api/token") {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"access_token":"AT","token_type":"Bearer","expires_in":3600,"refresh_token":"RT"}"#
+                        .to_vec(),
+                )
+            } else if request_line.starts_with("GET /v1/me") {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"id":"user-1","display_name":"User One"}"#.to_vec(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+
         let dir = TempDir::new("client-login");
-        let mut client = client(&dir);
-        let _url = client.begin_oauth_url();
-        let (token_url, server) = spawn_token_server(
-            r#"{"access_token":"AT","token_type":"Bearer","expires_in":3600,"refresh_token":"RT","scope":"streaming"}"#,
-        );
-        let tokens = client.complete_login_at(&token_url, "auth-code").unwrap();
-        assert_eq!(tokens.access_token, "AT");
+        let settings = AppSettings {
+            client_id: "client-1".into(),
+            ..AppSettings::default()
+        };
+        let mut client = SpotifyClient::new(dir.path().to_path_buf(), settings);
+        let _url = client.try_begin_oauth_url().expect("configured client id");
+        let state = client.pending_pkce().expect("pending pkce").state;
+        let redirect = format!("spotifast://callback?code=auth-code&state={state}");
+        let profile = client
+            .handle_oauth_redirect_at(&server.url("/api/token"), &server.url("/v1"), &redirect)
+            .expect("redirect handled");
+        assert_eq!(profile.id, "user-1");
         assert!(client.logged_in);
+        assert!(client.is_logged_in());
         assert_eq!(
             client.tokens().unwrap().refresh_token.as_deref(),
             Some("RT")
         );
+        // Tokens and profile are persisted for the next app start.
+        assert!(auth::load_tokens(dir.path()).unwrap().is_some());
+        assert_eq!(client.profile(), Some(profile));
         // The pending challenge is consumed.
         assert!(client.pending_pkce().is_none());
-        server.join().unwrap();
     }
 
     #[test]
-    fn complete_login_requires_pending_challenge() {
+    fn handle_oauth_redirect_requires_pending_challenge() {
         let dir = TempDir::new("client-login-missing");
         let mut client = client(&dir);
-        let err = client.complete_login("code").unwrap_err();
-        assert!(matches!(err, SpotifyError::Auth(_)));
+        let err = client
+            .handle_oauth_redirect_at(
+                "http://127.0.0.1:9/api/token",
+                "http://127.0.0.1:9/v1",
+                "spotifast://callback?code=code&state=state",
+            )
+            .unwrap_err();
+        assert!(matches!(err, SpotifyError::Auth(_)), "{err}");
     }
 
     #[test]
@@ -432,6 +612,79 @@ mod tests {
         // Not expired any more -> no second refresh.
         assert!(!client.refresh_if_needed_at(&token_url).unwrap());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn account_switch_reads_me_from_network_and_logout_clears_cache() {
+        use crate::test_support::TestHttpServer;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let me_calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&me_calls);
+        let server = TestHttpServer::spawn(move |head| {
+            if head.lines().next().unwrap_or("").starts_with("GET /v1/me") {
+                match counter.fetch_add(1, Ordering::Relaxed) {
+                    0 => (
+                        200,
+                        Vec::new(),
+                        br#"{"id":"user-a","display_name":"User A"}"#.to_vec(),
+                    ),
+                    _ => (
+                        200,
+                        Vec::new(),
+                        br#"{"id":"user-b","display_name":"User B"}"#.to_vec(),
+                    ),
+                }
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+
+        let dir = TempDir::new("client-account-switch");
+        let mut client = SpotifyClient::new(dir.path().to_path_buf(), AppSettings::default());
+        let api_base = server.url("/v1");
+        let token_url = server.url("/api/token");
+        let tokens = |access: &str| AuthTokens {
+            access_token: access.into(),
+            refresh_token: None,
+            expires_at_unix: 4_000_000_000,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+
+        client.restore_tokens(tokens("AT-A"));
+        auth::save_tokens(dir.path(), &tokens("AT-A")).unwrap();
+        let api = client.web_api_at(&token_url, &api_base).unwrap();
+        assert_eq!(api.get_current_user().unwrap().id, "user-a");
+
+        // A cached /me body from account A must never be served for B.
+        client.cache.insert(
+            "webapi:fresh:/me".into(),
+            br#"{"id":"user-a","display_name":"User A"}"#.to_vec(),
+            3600,
+        );
+
+        client.logout().expect("logout deletes credentials");
+        assert!(!client.is_logged_in());
+        assert!(client.profile().is_none());
+        assert_eq!(
+            client.cache.get("webapi:fresh:/me"),
+            None,
+            "logout must clear cached account data"
+        );
+        assert!(!dir.path().join("tokens.bin").exists());
+
+        // A failed credential deletion is surfaced, never swallowed.
+        std::fs::create_dir_all(dir.path().join("tokens.bin")).unwrap();
+        assert!(client.logout().is_err());
+        std::fs::remove_dir_all(dir.path().join("tokens.bin")).unwrap();
+
+        client.restore_tokens(tokens("AT-B"));
+        let api = client.web_api_at(&token_url, &api_base).unwrap();
+        let profile = api.get_current_user().unwrap();
+        assert_eq!(profile.id, "user-b");
+        assert_eq!(profile.display_name, "User B");
+        assert_eq!(me_calls.load(Ordering::Relaxed), 2, "both reads hit /me");
     }
 
     #[test]
@@ -464,5 +717,136 @@ mod tests {
         *client.lock(&client.access_points) = vec![ApEndpoint::new("127.0.0.1", port)];
         let err = client.connect_ap().unwrap_err();
         assert!(matches!(err, SpotifyError::Net(_)));
+    }
+
+    #[test]
+    fn oauth_redirect_round_trip_survives_restart_and_refresh() {
+        use crate::test_support::TestHttpServer;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // One loopback server: token endpoint (exchange, refresh, dead grant)
+        // and `/v1/me`.
+        let token_calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&token_calls);
+        let server = TestHttpServer::spawn(move |head| {
+            let request_line = head.lines().next().unwrap_or("");
+            if request_line.starts_with("POST /api/token") {
+                match counter.fetch_add(1, Ordering::Relaxed) {
+                    0 => (
+                        200,
+                        Vec::new(),
+                        br#"{"access_token":"AT1","token_type":"Bearer","expires_in":3600,"refresh_token":"RT1"}"#
+                            .to_vec(),
+                    ),
+                    1 => (
+                        200,
+                        Vec::new(),
+                        br#"{"access_token":"AT2","token_type":"Bearer","expires_in":3600}"#
+                            .to_vec(),
+                    ),
+                    _ => (
+                        400,
+                        Vec::new(),
+                        br#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#
+                            .to_vec(),
+                    ),
+                }
+            } else if request_line.starts_with("GET /v1/me") {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"id":"user-1","display_name":"User One","email":null}"#.to_vec(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+
+        let dir = TempDir::new("client-oauth-e2e");
+        let data_dir = dir.path().to_path_buf();
+        SettingsStore::save(
+            &data_dir,
+            &AppSettings {
+                client_id: "client-1".into(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        let token_url = server.url("/api/token");
+        let api_base = server.url("/v1");
+
+        // 1. Begin the flow; the verifier goes to disk and memory.
+        let first = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        assert!(first.try_begin_oauth_url().unwrap().contains("state="));
+        let state = first.pending_pkce().unwrap().state;
+        assert!(data_dir.join("pkce_pending.bin").exists());
+
+        // 2. Process restart: a fresh client on the same data dir finishes the
+        //    redirect using the persisted verifier.
+        let mut second = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        let redirect = format!("spotifast://callback?code=the-code&state={state}");
+        let profile = second
+            .handle_oauth_redirect_at(&token_url, &api_base, &redirect)
+            .expect("redirect handled");
+        assert_eq!(profile.id, "user-1");
+        assert_eq!(profile.display_name, "User One");
+        assert!(second.logged_in);
+        assert!(second.is_logged_in());
+        assert_eq!(second.profile(), Some(profile));
+        assert!(!data_dir.join("pkce_pending.bin").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in ["tokens.bin", "profile.bin"] {
+                let mode = std::fs::metadata(data_dir.join(file))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{file} must be owner-only");
+            }
+        }
+
+        // 3. Replaying the same redirect fails: the verifier is consumed once.
+        assert!(second
+            .handle_oauth_redirect_at(&token_url, &api_base, &redirect)
+            .is_err());
+        assert_eq!(token_calls.load(Ordering::Relaxed), 1);
+
+        // 4. Another restart restores the session from disk.
+        let mut third = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        assert!(third.restore_persisted_session().unwrap());
+        assert!(third.is_logged_in());
+        assert_eq!(third.profile().unwrap().display_name, "User One");
+
+        // 5. Expired access token -> refresh rotates tokens.bin.
+        third.restore_tokens(AuthTokens {
+            access_token: "AT1".into(),
+            refresh_token: Some("RT1".into()),
+            expires_at_unix: 1,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        });
+        assert!(third.refresh_if_needed_at(&token_url).unwrap());
+        assert_eq!(
+            auth::load_tokens(&data_dir).unwrap().unwrap().access_token,
+            "AT2"
+        );
+
+        // 6. Dead refresh token -> InvalidGrant once, credentials discarded.
+        third.restore_tokens(AuthTokens {
+            access_token: "AT2".into(),
+            refresh_token: Some("RT1".into()),
+            expires_at_unix: 1,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        });
+        let err = third.refresh_if_needed_at(&token_url).unwrap_err();
+        assert!(matches!(err, SpotifyError::InvalidGrant(_)), "{err}");
+        assert!(third.tokens().is_none());
+        assert!(!third.is_logged_in());
+        assert!(third.profile().is_none());
+        assert!(!data_dir.join("tokens.bin").exists());
+        assert!(!data_dir.join("profile.bin").exists());
     }
 }
