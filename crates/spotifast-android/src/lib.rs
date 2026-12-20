@@ -386,8 +386,6 @@ mod platform {
                 shared: Arc::clone(&shared),
                 input_queue: std::ptr::null_mut(),
             });
-            let state_ptr: *mut AppState = &mut *state;
-            (*act).instance = state_ptr as *mut c_void;
 
             let args = EventArgs {
                 act: act as usize,
@@ -406,6 +404,11 @@ mod platform {
                 Ok(handle) => state.thread = Some(handle),
                 Err(e) => log_error(&format!("failed to spawn event thread: {e}")),
             }
+            // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
+            // lifecycle callbacks cannot run until `on_create` returns, and
+            // `cb_on_destroy` nulls `(*act).instance` and reclaims the box via
+            // `Box::from_raw` exactly once.
+            (*act).instance = Box::into_raw(state).cast::<c_void>();
             log_info("ANativeActivity_onCreate complete");
         }
     }
@@ -474,11 +477,22 @@ mod platform {
     }
 
     unsafe extern "C" fn cb_on_destroy(act: *mut ANativeActivity) {
-        // SAFETY: act is framework-provided with our instance attached.
+        // SAFETY: act is framework-provided; instance is the Box::into_raw
+        // allocation from on_create, reclaimed exactly once below.
         unsafe {
-            let Some(state) = state_from(act) else {
+            if act.is_null() {
                 return;
-            };
+            }
+            let raw = (*act).instance as *mut AppState;
+            if raw.is_null() {
+                return;
+            }
+            // Null the FFI slot first: no later callback may observe the
+            // allocation we are about to reclaim.
+            (*act).instance = std::ptr::null_mut();
+            // SAFETY: raw came from Box::into_raw in on_create and the slot
+            // is nulled above, so this is the single reclaim.
+            let mut state = Box::from_raw(raw);
             state.send(Command::Destroy);
             if let Some(handle) = state.thread.take() {
                 let _ = handle.join();
@@ -487,19 +501,14 @@ mod platform {
             if !env.is_null() {
                 jni_helpers::delete_global_ref(env, state.activity_global);
             }
-            // Event thread has exited: now it is safe to close the pipe and
-            // reclaim the leaked AppState box exactly once.
+            // Event thread has exited: now it is safe to close the pipe.
             if state.wake_read >= 0 {
                 close(state.wake_read);
             }
             if state.wake_write >= 0 {
                 close(state.wake_write);
             }
-            let raw = (*act).instance as *mut AppState;
-            (*act).instance = std::ptr::null_mut();
-            if !raw.is_null() {
-                drop(Box::from_raw(raw));
-            }
+            drop(state);
             log_info("onDestroy complete");
         }
     }
@@ -1046,12 +1055,13 @@ mod platform {
             }
             sink.close();
             release_shared_window(&shared);
-            if !looper.is_null() {
-                if wake_read >= 0 {
-                    ALooper_removeFd(looper, wake_read);
-                }
-                ALooper_release(looper);
+            if !looper.is_null() && wake_read >= 0 {
+                ALooper_removeFd(looper, wake_read);
             }
+            // The looper from ALooper_prepare is owned by this thread and
+            // released by its thread-locals at exit; ALooper_release without
+            // a matching ALooper_acquire would over-release it (decStrong
+            // aborts at thread exit).
             log_info("event thread exited");
         }
     }
