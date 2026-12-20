@@ -319,6 +319,24 @@ impl DataWorker {
     }
 }
 
+#[cfg(test)]
+impl DataWorker {
+    /// Worker whose thread is gone: both channel ends are closed.
+    pub(crate) fn disconnected_for_tests() -> Self {
+        let (requests, request_rx) = mpsc::channel();
+        drop(request_rx);
+        let (result_tx, results) = mpsc::channel();
+        drop(result_tx);
+        Self {
+            requests,
+            results,
+            handle: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            session_gen: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
+
 impl Drop for DataWorker {
     fn drop(&mut self) {
         // Publish the shutdown before queueing it: pending requests ahead of

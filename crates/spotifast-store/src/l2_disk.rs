@@ -250,6 +250,8 @@ impl L2DiskCache {
         let mut state = self.lock();
         state.clock += 1;
         let stamp = state.clock;
+        // A fresh valid entry replaces any earlier unpurgeable one.
+        state.blocked.remove(&path);
         if let Some(old) = state.entries.insert(
             path,
             EntryMeta {
@@ -322,6 +324,7 @@ impl L2DiskCache {
             };
             if let Some(meta) = state.entries.remove(&path) {
                 if purged {
+                    state.blocked.remove(&path);
                     state.used_bytes = state.used_bytes.saturating_sub(meta.size);
                 } else {
                     // Unpurgeable: keep it indexed so the accounting stays

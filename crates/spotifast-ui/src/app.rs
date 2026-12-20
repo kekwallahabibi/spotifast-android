@@ -979,6 +979,7 @@ impl SpotifastApp {
                 {
                     // The worker is gone: never leave the UI waiting forever.
                     self.login_in_flight = false;
+                    self.pending_login_state = None;
                     self.account_status = AccountStatus::AuthError(
                         "Login could not be completed. Try again.".to_string(),
                     );
@@ -1563,6 +1564,9 @@ impl SpotifastApp {
             true
         } else {
             self.live_status = Some("Live data unavailable".to_string());
+            // A notice is new UI content: render it even when nothing else
+            // changed (a debounced search fails inside the frame tick).
+            self.dirty = true;
             false
         }
     }
@@ -1723,7 +1727,7 @@ impl SpotifastApp {
         }
         self.search_requested = query.clone();
         if !self.request_work(WorkKind::Search(query)) {
-            // Allow Enter to retry once the worker reports it is back.
+            // Clear it so the next Enter or edit resends the query.
             self.search_requested.clear();
         }
     }
@@ -5570,6 +5574,44 @@ mod tests {
         pump_until(&mut app, "rate limit", |app| app.pending_likes.is_empty());
         assert!(app.live_liked_tracks[0].liked, "429 reverts the flip");
         assert_eq!(app.live_status.as_deref(), Some("Rate limited. Wait 1s"));
+    }
+
+    #[test]
+    fn a_dead_worker_reverts_like_and_resolves_login_without_hanging() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.worker = DataWorker::disconnected_for_tests();
+        app.spotify
+            .update_settings(|settings| settings.demo_mode = false);
+
+        // A like that cannot be dispatched is reverted, not left pending.
+        let track = app.liked_tracks[0].clone();
+        app.live_liked_tracks = vec![track.clone()];
+        let _ = app.perform_action(
+            TapAction::LiveLike(LiveSource::LibraryLiked, 0),
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            0.0,
+        );
+        assert!(app.pending_likes.is_empty());
+        assert_eq!(app.live_liked_tracks[0].liked, track.liked);
+        assert_eq!(app.live_status.as_deref(), Some("Live data unavailable"));
+
+        // Artwork that cannot be requested is not left in flight forever.
+        let url = "https://img.example/x.jpg";
+        app.artwork_for(Some(url), Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        assert!(!app.textures.in_flight.contains(url));
+        assert!(app.textures.failed.contains(url));
+
+        // A deep link with no worker resolves the login as an error.
+        app.account_status = AccountStatus::AuthInProgress;
+        app.login_in_flight = true;
+        app.pending_login_state = Some("state".to_string());
+        let _ = app.handle_input(InputEvent::DeepLink(
+            "spotifast://callback?code=c&state=state".to_string(),
+        ));
+        assert!(!app.login_in_flight);
+        assert!(app.pending_login_state.is_none());
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
     }
 
     #[test]
