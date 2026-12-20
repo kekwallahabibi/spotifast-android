@@ -689,8 +689,12 @@ struct RemoteControlState {
     state_in_flight: bool,
     /// A device-list request is queued or running.
     devices_in_flight: bool,
-    /// Cooldown armed by a `429`: polling pauses until then.
-    rate_limited_until: Option<Instant>,
+    /// Cooldown armed by a `429`: poll start and full wait, kept apart so an
+    /// oversized `Retry-After` can never overflow `Instant`.
+    rate_limit: Option<(Instant, Duration)>,
+    /// A permission error stopped polling: retrying cannot succeed until a
+    /// new grant arrives.
+    poll_blocked: bool,
     /// True once the device list arrived (distinguishes loading from empty).
     devices_loaded: bool,
     /// The last device-list load failed: the list is empty for a reason.
@@ -701,6 +705,27 @@ struct RemoteControlState {
     /// The notice this screen put in `live_status`, so a recovered poll can
     /// clear it without touching unrelated feedback.
     owned_notice: Option<String>,
+    /// Controls shown before the latest optimistic change, restored if the
+    /// command is rejected.
+    revert: Option<RemoteControls>,
+}
+
+/// Displayed control values captured before an optimistic change.
+#[derive(Clone, Copy, Debug)]
+struct RemoteControls {
+    shuffle: bool,
+    repeat: RepeatMode,
+    volume_percent: u8,
+    progress_base_ms: u32,
+    progress_at: Option<Instant>,
+}
+
+impl RemoteControlState {
+    /// Whether a `429` cooldown is still running, without overflow.
+    fn rate_limited(&self, now: Instant) -> bool {
+        self.rate_limit
+            .is_some_and(|(start, wait)| now.saturating_duration_since(start) < wait)
+    }
 }
 
 impl Default for RemoteControlState {
@@ -716,11 +741,13 @@ impl Default for RemoteControlState {
             last_poll: None,
             state_in_flight: false,
             devices_in_flight: false,
-            rate_limited_until: None,
+            rate_limit: None,
+            poll_blocked: false,
             devices_loaded: false,
             devices_error: false,
             reload_pending: false,
             owned_notice: None,
+            revert: None,
         }
     }
 }
@@ -1686,8 +1713,12 @@ impl SpotifastApp {
                 command, result, ..
             } => match result {
                 Ok(()) => {
-                    // The command landed: the displayed state is reloaded.
+                    // The command landed: the displayed state is reloaded and
+                    // the optimistic value is now confirmed.
                     self.live_status = None;
+                    if let Some(state) = self.remote_mut() {
+                        state.revert = None;
+                    }
                     self.refresh_after_remote_command(command);
                     true
                 }
@@ -2171,7 +2202,8 @@ impl SpotifastApp {
                 return;
             };
             !state.state_in_flight
-                && !state.rate_limited_until.is_some_and(|until| now < until)
+                && !state.poll_blocked
+                && !state.rate_limited(now)
                 && !state
                     .last_poll
                     .is_some_and(|last| now.duration_since(last) < REMOTE_POLL_INTERVAL)
@@ -2236,29 +2268,41 @@ impl SpotifastApp {
         }
     }
 
-    /// Restores the last confirmed device values after a rejected command.
+    /// Remembers the shown controls before an optimistic change.
     ///
-    /// Shuffle, repeat, volume and seek are drawn optimistically; reverting
-    /// to the last `GET /me/player` answer keeps all four consistent without
-    /// tracking one undo record per control.
+    /// The earliest record wins: a burst of taps on one control reverts to
+    /// the values displayed before the burst, not to an intermediate one.
+    fn remember_remote_controls(&mut self) {
+        let current = self.remote().map(|state| RemoteControls {
+            shuffle: state.shuffle,
+            repeat: state.repeat,
+            volume_percent: state.volume_percent,
+            progress_base_ms: state.progress_base_ms,
+            progress_at: state.progress_at,
+        });
+        if let (Some(current), Some(state)) = (current, self.remote_mut()) {
+            if state.revert.is_none() {
+                state.revert = Some(current);
+            }
+        }
+    }
+
+    /// Restores the controls shown before a rejected command.
+    ///
+    /// Works without a playback snapshot, and restores the seek position
+    /// together with its observation time so the interpolation stays honest.
     fn reconcile_remote_controls(&mut self) {
         let Some(state) = self.remote_mut() else {
             return;
         };
-        let Some(playback) = &state.playback else {
+        let Some(revert) = state.revert.take() else {
             return;
         };
-        state.shuffle = playback.shuffle;
-        state.repeat = playback.repeat;
-        if let Some(volume) = playback
-            .device
-            .as_ref()
-            .and_then(|device| device.volume_percent)
-        {
-            state.volume_percent = volume;
-        }
-        state.progress_base_ms = playback.progress_ms;
-        state.progress_at = Some(Instant::now());
+        state.shuffle = revert.shuffle;
+        state.repeat = revert.repeat;
+        state.volume_percent = revert.volume_percent;
+        state.progress_base_ms = revert.progress_base_ms;
+        state.progress_at = revert.progress_at;
     }
 
     /// Installs a new `GET /me/player` answer and restarts interpolation.
@@ -2269,8 +2313,10 @@ impl SpotifastApp {
             };
             state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
             state.progress_at = Some(Instant::now());
-            // A successful answer proves the cooldown passed.
-            state.rate_limited_until = None;
+            // A successful answer proves the cooldown passed and confirms
+            // every optimistic control.
+            state.rate_limit = None;
+            state.revert = None;
             let recovered = playback.is_some();
             if let Some(playback) = &playback {
                 state.shuffle = playback.shuffle;
@@ -2305,9 +2351,13 @@ impl SpotifastApp {
         };
         if err.kind == WorkErrorKind::RateLimited {
             // The shared cooldown refuses further calls; stop polling for the
-            // server's interval (bounded) instead of retrying into it.
-            let wait = err.retry_after_secs.unwrap_or(5);
-            state.rate_limited_until = Some(Instant::now() + Duration::from_secs(wait));
+            // full server interval instead of retrying into it.
+            let wait = Duration::from_secs(err.retry_after_secs.unwrap_or(5));
+            state.rate_limit = Some((Instant::now(), wait));
+        }
+        if err.kind == WorkErrorKind::MissingScope {
+            // A 403 will repeat every poll: only a new grant can fix it.
+            state.poll_blocked = true;
         }
         if err.kind == WorkErrorKind::NoActiveDevice {
             state.playback = None;
@@ -2654,6 +2704,7 @@ impl SpotifastApp {
                         // Optimistic only once the command was actually
                         // queued: the bar follows the finger, the next state
                         // load corrects it. A refused dispatch moves nothing.
+                        self.remember_remote_controls();
                         if self.send_remote_command(WorkKind::RemoteSeek(target)) {
                             if let Some(state) = self.remote_mut() {
                                 state.progress_base_ms = target;
@@ -2721,6 +2772,7 @@ impl SpotifastApp {
                 self.persist_settings();
             }
             TapAction::ToggleShuffle => {
+                self.remember_remote_controls();
                 let remote = self.remote_mut().map(|state| {
                     state.shuffle = !state.shuffle;
                     state.shuffle
@@ -2737,6 +2789,7 @@ impl SpotifastApp {
                 }
             }
             TapAction::ToggleRepeat => {
+                self.remember_remote_controls();
                 let remote = self.remote_mut().map(|state| {
                     let previous = state.repeat;
                     state.repeat = previous.toggled();
@@ -2756,12 +2809,14 @@ impl SpotifastApp {
                 }
             }
             TapAction::VolumeDown => {
+                self.remember_remote_controls();
                 let volume = self.remote().map_or(0, |state| {
                     state.volume_percent.saturating_sub(REMOTE_VOLUME_STEP)
                 });
                 self.send_remote_volume(volume);
             }
             TapAction::VolumeUp => {
+                self.remember_remote_controls();
                 let volume = self.remote().map_or(100, |state| {
                     state
                         .volume_percent
@@ -7014,7 +7069,7 @@ mod tests {
         // A rate-limited state pauses polling until the cooldown.
         if let Some(state) = app.remote_mut() {
             state.last_poll = Some(Instant::now() - Duration::from_secs(5));
-            state.rate_limited_until = Some(Instant::now() + Duration::from_secs(30));
+            state.rate_limit = Some((Instant::now(), Duration::from_secs(30)));
         }
         for _ in 0..5 {
             let _ = app.tick_and_build_frame(0.016);

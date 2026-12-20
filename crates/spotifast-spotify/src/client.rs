@@ -583,7 +583,12 @@ impl SpotifyClient {
         };
         let config = self.oauth_config();
         match auth::refresh_token_at(&self.http, token_url, &config, &refresh) {
-            Ok(refreshed) => {
+            Ok(mut refreshed) => {
+                if refreshed.scope.is_empty() {
+                    // A refresh response may omit `scope`: keep the known
+                    // grant scopes instead of replacing them with "unknown".
+                    refreshed.scope = tokens.scope.clone();
+                }
                 // Serialize the commit with a sign-out: `clear_account_state`
                 // takes the same lock, so a completed logout can never be
                 // reversed by this install (and the event thread never waits
@@ -1319,12 +1324,20 @@ mod tests {
             refresh_token: Some("RT".into()),
             expires_at_unix: 1,
             token_type: "Bearer".into(),
-            scope: String::new(),
+            scope: "user-read-private user-read-playback-state".into(),
         });
         // The persisted grant is the shared source of truth for the refresh.
         auth::save_tokens(dir.path(), &client.tokens().unwrap()).unwrap();
         assert!(client.refresh_if_needed_at(&token_url).unwrap());
-        assert_eq!(client.tokens().unwrap().access_token, "NEW");
+        let refreshed = client.tokens().unwrap();
+        assert_eq!(refreshed.access_token, "NEW");
+        // The response omitted `scope`: the known scopes survive the refresh.
+        assert_eq!(
+            refreshed.scope,
+            "user-read-private user-read-playback-state"
+        );
+        assert!(client.has_scope("user-read-playback-state"));
+        assert!(!client.has_scope("user-modify-playback-state"));
         // Not expired any more -> no second refresh.
         assert!(!client.refresh_if_needed_at(&token_url).unwrap());
         server.join().unwrap();

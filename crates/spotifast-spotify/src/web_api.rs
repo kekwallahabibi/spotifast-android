@@ -757,7 +757,7 @@ impl SpotifyWebApi {
             )));
         }
         Ok(Some(RemotePlaybackState {
-            device: value.get("device").and_then(parse_device),
+            device: value.get("device").and_then(parse_active_device),
             track: value.get("item").and_then(parse_track),
             is_playing: value
                 .get("is_playing")
@@ -992,9 +992,28 @@ fn first_artist_id(value: &JsonValue) -> String {
 /// One Connect device; entries without an id cannot be targeted and are
 /// skipped rather than rendered as dead rows.
 fn parse_device(value: &JsonValue) -> Option<PlaybackDevice> {
-    let id = string_field(value, "id")?;
-    Some(PlaybackDevice {
-        id,
+    let device = parse_device_fields(value);
+    if device.id.is_empty() {
+        None
+    } else {
+        Some(device)
+    }
+}
+
+/// The active device of `GET /me/player`: unlike a picker row it may omit its
+/// id and still be worth naming, so only a fully empty object is dropped.
+fn parse_active_device(value: &JsonValue) -> Option<PlaybackDevice> {
+    let device = parse_device_fields(value);
+    if device.id.is_empty() && device.name.is_empty() && device.device_type.is_empty() {
+        None
+    } else {
+        Some(device)
+    }
+}
+
+fn parse_device_fields(value: &JsonValue) -> PlaybackDevice {
+    PlaybackDevice {
+        id: string_field(value, "id").unwrap_or_default(),
         name: string_field(value, "name").unwrap_or_default(),
         device_type: string_field(value, "type").unwrap_or_default(),
         is_active: value
@@ -1009,7 +1028,7 @@ fn parse_device(value: &JsonValue) -> Option<PlaybackDevice> {
             .get("volume_percent")
             .and_then(JsonValue::as_u64)
             .map(|percent| percent.min(100) as u8),
-    })
+    }
 }
 
 fn parse_track(value: &JsonValue) -> Option<Track> {

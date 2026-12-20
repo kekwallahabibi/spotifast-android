@@ -42,6 +42,8 @@ pub enum WorkErrorKind {
     RateLimited,
     /// No Spotify device is active: the remote track is cleared.
     NoActiveDevice,
+    /// The grant lacks a required scope: retrying cannot succeed.
+    MissingScope,
 }
 
 /// A failed worker request, already reduced to safe UI text.
@@ -101,7 +103,7 @@ impl WorkError {
                 (
                     "Missing Spotify permission. Sign in again.".to_string(),
                     false,
-                    WorkErrorKind::Other,
+                    WorkErrorKind::MissingScope,
                 )
             }
             SpotifyError::Api { .. } => (
