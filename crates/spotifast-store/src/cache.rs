@@ -4,6 +4,7 @@
 //! are write-through (L1 and L2) so data survives restarts while staying hot.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::l1_cache::{CacheStats, L1Cache};
@@ -51,6 +52,10 @@ pub struct TieredCache {
     /// Prefix of every key. Rotated by [`TieredCache::clear`] so entries of a
     /// retired account become unreachable even when their files survive.
     namespace: Mutex<String>,
+    /// Bumped by [`TieredCache::invalidate_prefix`]. A fetcher captures it
+    /// before its request and skips the write if it changed, so a response
+    /// that predates a mutation cannot be cached as fresh afterwards.
+    invalidation_gen: AtomicU64,
 }
 
 impl TieredCache {
@@ -62,6 +67,7 @@ impl TieredCache {
             l2: L2DiskCache::open(cache_dir, l2_max_bytes),
             promote_ttl_secs: DEFAULT_PROMOTE_TTL_SECS,
             namespace: Mutex::new(namespace),
+            invalidation_gen: AtomicU64::new(0),
         }
     }
 
@@ -181,9 +187,17 @@ impl TieredCache {
     /// Both tiers are purged under the current namespace, so a later read of
     /// any matching key misses and refetches instead of serving stale data.
     pub fn invalidate_prefix(&self, prefix: &str) {
+        // Bump before purging: a fetch that started earlier sees the change
+        // and drops its (possibly pre-mutation) response instead of caching it.
+        self.invalidation_gen.fetch_add(1, Ordering::SeqCst);
         let scoped = format!("{}:{prefix}", *self.namespace_guard());
         self.l1.invalidate_prefix(&scoped);
         self.l2.invalidate_prefix(&scoped);
+    }
+
+    /// Value of the invalidation generation, captured before a network read.
+    pub fn invalidation_generation(&self) -> u64 {
+        self.invalidation_gen.load(Ordering::SeqCst)
     }
 
     /// Key with the current namespace prefix.
@@ -372,7 +386,9 @@ mod tests {
             60,
         );
 
+        let generation = cache.invalidation_generation();
         cache.invalidate_prefix("webapi:fresh:/me/tracks");
+        assert!(cache.invalidation_generation() > generation);
 
         assert_eq!(cache.get("webapi:fresh:/me/tracks?limit=10"), None);
         assert_eq!(cache.get("webapi:stale:/me/tracks?limit=10"), Some(vec![2]));

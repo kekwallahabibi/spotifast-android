@@ -12,9 +12,9 @@
 //! can never escape the cache directory. Writes go to a unique temporary file
 //! in the same directory which is fsynced and then atomically renamed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -271,26 +271,45 @@ impl L2DiskCache {
 
     /// Removes every cached file whose key starts with `prefix`.
     ///
-    /// Keys are hashed into file names, so the prefix match reads the stored
-    /// keys back; invalidation is rare and the index is small.
+    /// The directory is scanned (another instance may have written files this
+    /// index does not know) and keys are read from file headers *outside* the
+    /// state lock, so a per-frame `stats()` caller is never blocked behind
+    /// cache-sized I/O. Only the removal itself re-locks.
     pub fn invalidate_prefix(&self, prefix: &str) {
-        let mut state = self.lock();
-        let victims: Vec<PathBuf> = state
-            .entries
-            .keys()
-            .filter(|path| {
-                fs::read(path)
-                    .ok()
-                    .and_then(|bytes| entry_key(&bytes).map(str::to_string))
-                    .is_some_and(|key| key.starts_with(prefix))
-            })
-            .cloned()
+        let mut candidates: HashSet<PathBuf> = {
+            let state = self.lock();
+            state.entries.keys().cloned().collect()
+        };
+        if let Ok(read_dir) = fs::read_dir(&self.dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_our_file_name)
+                {
+                    candidates.insert(path);
+                }
+            }
+        }
+        let victims: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|path| entry_key_of_file(path).is_some_and(|key| key.starts_with(prefix)))
             .collect();
+        if victims.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
         for path in victims {
             if let Some(meta) = state.entries.remove(&path) {
                 state.used_bytes = state.used_bytes.saturating_sub(meta.size);
             }
-            let _ = fs::remove_file(&path);
+            if fs::remove_file(&path).is_err() {
+                // `get` reads the hashed path directly, so a surviving file
+                // would still be served. A zero-length file fails
+                // `decode_entry` and is treated (and retried) as a miss.
+                let _ = fs::write(&path, b"");
+            }
         }
     }
 
@@ -380,17 +399,18 @@ fn encode_entry(key: &str, data: &[u8]) -> Result<Vec<u8>, StoreError> {
     Ok(out)
 }
 
-/// Reads back the key stored in an entry file, without verifying its payload.
-fn entry_key(bytes: &[u8]) -> Option<&str> {
-    if bytes.len() < HEADER_FIXED || bytes[..4] != MAGIC || bytes[4] != VERSION {
+/// Reads the key stored in an entry file's header without loading its payload.
+fn entry_key_of_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 7];
+    file.read_exact(&mut header).ok()?;
+    if header[..4] != MAGIC || header[4] != VERSION {
         return None;
     }
-    let key_len = usize::from(u16::from_le_bytes([bytes[5], bytes[6]]));
-    let key_end = 7 + key_len;
-    if bytes.len() < key_end + 4 + 4 {
-        return None;
-    }
-    std::str::from_utf8(&bytes[7..key_end]).ok()
+    let key_len = usize::from(u16::from_le_bytes([header[5], header[6]]));
+    let mut key = vec![0u8; key_len];
+    file.read_exact(&mut key).ok()?;
+    String::from_utf8(key).ok()
 }
 
 fn decode_entry(expected_key: &str, bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
