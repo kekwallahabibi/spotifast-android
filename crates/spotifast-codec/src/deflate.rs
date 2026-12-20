@@ -471,7 +471,14 @@ pub fn gunzip_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CodecError> 
             }
             pos += 2;
         }
-        let (member, consumed) = inflate_inner(&data[pos..], limit.saturating_sub(out.len()))?;
+        let remaining = limit.saturating_sub(out.len());
+        let (member, consumed) =
+            inflate_inner(&data[pos..], remaining).map_err(|err| match err {
+                CodecError::LimitExceeded(_) => {
+                    CodecError::LimitExceeded(format!("gzip output exceeds {limit} bytes"))
+                }
+                other => other,
+            })?;
         pos += consumed;
         if data.len() - pos < 8 {
             return Err(CodecError::Deflate("gzip: truncated trailer".into()));
