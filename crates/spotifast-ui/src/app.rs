@@ -4121,22 +4121,25 @@ impl SpotifastApp {
         self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
         y += 30.0;
 
-        // Transport controls of the remote device. The control sizes are
-        // fixed, so the four gaps share the leftover band width (clamped to
-        // the original 22 dp): the group always fits the inset-adjusted band.
+        // Transport controls of the remote device. Sizes and gaps scale
+        // down together when the inset-adjusted band is narrower than the
+        // 196 dp minimum; above it the four gaps share the leftover width
+        // (clamped to 22 dp). The group therefore fits the band at any width.
         let center = cx;
-        let gap = ((width - 196.0) / 4.0).clamp(0.0, 22.0);
-        let group_w = 196.0 + gap * 4.0;
+        let scale = (width / 196.0).min(1.0);
+        let gap = ((width - 196.0 * scale) / 4.0).clamp(0.0, 22.0 * scale);
+        let sizes = [28.0_f32, 34.0, 72.0, 34.0, 28.0].map(|size| size * scale);
+        let group_w: f32 = sizes.iter().sum::<f32>() + gap * 4.0;
         let mut control_x = center - group_w * 0.5;
-        let shuffle_rect = Rect::new(control_x, y + 4.0, 28.0, 28.0);
-        control_x += 28.0 + gap;
-        let prev = Rect::new(control_x, y, 34.0, 34.0);
-        control_x += 34.0 + gap;
-        let play = Rect::new(control_x, y - 14.0, 72.0, 72.0);
-        control_x += 72.0 + gap;
-        let next = Rect::new(control_x, y, 34.0, 34.0);
-        control_x += 34.0 + gap;
-        let repeat_rect = Rect::new(control_x, y + 4.0, 28.0, 28.0);
+        let shuffle_rect = Rect::new(control_x, y + 4.0 * scale, sizes[0], sizes[0]);
+        control_x += sizes[0] + gap;
+        let prev = Rect::new(control_x, y, sizes[1], sizes[1]);
+        control_x += sizes[1] + gap;
+        let play = Rect::new(control_x, y - 14.0 * scale, sizes[2], sizes[2]);
+        control_x += sizes[2] + gap;
+        let next = Rect::new(control_x, y, sizes[3], sizes[3]);
+        control_x += sizes[3] + gap;
+        let repeat_rect = Rect::new(control_x, y + 4.0 * scale, sizes[4], sizes[4]);
         self.icon(
             DrawKind::IconShuffle,
             shuffle_rect,
@@ -4157,7 +4160,12 @@ impl SpotifastApp {
         };
         self.icon(
             kind,
-            Rect::new(play.x + 20.0, play.y + 20.0, 32.0, 32.0),
+            Rect::new(
+                play.x + 20.0 * scale,
+                play.y + 20.0 * scale,
+                32.0 * scale,
+                32.0 * scale,
+            ),
             0xFF00_0000,
         );
         self.tap(play, TapAction::PlayPause);
@@ -5259,6 +5267,20 @@ mod tests {
         let repeat = find_target(&app, &TapAction::ToggleRepeat);
         assert!(shuffle.x >= insets.left + PAD - 0.5);
         assert!(repeat.right() <= app.vw() - insets.right - PAD + 0.5);
+
+        // Extreme: the band drops below the 196 dp minimum, so control
+        // sizes scale down with the gaps instead of overflowing.
+        let extreme = Insets {
+            left: 100.0,
+            right: 100.0,
+            ..insets
+        };
+        app.set_insets(extreme);
+        let _ = app.tick_and_build_frame(0.016);
+        let shuffle = find_target(&app, &TapAction::ToggleShuffle);
+        let repeat = find_target(&app, &TapAction::ToggleRepeat);
+        assert!(shuffle.x >= extreme.left + PAD - 0.5);
+        assert!(repeat.right() <= app.vw() - extreme.right - PAD + 0.5);
     }
 
     #[test]
