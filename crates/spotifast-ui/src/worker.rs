@@ -479,13 +479,20 @@ fn fetch_artwork(client: &SpotifyClient, url: &str) -> Result<RgbaImage, WorkErr
     let bytes = client
         .fetch_artwork_live(url)
         .map_err(|err| WorkError::from_spotify(&err))?;
-    // Fail closed: an image whose header cannot be sized is not decoded, so
-    // the pixel budget always holds.
-    let (width, height) = image_dimensions(&bytes).ok_or_else(WorkError::artwork)?;
+    decode_artwork(&bytes)
+}
+
+/// Decodes and downscales artwork bytes under a fail-closed pixel budget.
+///
+/// An image whose header cannot be sized is rejected, so the budget always
+/// holds: a 4 MiB file can never expand into the codec's 8192 x 8192 worst
+/// case (256 MiB) on a phone.
+fn decode_artwork(bytes: &[u8]) -> Result<RgbaImage, WorkError> {
+    let (width, height) = image_dimensions(bytes).ok_or_else(WorkError::artwork)?;
     if u64::from(width) * u64::from(height) > MAX_ARTWORK_PIXELS {
         return Err(WorkError::artwork());
     }
-    let image = decode_auto(&bytes).map_err(|_| WorkError::artwork())?;
+    let image = decode_auto(bytes).map_err(|_| WorkError::artwork())?;
     Ok(resize_bilinear(
         &image,
         ARTWORK_TEXTURE_SIZE,
@@ -538,6 +545,24 @@ mod tests {
                 "Spotify API request failed",
                 false,
             ),
+            (
+                // A 403 that names the missing scope asks for a new login...
+                error_of(SpotifyError::Api {
+                    status: 403,
+                    message: "Insufficient client scope".into(),
+                }),
+                "Missing Spotify permission. Sign in again.",
+                false,
+            ),
+            (
+                // ...any other 403 stays a generic API failure.
+                error_of(SpotifyError::Api {
+                    status: 403,
+                    message: "Player command failed".into(),
+                }),
+                "Spotify API request failed",
+                false,
+            ),
         ];
         for (error, message, session_expired) in cases {
             assert_eq!(error.message, message);
@@ -550,6 +575,27 @@ mod tests {
         })
         .message
         .contains("secret"));
+    }
+
+    #[test]
+    fn artwork_decoding_fails_closed_on_unsizable_or_oversized_images() {
+        // No sizable header: rejected before any decode.
+        assert_eq!(
+            decode_artwork(b"not an image").unwrap_err().message,
+            "Artwork unavailable"
+        );
+        // A valid PNG header whose pixel area exceeds the cap is rejected too.
+        let mut oversized = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        oversized.extend_from_slice(&13u32.to_be_bytes());
+        oversized.extend_from_slice(b"IHDR");
+        oversized.extend_from_slice(&8192u32.to_be_bytes());
+        oversized.extend_from_slice(&8192u32.to_be_bytes());
+        oversized.extend_from_slice(&[8, 6, 0, 0, 0]);
+        oversized.extend_from_slice(&[0; 4]); // CRC: the size check runs first
+        assert_eq!(
+            decode_artwork(&oversized).unwrap_err().message,
+            "Artwork unavailable"
+        );
     }
 
     #[test]

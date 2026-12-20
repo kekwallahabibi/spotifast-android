@@ -765,21 +765,12 @@ impl SpotifyClient {
             .as_ref()
             .is_some_and(|now| same_grant(now, &grant_before));
         // Another activity can replace the disk grant without touching this
-        // instance's memory, so the persisted identity is checked too. An
-        // unpersisted grant exists only in memory: nothing on disk to compare.
-        let disk_owned = if self
-            .unpersisted_grant
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            // The newest grant could not be persisted: disk is intentionally
-            // older than memory, so only memory ownership applies.
-            true
-        } else {
-            match auth::load_tokens(&self.data_dir) {
-                Ok(Some(disk)) => same_grant(&disk, &grant_before),
-                Ok(None) => true,
-                Err(_) => false,
-            }
+        // instance's memory, so the persisted identity is checked too: only an
+        // absent file is tolerated (a not-yet-persisted grant).
+        let disk_owned = match auth::load_tokens(&self.data_dir) {
+            Ok(Some(disk)) => same_grant(&disk, &grant_before),
+            Ok(None) => true,
+            Err(_) => false,
         };
         if !memory_owned || !disk_owned || logout_pending(&self.data_dir) {
             return Ok(None);

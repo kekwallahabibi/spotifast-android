@@ -70,7 +70,8 @@ pub fn decode_auto(data: &[u8]) -> Result<RgbaImage, CodecError> {
 /// pixel buffer is allocated.
 pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.starts_with(&png::SIGNATURE) {
-        // Walk the chunks to IHDR: ancillary chunks may precede it.
+        // Walk the chunks instead of assuming IHDR's offset: `decode_png`
+        // accepts the same leniency, so a file it can decode is always sized.
         let mut pos = 8usize;
         while pos + 8 <= data.len() {
             let len = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
