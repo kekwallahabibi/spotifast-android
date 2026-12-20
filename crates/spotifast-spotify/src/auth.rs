@@ -180,15 +180,15 @@ pub fn authorize_url(config: &OAuthConfig, pkce: &PkceChallenge) -> String {
 /// Validates an OAuth redirect URI and returns the authorization code.
 ///
 /// The base URI must equal `expected_redirect_uri` byte-for-byte (fragment
-/// ignored), an `error` parameter is surfaced as [`SpotifyError::Auth`], the
-/// `state` must match `expected_state` in constant time, and a non-empty
-/// `code` is required.
+/// ignored), the `state` must match `expected_state` in constant time, and a
+/// non-empty `code` is required. An `error` parameter is surfaced as
+/// [`SpotifyError::Auth`] only after the state matched, so a spoofed error
+/// callback cannot burn the pending login.
 pub fn parse_oauth_redirect(
     uri: &str,
     expected_redirect_uri: &str,
     expected_state: &str,
 ) -> Result<String, SpotifyError> {
-    let uri = uri.trim();
     let without_fragment = uri.split_once('#').map_or(uri, |(head, _)| head);
     let (base, query) = without_fragment.split_once('?').ok_or_else(|| {
         SpotifyError::Auth("OAuth redirect is missing its query component".to_string())
@@ -211,18 +211,18 @@ pub fn parse_oauth_redirect(
             .map(|(_, value)| value.as_str())
     };
 
+    let state = param("state")
+        .ok_or_else(|| SpotifyError::Auth("OAuth redirect is missing state".to_string()))?;
+    if !spotifast_crypto::constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        return Err(SpotifyError::Auth("OAuth state mismatch".to_string()));
+    }
+
     if let Some(error) = param("error") {
         let message = match param("error_description") {
             Some(description) => format!("{error}: {description}"),
             None => error.to_string(),
         };
         return Err(SpotifyError::Auth(message));
-    }
-
-    let state = param("state")
-        .ok_or_else(|| SpotifyError::Auth("OAuth redirect is missing state".to_string()))?;
-    if !spotifast_crypto::constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
-        return Err(SpotifyError::Auth("OAuth state mismatch".to_string()));
     }
 
     match param("code").filter(|code| !code.is_empty()) {
@@ -844,10 +844,34 @@ mod tests {
             "spotifast://other?code=c&state=st8",
             "spotifast://callback/extra?code=c&state=st8",
             "spotifast://callback#code=c&state=st8",
+            // Byte-for-byte contract: surrounding whitespace is a mismatch.
+            " spotifast://callback?code=c&state=st8",
+            "spotifast://callback?code=c&state=st8 ",
         ] {
             let err = parse_oauth_redirect(uri, "spotifast://callback", "st8").unwrap_err();
             assert!(matches!(err, SpotifyError::Auth(_)), "{uri}: {err}");
         }
+    }
+
+    #[test]
+    fn parse_oauth_redirect_checks_state_before_error() {
+        // A spoofed error callback without the pending state must not be
+        // reported as the real OAuth error (and must not burn the login).
+        let err = parse_oauth_redirect(
+            "spotifast://callback?error=access_denied",
+            "spotifast://callback",
+            "st8",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("missing state"), "{err}");
+
+        let err = parse_oauth_redirect(
+            "spotifast://callback?error=access_denied&state=spoofed",
+            "spotifast://callback",
+            "st8",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("state mismatch"), "{err}");
     }
 
     #[test]

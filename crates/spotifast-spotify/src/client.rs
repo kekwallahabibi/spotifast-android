@@ -41,6 +41,9 @@ pub struct SpotifyClient {
     data_dir: PathBuf,
     http: HttpClient,
     tokens: Mutex<Option<AuthTokens>>,
+    /// Serializes token refreshes so two callers can never rotate or clear
+    /// each other's token concurrently.
+    refresh_lock: Mutex<()>,
     pkce: Mutex<Option<PkceChallenge>>,
     profile: Mutex<Option<UserProfile>>,
     access_points: Mutex<Vec<ApEndpoint>>,
@@ -68,6 +71,7 @@ impl SpotifyClient {
             data_dir,
             http: HttpClient::new(),
             tokens: Mutex::new(None),
+            refresh_lock: Mutex::new(()),
             pkce: Mutex::new(None),
             profile: Mutex::new(None),
             access_points: Mutex::new(Vec::new()),
@@ -79,7 +83,7 @@ impl SpotifyClient {
 
     /// Home feed: live Web API when logged in, else cached TLV, else demo.
     pub fn load_home_feed(&self) -> HomeFeed {
-        if self.logged_in && !self.settings.demo_mode {
+        if self.is_logged_in() && !self.settings.demo_mode {
             if let Ok(api) = self.web_api() {
                 if let Ok(feed) = api.get_home_feed() {
                     self.cache.insert(
@@ -107,7 +111,7 @@ impl SpotifyClient {
 
     /// User playlists: live Web API when logged in, else demo playlists.
     pub fn load_playlists(&self) -> Vec<Playlist> {
-        if self.logged_in && !self.settings.demo_mode {
+        if self.is_logged_in() && !self.settings.demo_mode {
             if let Ok(api) = self.web_api() {
                 if let Ok(playlists) = api.get_user_playlists(50, 0) {
                     return playlists;
@@ -264,6 +268,9 @@ impl SpotifyClient {
     /// refresh token is dead: the session and every credential are discarded
     /// and the error is returned once, never retried.
     pub fn refresh_if_needed_at(&self, token_url: &str) -> Result<bool, SpotifyError> {
+        // One refresh at a time: a concurrent `InvalidGrant` cleanup must never
+        // erase tokens another caller just rotated in.
+        let _refresh_guard = self.lock(&self.refresh_lock);
         let current = self.lock(&self.tokens).clone();
         let Some(tokens) = current else {
             return Ok(false);
@@ -284,8 +291,12 @@ impl SpotifyClient {
             Err(SpotifyError::InvalidGrant(message)) => {
                 *self.lock(&self.tokens) = None;
                 *self.lock(&self.profile) = None;
+                *self.lock(&self.ap_session) = None;
+                *self.lock(&self.username) = None;
+                // Account-scoped responses must not outlive the grant.
+                self.cache.clear();
                 // `logged_in` is a `&mut self` mirror and cannot be updated
-                // here; `is_logged_in()` already reports false.
+                // here; every consumer uses `is_logged_in()`.
                 let cleanup = delete_credentials(&self.data_dir);
                 Err(match cleanup {
                     Ok(()) => SpotifyError::InvalidGrant(message),
@@ -776,14 +787,15 @@ mod tests {
         let api_base = server.url("/v1");
 
         // 1. Begin the flow; the verifier goes to disk and memory.
-        let first = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        let first = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir).unwrap());
         assert!(first.try_begin_oauth_url().unwrap().contains("state="));
         let state = first.pending_pkce().unwrap().state;
         assert!(data_dir.join("pkce_pending.bin").exists());
 
         // 2. Process restart: a fresh client on the same data dir finishes the
         //    redirect using the persisted verifier.
-        let mut second = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        let mut second =
+            SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir).unwrap());
         let redirect = format!("spotifast://callback?code=the-code&state={state}");
         let profile = second
             .handle_oauth_redirect_at(&token_url, &api_base, &redirect)
@@ -814,7 +826,8 @@ mod tests {
         assert_eq!(token_calls.load(Ordering::Relaxed), 1);
 
         // 4. Another restart restores the session from disk.
-        let mut third = SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir));
+        let mut third =
+            SpotifyClient::new(data_dir.clone(), SettingsStore::load(&data_dir).unwrap());
         assert!(third.restore_persisted_session().unwrap());
         assert!(third.is_logged_in());
         assert_eq!(third.profile().unwrap().display_name, "User One");
@@ -841,11 +854,15 @@ mod tests {
             token_type: "Bearer".into(),
             scope: String::new(),
         });
+        third
+            .cache
+            .insert("webapi:fresh:/me".into(), b"revoked".to_vec(), 3600);
         let err = third.refresh_if_needed_at(&token_url).unwrap_err();
         assert!(matches!(err, SpotifyError::InvalidGrant(_)), "{err}");
         assert!(third.tokens().is_none());
         assert!(!third.is_logged_in());
         assert!(third.profile().is_none());
+        assert_eq!(third.cache.get("webapi:fresh:/me"), None);
         assert!(!data_dir.join("tokens.bin").exists());
         assert!(!data_dir.join("profile.bin").exists());
     }

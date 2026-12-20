@@ -985,6 +985,9 @@ mod platform {
                             if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
+                            // The activity underneath a callback instance must
+                            // pick up the persisted login on return.
+                            app.on_resume();
                         }
                         Command::Destroy => {
                             destroyed = true;

@@ -111,27 +111,43 @@ pub fn take_atomic(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     // credential must never survive a failed attempt.
     let bytes = fs::read(&claimed);
     let removed = fs::remove_file(&claimed);
-    let bytes = bytes?;
     match removed {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            // Never leave a one-shot credential at an untracked temp path:
+            // when the read succeeded, put it back so a retry can consume it.
+            if bytes.is_ok() && fs::rename(&claimed, path).is_ok() {
+                return Err(StoreError::io(format!(
+                    "could not remove claimed credential, restored {}: {error}",
+                    path.display()
+                )));
+            }
+            return Err(StoreError::io(format!(
+                "could not remove claimed credential {}: {error}",
+                claimed.display()
+            )));
+        }
     }
-    Ok(Some(bytes))
+    Ok(Some(bytes?))
 }
 
 /// Persists [`AppSettings`] as `<data_dir>/settings.bin`.
 pub struct SettingsStore;
 
 impl SettingsStore {
-    /// Loads the settings, falling back to defaults when the file is missing
-    /// or corrupt (a bad file must never brick the app).
-    pub fn load(data_dir: &Path) -> AppSettings {
-        read_optional(&data_dir.join(SETTINGS_FILE))
-            .ok()
-            .flatten()
-            .and_then(|bytes| AppSettings::from_bytes(&bytes).ok())
-            .unwrap_or_default()
+    /// Loads the settings.
+    ///
+    /// A missing or corrupt file falls back to defaults (a bad file must never
+    /// brick the app), but a real I/O failure (permissions, transient disk
+    /// error) is returned so the caller can surface it instead of silently
+    /// resetting the user's client id.
+    pub fn load(data_dir: &Path) -> Result<AppSettings, StoreError> {
+        let bytes = match read_optional(&data_dir.join(SETTINGS_FILE))? {
+            Some(bytes) => bytes,
+            None => return Ok(AppSettings::default()),
+        };
+        Ok(AppSettings::from_bytes(&bytes).unwrap_or_default())
     }
 
     /// Writes the settings atomically with private permissions.
@@ -238,7 +254,10 @@ mod tests {
     #[test]
     fn settings_roundtrip_across_reload() {
         let dir = TempDir::new("settings-store");
-        assert_eq!(SettingsStore::load(dir.path()), AppSettings::default());
+        assert_eq!(
+            SettingsStore::load(dir.path()).unwrap(),
+            AppSettings::default()
+        );
 
         let settings = AppSettings {
             client_id: "client-123".into(),
@@ -247,10 +266,13 @@ mod tests {
             disk_cache_mb: 512,
         };
         SettingsStore::save(dir.path(), &settings).unwrap();
-        assert_eq!(SettingsStore::load(dir.path()), settings);
+        assert_eq!(SettingsStore::load(dir.path()).unwrap(), settings);
 
         // Corrupt files fall back to defaults instead of failing the app.
         fs::write(dir.path().join(SETTINGS_FILE), b"not a settings message").unwrap();
-        assert_eq!(SettingsStore::load(dir.path()), AppSettings::default());
+        assert_eq!(
+            SettingsStore::load(dir.path()).unwrap(),
+            AppSettings::default()
+        );
     }
 }

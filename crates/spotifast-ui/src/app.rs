@@ -19,7 +19,7 @@ use spotifast_codec::image::RgbaImage;
 use spotifast_spotify::client::SpotifyClient;
 use spotifast_spotify::SpotifyError;
 use spotifast_store::demo_data::{build_stress_liked_tracks, generate_procedural_album_art};
-use spotifast_store::model::{HomeFeed, Playlist, RepeatMode, Track, UserProfile};
+use spotifast_store::model::{AppSettings, HomeFeed, Playlist, RepeatMode, Track, UserProfile};
 use spotifast_store::secure_file::SettingsStore;
 
 use crate::draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
@@ -350,7 +350,9 @@ fn format_time(ms: u32) -> String {
 fn auth_error_text(err: &SpotifyError) -> String {
     match err {
         SpotifyError::InvalidGrant(_) => "Session expired. Log in again.".to_string(),
-        SpotifyError::Auth(message) => format!("Login failed: {message}"),
+        // The Auth message can contain callback-controlled text
+        // (`error_description`): render a fixed message instead.
+        SpotifyError::Auth(_) => "Login failed. Check the Client ID and redirect URI.".to_string(),
         SpotifyError::Net(_) => "Login failed: network error".to_string(),
         SpotifyError::RateLimited { .. } => "Login failed: Spotify rate limit".to_string(),
         SpotifyError::Api { status, .. } => format!("Login failed: Spotify API error {status}"),
@@ -443,7 +445,15 @@ impl SpotifastApp {
     /// initial texture pool. Target cold start: well under 50 ms.
     pub fn new(data_dir: PathBuf) -> Self {
         let started = Instant::now();
-        let settings = SettingsStore::load(&data_dir);
+        // A real I/O failure is surfaced in Settings; corruption falls back to
+        // defaults inside `SettingsStore::load`.
+        let (settings, settings_error) = match SettingsStore::load(&data_dir) {
+            Ok(settings) => (settings, None),
+            Err(err) => (
+                AppSettings::default(),
+                Some(format!("Could not load settings: {err}")),
+            ),
+        };
         let mut spotify = SpotifyClient::new(data_dir, settings);
         // Corruption must never panic the app: it becomes a visible status.
         let account_status = match spotify.restore_persisted_session() {
@@ -489,7 +499,7 @@ impl SpotifastApp {
             shuffle: false,
             client_id_focused: false,
             account_status,
-            settings_error: None,
+            settings_error,
             audio,
             spotify,
             snapshot: empty_snapshot(),
@@ -591,8 +601,9 @@ impl SpotifastApp {
             }
             InputEvent::TextInput(ch) => {
                 if self.client_id_focused && ch.is_ascii_graphic() {
+                    // Persisted on focus loss, not per keystroke: an fsync per
+                    // character would block the event loop.
                     self.spotify.settings.client_id.push(ch);
-                    self.persist_settings();
                     self.dirty = true;
                 } else if self.screen == Screen::Search {
                     self.search_focused = true;
@@ -603,7 +614,6 @@ impl SpotifastApp {
             }
             InputEvent::Backspace => {
                 if self.client_id_focused && self.spotify.settings.client_id.pop().is_some() {
-                    self.persist_settings();
                     self.dirty = true;
                 } else if self.screen == Screen::Search && self.search_focused {
                     self.search_query.pop();
@@ -614,6 +624,7 @@ impl SpotifastApp {
             InputEvent::BackKey => {
                 if self.client_id_focused {
                     self.client_id_focused = false;
+                    self.persist_settings();
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if self.search_focused {
                     self.search_focused = false;
@@ -695,8 +706,9 @@ impl SpotifastApp {
         if matches!(screen, Screen::PlaylistDetail(i) if i >= self.playlists.len()) {
             return;
         }
-        if screen != Screen::Settings {
+        if screen != Screen::Settings && self.client_id_focused {
             self.client_id_focused = false;
+            self.persist_settings();
         }
         self.screen = screen;
         if screen.is_tab() {
@@ -786,6 +798,30 @@ impl SpotifastApp {
         match self.spotify.save_settings() {
             Ok(()) => self.settings_error = None,
             Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
+        }
+    }
+
+    /// Re-syncs the account state when the activity resumes.
+    ///
+    /// With `launchMode="standard"` an OAuth callback runs in a new activity
+    /// instance; the instance underneath must pick up the tokens the callback
+    /// persisted instead of keeping stale logged-out state.
+    pub fn on_resume(&mut self) {
+        if self.spotify.is_logged_in() {
+            return;
+        }
+        match self.spotify.restore_persisted_session() {
+            Ok(true) => {
+                self.account_status =
+                    AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
+                self.dirty = true;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.account_status =
+                    AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"));
+                self.dirty = true;
+            }
         }
     }
 
@@ -951,6 +987,13 @@ impl SpotifastApp {
             }
             TapAction::ToggleDemoMode => {
                 self.spotify.settings.demo_mode = !self.spotify.settings.demo_mode;
+                if !self.spotify.settings.demo_mode {
+                    // Demo playback must never keep running (or stay on the
+                    // now-playing bar) once the DEMO badge is gone.
+                    self.audio.stop();
+                    self.now_playing = None;
+                    self.snapshot = self.audio.snapshot();
+                }
                 self.persist_settings();
             }
             TapAction::TogglePerfHud => {
@@ -974,6 +1017,8 @@ impl SpotifastApp {
                     self.client_id_focused = true;
                     actions.push(PlatformAction::ShowSoftKeyboard);
                 } else {
+                    // The browser leaves the app: persist the client id first.
+                    self.persist_settings();
                     match self.spotify.try_begin_oauth_url() {
                         Ok(url) => {
                             self.account_status = AccountStatus::AuthInProgress;
@@ -2690,6 +2735,55 @@ mod tests {
             &restarted.account_status,
             AccountStatus::LoggedOut
         ));
+    }
+
+    #[test]
+    fn resume_picks_up_session_persisted_by_another_activity_instance() {
+        let dir = TestDir::new("resume");
+        let mut app = SpotifastApp::new(dir.path());
+        assert!(!app.spotify.is_logged_in());
+
+        // The OAuth callback runs in a second activity instance which
+        // persists the tokens; the instance underneath only sees them on
+        // resume.
+        let tokens = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).unwrap();
+
+        app.on_resume();
+        assert!(app.spotify.is_logged_in());
+        assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
+
+        // A resume with no persisted session changes nothing.
+        let empty = TestDir::new("resume-empty");
+        let mut app = SpotifastApp::new(empty.path());
+        app.on_resume();
+        assert!(!app.spotify.is_logged_in());
+        assert!(matches!(app.account_status, AccountStatus::LoggedOut));
+    }
+
+    #[test]
+    fn disabling_demo_mode_stops_demo_playback() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        let track = app.liked_tracks[0].clone();
+        app.play_track(track);
+        assert!(app.now_playing.is_some());
+
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::ToggleDemoMode);
+        tap_rect(&mut app, row);
+
+        assert!(!app.spotify.settings.demo_mode);
+        // No demo track stays visible or audible without the DEMO badge.
+        assert!(app.now_playing.is_none());
+        assert!(!app.playback_snapshot().playing);
     }
 
     #[test]
