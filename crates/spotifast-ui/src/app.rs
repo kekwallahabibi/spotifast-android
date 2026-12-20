@@ -973,8 +973,16 @@ impl SpotifastApp {
                 self.bump_session_gen();
                 self.account_status = AccountStatus::AuthInProgress;
                 self.login_in_flight = true;
-                self.worker
-                    .request(self.current_gen(), WorkKind::CompleteLogin(uri));
+                if !self
+                    .worker
+                    .request(self.current_gen(), WorkKind::CompleteLogin(uri))
+                {
+                    // The worker is gone: never leave the UI waiting forever.
+                    self.login_in_flight = false;
+                    self.account_status = AccountStatus::AuthError(
+                        "Login could not be completed. Try again.".to_string(),
+                    );
+                }
                 self.dirty = true;
             }
             InputEvent::BrowserOpenFailed => {
@@ -1548,6 +1556,17 @@ impl SpotifastApp {
         self.textures.clear_artwork();
     }
 
+    /// Queues `kind` for the worker; reports a dead worker instead of
+    /// dropping the request silently.
+    fn request_work(&mut self, kind: WorkKind) -> bool {
+        if self.worker.request(self.current_gen(), kind) {
+            true
+        } else {
+            self.live_status = Some("Live data unavailable".to_string());
+            false
+        }
+    }
+
     /// Asks the worker for the data of the current screen.
     ///
     /// Only content the current screen displays is requested (R-UI-4).
@@ -1560,10 +1579,13 @@ impl SpotifastApp {
             self.live_status = Some("Live data unavailable".to_string());
             return;
         }
-        let gen = self.current_gen();
         match self.screen.clone() {
-            Screen::Home => self.worker.request(gen, WorkKind::LoadHome),
-            Screen::Library => self.worker.request(gen, WorkKind::LoadLibrary),
+            Screen::Home => {
+                self.request_work(WorkKind::LoadHome);
+            }
+            Screen::Library => {
+                self.request_work(WorkKind::LoadLibrary);
+            }
             Screen::PlaylistDetail(index) => {
                 // Back navigation restores an index that a late refresh may
                 // have reordered: the already-open id wins over the index.
@@ -1579,17 +1601,16 @@ impl SpotifastApp {
                 if let Some(playlist_id) = playlist_id {
                     self.live_playlist_open = Some(playlist_id.clone());
                     self.live_playlist_tracks.clear();
-                    self.worker
-                        .request(gen, WorkKind::LoadPlaylistTracks(playlist_id));
+                    self.request_work(WorkKind::LoadPlaylistTracks(playlist_id));
                 }
             }
             Screen::AlbumDetail(album_id) => {
                 self.live_album_detail = None;
-                self.worker.request(gen, WorkKind::LoadAlbum(album_id))
+                self.request_work(WorkKind::LoadAlbum(album_id));
             }
             Screen::ArtistDetail(artist_id) => {
                 self.live_artist_detail = None;
-                self.worker.request(gen, WorkKind::LoadArtist(artist_id))
+                self.request_work(WorkKind::LoadArtist(artist_id));
             }
             Screen::Search | Screen::NowPlaying | Screen::Settings | Screen::AddToPlaylist(_) => {}
         }
@@ -1701,8 +1722,10 @@ impl SpotifastApp {
             return;
         }
         self.search_requested = query.clone();
-        self.worker
-            .request(self.current_gen(), WorkKind::Search(query));
+        if !self.request_work(WorkKind::Search(query)) {
+            // Allow Enter to retry once the worker reports it is back.
+            self.search_requested.clear();
+        }
     }
 
     // -- geometry ----------------------------------------------------------
@@ -2076,21 +2099,21 @@ impl SpotifastApp {
                         // Optimistic flip; the worker result confirms or reverts.
                         self.set_track_liked(&track.id, !previous);
                         self.pending_likes.insert(track.id.clone());
-                        self.worker.request(
-                            self.current_gen(),
-                            WorkKind::ToggleLike {
-                                track_id: track.id,
-                                currently_liked: previous,
-                            },
-                        );
+                        if !self.request_work(WorkKind::ToggleLike {
+                            track_id: track.id.clone(),
+                            currently_liked: previous,
+                        }) {
+                            // No result will arrive: revert the optimistic flip.
+                            self.set_track_liked(&track.id, previous);
+                            self.pending_likes.remove(&track.id);
+                        }
                     }
                 }
             }
             TapAction::NewPlaylist => {
                 if self.spotify.is_logged_in() {
                     let name = format!("Spotifast Mix {}", self.live_playlists.len() + 1);
-                    self.worker
-                        .request(self.current_gen(), WorkKind::CreatePlaylist(name));
+                    self.request_work(WorkKind::CreatePlaylist(name));
                 } else {
                     self.live_status = Some("Sign in to create playlists".to_string());
                 }
@@ -2099,25 +2122,23 @@ impl SpotifastApp {
                 playlist_id,
                 track_uri,
             } => {
-                self.worker.request(
-                    self.current_gen(),
-                    WorkKind::AddTrackToPlaylist {
-                        playlist_id,
-                        track_uri,
-                    },
-                );
-                // Back to the screen that opened the picker (its data is
-                // still loaded; requesting it again would refetch).
-                if let Some(previous) = self.history.pop() {
-                    self.screen = previous;
+                let sent = self.request_work(WorkKind::AddTrackToPlaylist {
+                    playlist_id,
+                    track_uri,
+                });
+                if sent {
+                    // Back to the screen that opened the picker (its data is
+                    // still loaded; requesting it again would refetch).
+                    if let Some(previous) = self.history.pop() {
+                        self.screen = previous;
+                    }
                 }
             }
             TapAction::ChoosePlaylistFor(track_uri) => {
                 if self.live_playlists.is_empty() {
                     // Home keeps its playlists in `live_home`; the picker
                     // needs the library's list, so load it on open.
-                    self.worker
-                        .request(self.current_gen(), WorkKind::LoadLibrary);
+                    self.request_work(WorkKind::LoadLibrary);
                 }
                 self.set_screen(Screen::AddToPlaylist(track_uri));
             }
@@ -2616,9 +2637,11 @@ impl SpotifastApp {
         }
         self.placeholder_art(rect, radius);
         if self.textures.wants_artwork(url) {
-            let gen = self.current_gen();
-            self.worker
-                .request(gen, WorkKind::FetchArtwork(url.to_string()));
+            if !self.request_work(WorkKind::FetchArtwork(url.to_string())) {
+                // The URL is claimed as in flight: release it so a later
+                // session can retry instead of showing a placeholder forever.
+                self.textures.artwork_failed(url);
+            }
         }
     }
 

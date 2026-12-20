@@ -300,10 +300,11 @@ impl DataWorker {
     }
 
     /// Queues a request for `gen`; the worker skips it if the session moved on.
-    pub fn request(&self, gen: u64, kind: WorkKind) {
-        // A closed channel means the worker already stopped: the app is being
-        // torn down, so the request is dropped instead of panicking.
-        let _ = self.requests.send(WorkRequest { gen, kind });
+    ///
+    /// Returns false when the worker is gone (a failed spawn or teardown):
+    /// the caller must not leave optimistic UI state waiting for a result.
+    pub fn request(&self, gen: u64, kind: WorkKind) -> bool {
+        self.requests.send(WorkRequest { gen, kind }).is_ok()
     }
 
     /// Non-blocking drain of one completed result.

@@ -66,6 +66,9 @@ struct EntryMeta {
 #[derive(Default)]
 struct DiskState {
     entries: HashMap<PathBuf, EntryMeta>,
+    /// Entries that could be neither unlinked nor truncated: `get` treats
+    /// them as misses so a failed purge can never serve stale data.
+    blocked: HashSet<PathBuf>,
     used_bytes: u64,
     hits: u64,
     misses: u64,
@@ -186,6 +189,11 @@ impl L2DiskCache {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let path = self.path_for_key(key);
         let mut state = self.lock();
+        if state.blocked.contains(&path) {
+            // An earlier purge failed on this file: never serve it.
+            state.misses += 1;
+            return None;
+        }
         state.clock += 1;
         let stamp = state.clock;
         let bytes = match fs::read(&path) {
@@ -317,8 +325,9 @@ impl L2DiskCache {
                     state.used_bytes = state.used_bytes.saturating_sub(meta.size);
                 } else {
                     // Unpurgeable: keep it indexed so the accounting stays
-                    // truthful until eviction removes it.
-                    state.entries.insert(path, meta);
+                    // truthful, and block it so `get` treats it as a miss.
+                    state.entries.insert(path.clone(), meta);
+                    state.blocked.insert(path);
                 }
             }
         }
