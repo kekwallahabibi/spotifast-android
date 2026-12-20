@@ -9,6 +9,7 @@ pub mod demo_data;
 pub mod l1_cache;
 pub mod l2_disk;
 pub mod model;
+pub mod secure_file;
 
 mod tlv;
 

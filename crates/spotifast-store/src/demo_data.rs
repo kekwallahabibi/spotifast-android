@@ -160,7 +160,6 @@ fn generated_track(rng: &mut Rng, index: usize) -> Track {
         album_id: format!("alb{:04}", index % ALBUMS.len()),
         duration_ms: 48_000 + rng.below(240_000),
         artwork_url: None,
-        preview_url: None,
         liked: index.is_multiple_of(3),
         explicit: index.is_multiple_of(13),
         track_number: (index % 14 + 1) as u16,

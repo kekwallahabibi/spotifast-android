@@ -9,57 +9,6 @@ use crate::tlv::{
 };
 use crate::StoreError;
 
-/// The audio bitrate tier requested from the streaming backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum AudioQuality {
-    /// ~96 kbit/s, smallest data usage.
-    Low96,
-    /// ~160 kbit/s, balanced default.
-    #[default]
-    Normal160,
-    /// ~320 kbit/s, best fidelity.
-    High320,
-}
-
-impl AudioQuality {
-    /// Bitrate in kbit/s for this tier.
-    pub fn bitrate_kbps(self) -> u32 {
-        match self {
-            Self::Low96 => 96,
-            Self::Normal160 => 160,
-            Self::High320 => 320,
-        }
-    }
-
-    /// Human readable label for settings screens.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low96 => "Low (96 kbit/s)",
-            Self::Normal160 => "Normal (160 kbit/s)",
-            Self::High320 => "High (320 kbit/s)",
-        }
-    }
-
-    fn code(self) -> u8 {
-        match self {
-            Self::Low96 => 0,
-            Self::Normal160 => 1,
-            Self::High320 => 2,
-        }
-    }
-
-    fn from_code(code: u8) -> Result<Self, StoreError> {
-        match code {
-            0 => Ok(Self::Low96),
-            1 => Ok(Self::Normal160),
-            2 => Ok(Self::High320),
-            other => Err(StoreError::Corrupt(format!(
-                "invalid audio quality code {other}"
-            ))),
-        }
-    }
-}
-
 /// Playback repeat behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RepeatMode {
@@ -94,7 +43,6 @@ pub struct Track {
     pub album_id: String,
     pub duration_ms: u32,
     pub artwork_url: Option<String>,
-    pub preview_url: Option<String>,
     pub liked: bool,
     pub explicit: bool,
     pub track_number: u16,
@@ -135,6 +83,16 @@ pub struct Artist {
     pub artwork_url: Option<String>,
 }
 
+/// The signed-in user's profile as returned by `GET /v1/me`.
+///
+/// Only the fields the Personal tier reliably returns are modelled: `email`,
+/// `country` and `product` are withheld from many dev-mode apps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserProfile {
+    pub id: String,
+    pub display_name: String,
+}
+
 /// Aggregated search response across every entity kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchResults {
@@ -159,7 +117,6 @@ pub struct HomeFeed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub client_id: String,
-    pub quality: AudioQuality,
     pub demo_mode: bool,
     pub show_perf_hud: bool,
     pub disk_cache_mb: u32,
@@ -169,7 +126,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             client_id: String::new(),
-            quality: AudioQuality::default(),
             demo_mode: true,
             show_perf_hud: false,
             disk_cache_mb: 256,
@@ -180,8 +136,8 @@ impl Default for AppSettings {
 /// Binary TLV codec: `to_bytes` / `from_bytes` for a concrete message type.
 ///
 /// Implemented for [`Track`], [`Playlist`], [`Album`], [`Artist`],
-/// [`SearchResults`], [`HomeFeed`], [`AppSettings`] and their `Vec` lists
-/// (for example `Vec<Track>`).
+/// [`UserProfile`], [`SearchResults`], [`HomeFeed`], [`AppSettings`] and their
+/// `Vec` lists (for example `Vec<Track>`).
 pub trait TlvCodec: Sized {
     /// Serializes `self` into a versioned, type-tagged byte buffer.
     fn to_bytes(&self) -> Vec<u8>;
@@ -216,7 +172,6 @@ impl TlvPayload for Track {
         w.field_str(6, &self.album_id);
         w.field_varint(7, u64::from(self.duration_ms));
         w.write_opt_str(8, &self.artwork_url);
-        w.write_opt_str(9, &self.preview_url);
         w.field_bool(10, self.liked);
         w.field_bool(11, self.explicit);
         w.field_varint(12, u64::from(self.track_number));
@@ -235,7 +190,6 @@ impl TlvPayload for Track {
                 6 => out.album_id = payload_str(payload)?,
                 7 => out.duration_ms = payload_u32(payload)?,
                 8 => out.artwork_url = Some(payload_str(payload)?),
-                9 => out.preview_url = Some(payload_str(payload)?),
                 10 => out.liked = payload_bool(payload)?,
                 11 => out.explicit = payload_bool(payload)?,
                 12 => out.track_number = payload_u16(payload)?,
@@ -340,6 +294,28 @@ impl TlvPayload for Artist {
     }
 }
 
+impl TlvPayload for UserProfile {
+    const TYPE_TAG: u8 = 0x08;
+
+    fn write_payload(&self, w: &mut TlvWriter) {
+        w.field_str(1, &self.id);
+        w.field_str(2, &self.display_name);
+    }
+
+    fn read_payload(r: &mut TlvReader<'_>) -> Result<Self, StoreError> {
+        let mut out = Self::default();
+        while !r.is_empty() {
+            let (tag, payload) = r.field_payload()?;
+            match tag {
+                1 => out.id = payload_str(payload)?,
+                2 => out.display_name = payload_str(payload)?,
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl TlvPayload for SearchResults {
     const TYPE_TAG: u8 = 0x24;
 
@@ -401,7 +377,6 @@ impl TlvPayload for AppSettings {
 
     fn write_payload(&self, w: &mut TlvWriter) {
         w.field_str(1, &self.client_id);
-        w.field(2, &[self.quality.code()]);
         w.field_bool(3, self.demo_mode);
         w.field_bool(4, self.show_perf_hud);
         w.field_varint(5, u64::from(self.disk_cache_mb));
@@ -413,14 +388,6 @@ impl TlvPayload for AppSettings {
             let (tag, payload) = r.field_payload()?;
             match tag {
                 1 => out.client_id = payload_str(payload)?,
-                2 => {
-                    let [code] = payload else {
-                        return Err(StoreError::Corrupt(
-                            "invalid audio quality payload".to_string(),
-                        ));
-                    };
-                    out.quality = AudioQuality::from_code(*code)?;
-                }
                 3 => out.demo_mode = payload_bool(payload)?,
                 4 => out.show_perf_hud = payload_bool(payload)?,
                 5 => out.disk_cache_mb = payload_u32(payload)?,
@@ -475,6 +442,7 @@ impl_tlv_codec!(Track);
 impl_tlv_codec!(Playlist);
 impl_tlv_codec!(Album);
 impl_tlv_codec!(Artist);
+impl_tlv_codec!(UserProfile);
 impl_tlv_codec!(SearchResults);
 impl_tlv_codec!(HomeFeed);
 impl_tlv_codec!(AppSettings);
@@ -536,11 +504,6 @@ mod tests {
             album_id: format!("album-{}", index % 3),
             duration_ms: 60_000 + index * 1_337,
             artwork_url: Some(format!("https://cdn.example/art/{index}.jpg")),
-            preview_url: if index.is_multiple_of(2) {
-                Some(format!("https://cdn.example/preview/{index}.mp3"))
-            } else {
-                None
-            },
             liked: index.is_multiple_of(5),
             explicit: index.is_multiple_of(11),
             track_number: (index % 20) as u16,
@@ -568,7 +531,6 @@ mod tests {
             album_id: String::new(),
             duration_ms: u32::MAX,
             artwork_url: None,
-            preview_url: Some(String::new()),
             liked: true,
             explicit: false,
             track_number: u16::MAX,
@@ -596,23 +558,86 @@ mod tests {
     }
 
     #[test]
-    fn app_settings_roundtrip_all_qualities() {
-        for quality in [
-            AudioQuality::Low96,
-            AudioQuality::Normal160,
-            AudioQuality::High320,
-        ] {
-            let settings = AppSettings {
-                client_id: "client-ä-123".to_string(),
-                quality,
-                demo_mode: false,
-                show_perf_hud: true,
-                disk_cache_mb: 4096,
-            };
-            let decoded = AppSettings::from_bytes(&settings.to_bytes()).expect("valid settings");
-            assert_eq!(decoded, settings);
-            assert_eq!(decoded.quality, quality);
+    fn app_settings_roundtrip() {
+        let settings = AppSettings {
+            client_id: "client-ä-123".to_string(),
+            demo_mode: false,
+            show_perf_hud: true,
+            disk_cache_mb: 4096,
+        };
+        let decoded = AppSettings::from_bytes(&settings.to_bytes()).expect("valid settings");
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn user_profile_roundtrip_and_truncation_rejection() {
+        let profile = UserProfile {
+            id: "user-ä-1".to_string(),
+            display_name: "User One 🎵".to_string(),
+        };
+        let bytes = profile.to_bytes();
+        assert_eq!(UserProfile::from_bytes(&bytes).unwrap(), profile);
+        for cut in 0..bytes.len() {
+            assert!(
+                UserProfile::from_bytes(&bytes[..cut]).is_err(),
+                "truncation at {cut} of {} must be rejected",
+                bytes.len()
+            );
         }
+    }
+
+    #[test]
+    fn legacy_preview_url_field_is_skipped() {
+        // Old encoders wrote Track field 9 (`preview_url`); the removed field
+        // must keep decoding cleanly so existing caches stay readable.
+        struct LegacyTrack(Track);
+
+        impl TlvPayload for LegacyTrack {
+            const TYPE_TAG: u8 = <Track as TlvPayload>::TYPE_TAG;
+
+            fn write_payload(&self, w: &mut TlvWriter) {
+                self.0.write_payload(w);
+                w.field_str(9, "https://cdn.example/preview.mp3");
+            }
+
+            fn read_payload(_: &mut TlvReader<'_>) -> Result<Self, StoreError> {
+                unreachable!("only used for encoding in this test")
+            }
+        }
+
+        let track = sample_track(3);
+        let bytes = tlv::encode_message(LegacyTrack::TYPE_TAG, &LegacyTrack(track.clone()));
+        assert_eq!(<Track as TlvCodec>::from_bytes(&bytes).unwrap(), track);
+    }
+
+    #[test]
+    fn legacy_audio_quality_field_is_skipped() {
+        // Old encoders wrote AppSettings field 2 (the removed AudioQuality
+        // toggle); it must be ignored rather than rejected.
+        struct LegacySettings(AppSettings);
+
+        impl TlvPayload for LegacySettings {
+            const TYPE_TAG: u8 = <AppSettings as TlvPayload>::TYPE_TAG;
+
+            fn write_payload(&self, w: &mut TlvWriter) {
+                self.0.write_payload(w);
+                w.field(2, &[2]); // AudioQuality::High320 in the old encoding
+            }
+
+            fn read_payload(_: &mut TlvReader<'_>) -> Result<Self, StoreError> {
+                unreachable!("only used for encoding in this test")
+            }
+        }
+
+        let settings = AppSettings {
+            client_id: "legacy".to_string(),
+            demo_mode: false,
+            show_perf_hud: true,
+            disk_cache_mb: 64,
+        };
+        let bytes =
+            tlv::encode_message(LegacySettings::TYPE_TAG, &LegacySettings(settings.clone()));
+        assert_eq!(AppSettings::from_bytes(&bytes).unwrap(), settings);
     }
 
     #[test]
@@ -657,12 +682,6 @@ mod tests {
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(AppSettings::from_bytes(&trailing).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_audio_quality_code() {
-        assert!(AudioQuality::from_code(3).is_err());
-        assert!(AudioQuality::from_code(0).is_ok());
     }
 
     #[test]
