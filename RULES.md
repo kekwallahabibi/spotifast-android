@@ -76,3 +76,4 @@ From PR #2 (P1) review rounds:
 - Cross-instance cache invalidation: another activity's in-memory L1 keeps a page until its TTL expires; propagating it needs a shared on-disk invalidation generation.
 - Playlist picker for "add to playlist": the row button currently targets the first playlist; the API call itself is real and reported.
 - Proactive scope-upgrade prompt: a grant saved before a scope was added keeps its old scopes (refresh cannot widen them). A 403 now maps to a fixed "sign in again" message instead of prompting at startup.
+- Cross-activity profile commit: a second activity is a separate process, so the in-process session lock cannot serialize it; it can still replace the shared disk grant between an instance's ownership check and its profile write. A full fix needs an OS file lock or a grant-tagged profile file that restore validates.
