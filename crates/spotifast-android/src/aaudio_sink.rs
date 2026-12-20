@@ -8,10 +8,9 @@
 //! touches a single atomic flag; the event thread observes it and reopens
 //! the stream away from the realtime path.
 //!
-//! Integration note: `spotifast_ui::SpotifastApp` owns its `AudioEngine`
-//! privately with no accessor, so this sink owns a standalone
-//! `Arc<AudioEngine>` (constructed by the event thread in `lib.rs` and
-//! playable through [`AAudioSink::engine`]).
+//! Integration note: the event thread in `lib.rs` constructs the sink from
+//! `SpotifastApp::audio_engine()`, so the sink and the UI share one
+//! `Arc<AudioEngine>`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,6 +30,8 @@ use std::os::raw::c_void;
 /// Shared callback context: the engine (called on the RT thread) plus the
 /// disconnect flag (set on the RT thread, consumed on the event thread).
 pub struct CallbackCtx {
+    /// Consumed by the Android realtime data callback; unread on host builds.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     engine: Arc<AudioEngine>,
     disconnected: AtomicBool,
 }
@@ -57,11 +58,6 @@ impl AAudioSink {
             stream: std::ptr::null_mut(),
             api_level,
         }
-    }
-
-    /// The wrapped engine (e.g. to start demo-synth playback on it).
-    pub fn engine(&self) -> &Arc<AudioEngine> {
-        &self.ctx.engine
     }
 
     /// Whether a stream is currently open.
@@ -311,9 +307,9 @@ mod tests {
     #[test]
     fn sink_wraps_engine_and_starts_closed() {
         let engine = Arc::new(AudioEngine::new());
-        let sink = AAudioSink::new(engine, 35);
-        assert_eq!(sink.engine().sample_rate(), 48_000);
-        assert_eq!(sink.engine().channels(), 2);
+        let sink = AAudioSink::new(Arc::clone(&engine), 35);
+        assert_eq!(engine.sample_rate(), 48_000);
+        assert_eq!(engine.channels(), 2);
         assert!(!sink.is_open());
         assert!(!sink.is_disconnected());
         assert!(!sink.take_disconnected());

@@ -5,7 +5,7 @@
 //! Everything is implemented in 100% safe Rust on top of the workspace crates:
 //! `spotifast-crypto` (Shannon, SHA-1, AES-CTR, bigint DH), `spotifast-codec`
 //! (protobuf/JSON), `spotifast-net` (HTTP/TLS) and `spotifast-store` (tiered
-//! cache, data model, demo content).
+//! cache and data model).
 
 pub mod ap;
 pub mod auth;

@@ -126,6 +126,25 @@ pub fn scroll_delta_to_input(delta_y: f32) -> Option<InputEvent> {
     }
 }
 
+/// Converts pixel [`jni::WindowInsets`] to dp [`spotifast_ui::app::Insets`]
+/// by dividing by `density` (the unit boundary between the platform host
+/// and the UI). Returns `None` for a non-positive or non-finite density.
+pub fn window_insets_to_dp(
+    insets: jni::WindowInsets,
+    density: f32,
+) -> Option<spotifast_ui::app::Insets> {
+    if !density.is_finite() || density <= 0.0 {
+        return None;
+    }
+    let dp = |px: i32| px.max(0) as f32 / density;
+    Some(spotifast_ui::app::Insets {
+        left: dp(insets.left),
+        top: dp(insets.top),
+        right: dp(insets.right),
+        bottom: dp(insets.bottom),
+    })
+}
+
 /// True when `uri` is exactly a `spotifast://callback` OAuth redirect.
 ///
 /// The suffix must be empty or start the query/fragment, so a lookalike host
@@ -199,10 +218,10 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use spotifast_ui::app::{InputEvent, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
 
     use crate::aaudio_sink::AAudioSink;
-    use crate::egl_gles3::EglGlesRenderer;
+    use crate::egl_gles3::{EglGlesRenderer, FrameOutcome};
     use crate::ffi::*;
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
@@ -227,12 +246,19 @@ mod platform {
         WindowDestroyed,
         Pause,
         Resume,
+        ConfigChanged,
         Destroy,
+        /// Window insets in dp (converted at the platform boundary).
+        Insets(Insets),
         Input(InputEvent),
         /// OAuth callback URI delivered by an activity intent.
         DeepLink(String),
     }
 
+    /// Window handle owned by the event thread. `window` holds the one
+    /// `ANativeWindow` reference the event thread acquired for the current
+    /// surface; only the event thread writes and releases it (framework
+    /// callbacks just forward the pointer through the command channel).
     struct SharedInner {
         window: usize,
     }
@@ -247,7 +273,6 @@ mod platform {
         wake_read: c_int,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
-        shared: Arc<Mutex<SharedInner>>,
         input_queue: *mut AInputQueue,
     }
 
@@ -374,6 +399,13 @@ mod platform {
                     log_error(&format!("failed to queue launch intent: {err}"));
                 }
             }
+            // Main-thread insets poll; may be None pre-layout and is retried
+            // on resume/resize/content-rect/config callbacks.
+            if let Some(insets) = read_insets_dp(act, (*act).clazz) {
+                if let Err(err) = tx.send(Command::Insets(insets)) {
+                    log_error(&format!("failed to queue window insets: {err}"));
+                }
+            }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
@@ -383,7 +415,6 @@ mod platform {
                 wake_read: fds[0],
                 cmd_tx: tx,
                 thread: None,
-                shared: Arc::clone(&shared),
                 input_queue: std::ptr::null_mut(),
             });
 
@@ -439,6 +470,7 @@ mod platform {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
+                send_insets_query(act, state);
                 state.send(Command::Resume);
             }
         }
@@ -528,12 +560,11 @@ mod platform {
         act: *mut ANativeActivity,
         window: *mut ANativeWindow,
     ) {
-        // SAFETY: act/window are framework-provided.
+        // SAFETY: act/window are framework-provided. The window reference is
+        // acquired by the event thread when it binds the surface, so the
+        // callback only forwards the pointer.
         unsafe {
             if let Some(state) = state_from(act) {
-                if let Ok(mut inner) = state.shared.lock() {
-                    inner.window = window as usize;
-                }
                 state.send(Command::WindowCreated(window as usize));
             }
         }
@@ -546,6 +577,8 @@ mod platform {
         // SAFETY: act/window are framework-provided.
         unsafe {
             if let Some(state) = state_from(act) {
+                // Retry point: root insets may only exist after layout.
+                send_insets_query(act, state);
                 state.send(Command::WindowResized(window as usize));
             }
         }
@@ -617,7 +650,6 @@ mod platform {
     }
 
     unsafe extern "C" fn cb_on_content_rect_changed(act: *mut ANativeActivity, rect: *const ARect) {
-        let _ = act;
         if !rect.is_null() {
             // SAFETY: rect is a valid framework-provided pointer.
             let rect = unsafe { &*rect };
@@ -626,13 +658,25 @@ mod platform {
                 rect.left, rect.top, rect.right, rect.bottom
             ));
         }
+        // Geometry changed: retry the insets poll (may have been null
+        // pre-layout) on this main-thread callback.
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                send_insets_query(act, state);
+            }
+        }
     }
 
     unsafe extern "C" fn cb_on_configuration_changed(act: *mut ANativeActivity) {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
-                state.send(Command::RedrawNeeded);
+                // Rotation/density change: refresh insets here (main
+                // thread) and let the event thread re-query density and
+                // resize with the new dpi + a redraw.
+                send_insets_query(act, state);
+                state.send(Command::ConfigChanged);
             }
         }
     }
@@ -857,6 +901,44 @@ mod platform {
         }
     }
 
+    /// Reads window insets (px) plus density on the MAIN thread and
+    /// converts to dp. `env`/`activity` must belong to the calling main
+    /// thread (`ANativeActivity.env` is main-thread only). `None` (root
+    /// insets not laid out yet, or density unavailable) is a no-op: the
+    /// caller retries at the next lifecycle/geometry callback.
+    ///
+    /// # Safety
+    /// `act` must be framework-provided on the main thread.
+    unsafe fn read_insets_dp(act: *mut ANativeActivity, activity: JObject) -> Option<Insets> {
+        // SAFETY: act/env validity is the framework main-thread contract.
+        unsafe {
+            if act.is_null() {
+                return None;
+            }
+            let env = (*act).env;
+            if env.is_null() {
+                return None;
+            }
+            let px = jni_helpers::get_window_insets(env, activity, (*act).sdk_version)?;
+            let density = jni_helpers::get_display_density(env, activity)?.clamp(0.5, 4.0);
+            crate::window_insets_to_dp(px, density)
+        }
+    }
+
+    /// Queries insets on the main thread and forwards them to the event
+    /// thread when available.
+    ///
+    /// # Safety
+    /// Same contract as [`read_insets_dp`].
+    unsafe fn send_insets_query(act: *mut ANativeActivity, state: &AppState) {
+        // SAFETY: see read_insets_dp.
+        unsafe {
+            if let Some(insets) = read_insets_dp(act, state.activity_global) {
+                state.send(Command::Insets(insets));
+            }
+        }
+    }
+
     fn drain_wake_pipe(read_fd: c_int) {
         if read_fd < 0 {
             return;
@@ -871,6 +953,30 @@ mod platform {
         }
     }
 
+    /// Makes `shared.window` hold exactly one acquired reference to `window`,
+    /// releasing the previous one first. The event thread is the only writer:
+    /// framework callbacks only forward the pointer.
+    fn track_shared_window(shared: &Arc<Mutex<SharedInner>>, window: usize) {
+        if window == 0 {
+            return;
+        }
+        let previous = match shared.lock() {
+            Ok(mut inner) => std::mem::replace(&mut inner.window, window),
+            Err(_) => return,
+        };
+        if previous == window {
+            return;
+        }
+        // SAFETY: both pointers came from framework window callbacks; the
+        // previous reference (if any) was acquired by this thread.
+        unsafe {
+            ANativeWindow_acquire(window as *mut ANativeWindow);
+            if previous != 0 {
+                ANativeWindow_release(previous as *mut ANativeWindow);
+            }
+        }
+    }
+
     fn release_shared_window(shared: &Arc<Mutex<SharedInner>>) {
         let window = match shared.lock() {
             Ok(mut inner) => {
@@ -881,9 +987,121 @@ mod platform {
             Err(_) => 0,
         };
         if window != 0 {
-            // SAFETY: the reference was acquired in event_loop at creation.
+            // SAFETY: the reference was acquired by `track_shared_window`
+            // on this thread and is released exactly once here.
             unsafe {
                 ANativeWindow_release(window as *mut ANativeWindow);
+            }
+        }
+    }
+
+    /// Binds the renderer to `window`: destroys any surface still bound to the
+    /// previously tracked window, keeps exactly one `ANativeWindow` reference
+    /// in `shared`, recreates the EGL surface on `window` (reusing the kept
+    /// context, program and textures) and rebuilds the renderer with a texture
+    /// reseed when EGL cannot recover.
+    ///
+    /// The surface is always recreated: an existing EGL window surface keeps
+    /// the buffer geometry it was created with (measured on Pixel 9a), so a
+    /// duplicate `WindowCreated` or any `WindowResized` would keep reporting
+    /// the stale size. Destroying it before the old window is released also
+    /// keeps the native window alive for the surface's whole lifetime (EGL 1.4
+    /// requires it).
+    fn bind_window(
+        shared: &Arc<Mutex<SharedInner>>,
+        renderer: &mut Option<EglGlesRenderer>,
+        app: &mut SpotifastApp,
+        window: usize,
+    ) {
+        let win = window as *mut ANativeWindow;
+        if win.is_null() {
+            return;
+        }
+        if let Some(active) = renderer.as_mut() {
+            // SAFETY: the event thread owns the renderer's GL context.
+            unsafe { active.destroy_surface() };
+        }
+        track_shared_window(shared, window);
+
+        if renderer.is_none() {
+            // SAFETY: win is a framework window kept alive by the reference
+            // just tracked in `shared`.
+            match unsafe { EglGlesRenderer::new(win) } {
+                Ok(fresh) => {
+                    *renderer = Some(fresh);
+                    app.reseed_gpu_textures();
+                }
+                Err(e) => log_error(&format!("EGL renderer creation failed: {e}")),
+            }
+            return;
+        }
+
+        let recreate_failed = match renderer.as_mut() {
+            Some(active) => {
+                // SAFETY: the event thread owns the renderer's GL context and
+                // the window reference tracked above.
+                match unsafe { active.recreate_surface(win) } {
+                    Ok(()) => false,
+                    Err(e) => {
+                        log_error(&format!("EGL surface recreation failed: {e}"));
+                        true
+                    }
+                }
+            }
+            None => false,
+        };
+        if !recreate_failed {
+            return;
+        }
+        if let Some(mut old) = renderer.take() {
+            // SAFETY: the event thread owns the renderer's GL context.
+            unsafe { old.teardown() };
+        }
+        // SAFETY: see the creation above.
+        match unsafe { EglGlesRenderer::new(win) } {
+            Ok(fresh) => *renderer = Some(fresh),
+            Err(e) => {
+                log_error(&format!("EGL renderer rebuild failed: {e}"));
+                release_shared_window(shared);
+            }
+        }
+        app.reseed_gpu_textures();
+    }
+
+    /// Pixel size reported by the window itself, or `None` when there is no
+    /// tracked window or it reports a zero dimension.
+    fn window_size(window: usize) -> Option<(u32, u32)> {
+        if window == 0 {
+            return None;
+        }
+        // SAFETY: `window` is the reference kept alive in `shared`; the
+        // getters only read its geometry.
+        let (w, h) = unsafe {
+            (
+                ANativeWindow_getWidth(window as *const ANativeWindow),
+                ANativeWindow_getHeight(window as *const ANativeWindow),
+            )
+        };
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Resizes the app to the bound surface's pixel size and current display
+    /// density. Without a bound surface (window destroyed) this is a no-op.
+    fn resize_app_to_surface(
+        renderer: &Option<EglGlesRenderer>,
+        app: &mut SpotifastApp,
+        vm: *mut JavaVm,
+        activity_global: JObject,
+    ) {
+        if let Some(active) = renderer {
+            // SAFETY: the event thread owns the renderer's GL context.
+            if let Some((w, h)) = unsafe { active.query_size() } {
+                let dpi = query_density(vm, activity_global, w);
+                app.resize(w, h, dpi);
             }
         }
     }
@@ -931,6 +1149,7 @@ mod platform {
             let mut paused = false;
             let mut destroyed = false;
             let mut force_frame = false;
+            let mut context_lost = false;
             let mut last_tick = Instant::now();
             let mut deep_links = DeepLinkDedup::default();
 
@@ -948,37 +1167,44 @@ mod platform {
                     match command {
                         Command::WindowCreated(window) | Command::WindowResized(window) => {
                             force_frame = true;
-                            let win = window as *mut ANativeWindow;
-                            if renderer.is_none() && !win.is_null() {
-                                ANativeWindow_acquire(win);
-                                match EglGlesRenderer::new(win) {
-                                    Ok(new_renderer) => renderer = Some(new_renderer),
-                                    Err(e) => {
-                                        log_error(&format!("EGL renderer creation failed: {e}"));
-                                        ANativeWindow_release(win);
-                                        // Balance the acquire above so the
-                                        // shared-window release stays exactly-once.
-                                        if let Ok(mut inner) = shared.lock() {
-                                            if inner.window == window {
-                                                inner.window = 0;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(active) = &renderer {
-                                if let Some((w, h)) = active.query_size() {
-                                    let dpi = query_density(vm, activity_global, w);
-                                    app.resize(w, h, dpi);
-                                }
-                            }
+                            // A created or resized window invalidates the
+                            // bound surface's buffer geometry: destroy and
+                            // recreate the surface on it (the EGL context,
+                            // program and textures survive), then lay the
+                            // app out for the freshly queried size.
+                            bind_window(&shared, &mut renderer, &mut app, window);
+                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
                         }
                         Command::RedrawNeeded => {
                             force_frame = true;
                         }
+                        Command::Insets(insets) => {
+                            app.set_insets(insets);
+                            force_frame = true;
+                        }
+                        Command::ConfigChanged => {
+                            force_frame = true;
+                            // Rotation may deliver the configuration change
+                            // before (or without) a window-resize callback.
+                            // The bound surface keeps its original buffer
+                            // geometry, so recreate it when the window
+                            // already reports a different size; a pure
+                            // density change leaves the sizes equal and only
+                            // re-runs layout.
+                            let window = shared.lock().map(|inner| inner.window).unwrap_or(0);
+                            let surface = renderer.as_ref().and_then(|active| active.query_size());
+                            let window_px = window_size(window);
+                            if window_px.is_some() && window_px != surface {
+                                bind_window(&shared, &mut renderer, &mut app, window);
+                            }
+                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
+                        }
                         Command::WindowDestroyed => {
-                            if let Some(mut active) = renderer.take() {
-                                active.teardown();
+                            // Keep the renderer (and its GL context, program,
+                            // textures) across window destruction: only the
+                            // surface belongs to the window.
+                            if let Some(active) = &mut renderer {
+                                active.destroy_surface();
                             }
                             release_shared_window(&shared);
                         }
@@ -1022,18 +1248,50 @@ mod platform {
 
                 if !destroyed && !paused {
                     if let Some(active) = &mut renderer {
-                        let uploads = app.take_pending_texture_uploads();
-                        let has_uploads = !uploads.is_empty();
-                        if has_uploads {
-                            active.upload_textures(&uploads);
+                        // GL calls need a current surface: keep the app-side
+                        // uploads pending until a window surface is bound again.
+                        let has_surface = active.has_surface();
+                        let mut has_uploads = false;
+                        if has_surface {
+                            let uploads = app.take_pending_texture_uploads();
+                            has_uploads = !uploads.is_empty();
+                            if has_uploads {
+                                active.upload_textures(&uploads);
+                            }
                         }
                         let dt = last_tick.elapsed().as_secs_f32();
                         let (draw_list, needs_redraw) = app.tick_and_build_frame(dt);
-                        if needs_redraw || has_uploads || force_frame {
-                            active.render_frame(draw_list);
+                        if has_surface && (needs_redraw || has_uploads || force_frame) {
+                            match active.render_frame(draw_list) {
+                                // Only a presented frame satisfies the request:
+                                // keep force_frame when nothing was drawn.
+                                FrameOutcome::Drawn => force_frame = false,
+                                FrameOutcome::Skipped => {}
+                                FrameOutcome::ContextLost => context_lost = true,
+                            }
                         }
-                        force_frame = false;
                     }
+                }
+                if context_lost {
+                    context_lost = false;
+                    log_error("EGL context lost; rebuilding renderer");
+                    if let Some(mut old) = renderer.take() {
+                        old.teardown();
+                    }
+                    let window = shared.lock().map(|inner| inner.window).unwrap_or(0);
+                    if window != 0 {
+                        match EglGlesRenderer::new(window as *mut ANativeWindow) {
+                            Ok(fresh) => {
+                                renderer = Some(fresh);
+                                force_frame = true;
+                            }
+                            Err(e) => {
+                                log_error(&format!("EGL renderer rebuild failed: {e}"));
+                                release_shared_window(&shared);
+                            }
+                        }
+                    }
+                    app.reseed_gpu_textures();
                 }
                 last_tick = Instant::now();
 
@@ -1113,6 +1371,23 @@ mod tests {
         );
         // Key-up never produces input.
         assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_UP, 30, 0), None);
+    }
+
+    #[test]
+    fn insets_px_convert_to_dp_by_density() {
+        let px = jni::WindowInsets {
+            left: 50,
+            top: 25,
+            right: -3,
+            bottom: 100,
+        };
+        let dp = window_insets_to_dp(px, 2.5).expect("valid density");
+        assert_eq!(dp.left, 20.0);
+        assert_eq!(dp.top, 10.0);
+        assert_eq!(dp.right, 0.0);
+        assert_eq!(dp.bottom, 40.0);
+        assert_eq!(window_insets_to_dp(px, 0.0), None);
+        assert_eq!(window_insets_to_dp(px, f32::NAN), None);
     }
 
     #[test]

@@ -428,6 +428,9 @@ pub type JniCallObjectMethodA =
 /// `CallBooleanMethodA` slot (+0x138, index 39).
 pub type JniCallBooleanMethodA =
     unsafe extern "C" fn(*mut JEnv, JObject, JMethodId, *const JValue) -> u8;
+/// `CallIntMethodA` slot (+0x198, index 51).
+pub type JniCallIntMethodA =
+    unsafe extern "C" fn(*mut JEnv, JObject, JMethodId, *const JValue) -> c_int;
 /// `CallVoidMethodA` slot (+0x1f8).
 pub type JniCallVoidMethodA = unsafe extern "C" fn(*mut JEnv, JObject, JMethodId, *const JValue);
 /// `GetFieldID` slot (+0x2f0, index 94).
@@ -501,8 +504,12 @@ pub struct JNINativeInterface {
     pub reserved_37_38: [*mut c_void; 2],
     /// Slot 39, +0x138.
     pub call_boolean_method_a: Option<JniCallBooleanMethodA>,
-    /// Slots 40..=60 (reserved).
-    pub reserved_40_60: [*mut c_void; 21],
+    /// Slots 40..=50 (reserved).
+    pub reserved_40_50: [*mut c_void; 11],
+    /// Slot 51, +0x198.
+    pub call_int_method_a: Option<JniCallIntMethodA>,
+    /// Slots 52..=60 (reserved).
+    pub reserved_52_60: [*mut c_void; 9],
     /// Slot 61, +0x1e8.
     pub call_void_method:
         Option<unsafe extern "C" fn(*mut JEnv, JObject, JMethodId, *const c_void)>,
@@ -1365,6 +1372,7 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, call_object_method_v) == 0x118);
     assert!(std::mem::offset_of!(JNINativeInterface, call_object_method_a) == 0x120);
     assert!(std::mem::offset_of!(JNINativeInterface, call_boolean_method_a) == 0x138);
+    assert!(std::mem::offset_of!(JNINativeInterface, call_int_method_a) == 0x198);
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method) == 0x1e8);
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_v) == 0x1f0);
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_a) == 0x1f8);
@@ -1491,6 +1499,7 @@ mod tests {
         assert_eq!(offset_of!(JNINativeInterface, call_object_method_v), 0x118);
         assert_eq!(offset_of!(JNINativeInterface, call_object_method_a), 0x120);
         assert_eq!(offset_of!(JNINativeInterface, call_boolean_method_a), 0x138);
+        assert_eq!(offset_of!(JNINativeInterface, call_int_method_a), 0x198);
         assert_eq!(offset_of!(JNINativeInterface, call_void_method), 0x1e8);
         assert_eq!(offset_of!(JNINativeInterface, call_void_method_v), 0x1f0);
         assert_eq!(offset_of!(JNINativeInterface, call_void_method_a), 0x1f8);

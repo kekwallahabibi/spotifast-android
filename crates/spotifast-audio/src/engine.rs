@@ -1,4 +1,4 @@
-//! Lock-free audio playback engine bridging decode/synth worker threads and a
+//! Lock-free audio playback engine bridging a decode worker thread and a
 //! real-time audio callback (e.g. Android AAudio or [`HeadlessSink`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::dsp::{LinearResampler, SynthDemoTrack};
+use crate::dsp::LinearResampler;
 use crate::ringbuf::{spsc_channel, SpscConsumer, SpscProducer};
 use crate::vorbis::{decode_ogg_vorbis, DecodedPcm};
 use crate::AudioError;
@@ -100,11 +100,6 @@ pub struct PlaybackSnapshot {
     pub track_id: String,
 }
 
-enum SourceSpec {
-    Pcm(Arc<DecodedPcm>),
-    Synth { seed: u32, duration_ms: u32 },
-}
-
 struct SharedState {
     playing: AtomicBool,
     position_frames: AtomicU64,
@@ -120,8 +115,8 @@ struct SharedState {
     track_id: Mutex<String>,
 }
 
-/// Real-time-safe audio playback engine with background decode/synth worker
-/// and lock-free SPSC sample transport.
+/// Real-time-safe audio playback engine with background decode worker and
+/// lock-free SPSC sample transport.
 pub struct AudioEngine {
     sample_rate: u32,
     channels: u16,
@@ -185,6 +180,12 @@ impl AudioEngine {
     }
 
     /// Decodes an Ogg Vorbis track and starts streaming it through the SPSC buffer.
+    ///
+    /// Rule 2 decision (integration R1): kept as gated-P4 infrastructure. In-app
+    /// playback is the AP/streaming path behind the Rule 8.2 decision gate
+    /// (AGENTS.md §9 P4); the synthesized sample source that used to drive this
+    /// was removed, so outside tests the only caller is `play_ogg -> play_pcm`. Do not delete
+    /// before the P4 spike verdict, and do not wire it to remote-control UI.
     pub fn play_ogg(
         &self,
         track_id: impl Into<String>,
@@ -196,19 +197,15 @@ impl AudioEngine {
     }
 
     /// Plays an already-decoded PCM buffer with resampling to the engine rate.
+    ///
+    /// Rule 2 decision (integration R1): gated-P4 infrastructure, see
+    /// [`Self::play_ogg`]. `UI::audio_engine()` has a real caller
+    /// (`spotifast-android/src/lib.rs`), but no product path decodes and feeds PCM
+    /// yet.
     pub fn play_pcm(&self, track_id: impl Into<String>, pcm: DecodedPcm) {
         let frames = pcm.samples.len() / pcm.channels.max(1) as usize;
         let duration_ms = ((frames as u64 * 1000) / pcm.sample_rate.max(1) as u64) as u32;
-        self.start_source(track_id.into(), duration_ms, SourceSpec::Pcm(Arc::new(pcm)));
-    }
-
-    /// Plays a procedural warm polyphonic chord synth track (offline demo mode).
-    pub fn play_demo_synth(&self, track_id: impl Into<String>, seed: u32, duration_ms: u32) {
-        self.start_source(
-            track_id.into(),
-            duration_ms,
-            SourceSpec::Synth { seed, duration_ms },
-        );
+        self.start_source(track_id.into(), duration_ms, Arc::new(pcm));
     }
 
     fn reclaim_producer(&self) -> SpscProducer {
@@ -226,7 +223,7 @@ impl AudioEngine {
             .expect("SPSC producer must be available after worker join")
     }
 
-    fn start_source(&self, track_id: String, duration_ms: u32, spec: SourceSpec) {
+    fn start_source(&self, track_id: String, duration_ms: u32, pcm: Arc<DecodedPcm>) {
         let new_gen = self.state.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let mut producer = self.reclaim_producer();
 
@@ -253,7 +250,7 @@ impl AudioEngine {
         let handle = thread::Builder::new()
             .name("spotifast-audio-decode".into())
             .spawn(move || {
-                worker_loop(spec, out_sr, out_ch, new_gen, &state, &mut producer);
+                worker_loop(pcm, out_sr, out_ch, new_gen, &state, &mut producer);
                 producer
             })
             .expect("spawn audio worker");
@@ -415,119 +412,64 @@ impl Drop for AudioEngine {
 }
 
 fn worker_loop(
-    spec: SourceSpec,
+    pcm: Arc<DecodedPcm>,
     out_sr: u32,
     out_ch: usize,
     gen: u64,
     state: &SharedState,
     producer: &mut SpscProducer,
 ) {
-    match spec {
-        SourceSpec::Pcm(pcm) => {
-            let in_ch = pcm.channels.max(1) as usize;
-            let in_frames = pcm.samples.len() / in_ch;
-            let mut cursor_frame = 0usize;
-            let mut resampler = LinearResampler::new(pcm.sample_rate, out_sr, out_ch as u16);
-            let mut converted = Vec::with_capacity(4096 * out_ch);
-            let mut resampled = Vec::with_capacity(4096 * out_ch);
-            let chunk_frames = 1024usize;
+    let in_ch = pcm.channels.max(1) as usize;
+    let in_frames = pcm.samples.len() / in_ch;
+    let mut cursor_frame = 0usize;
+    let mut resampler = LinearResampler::new(pcm.sample_rate, out_sr, out_ch as u16);
+    let mut converted = Vec::with_capacity(4096 * out_ch);
+    let mut resampled = Vec::with_capacity(4096 * out_ch);
+    let chunk_frames = 1024usize;
 
-            while !state.stop_worker.load(Ordering::Acquire)
-                && state.generation.load(Ordering::Acquire) == gen
-            {
-                if state.seek_pending.swap(false, Ordering::AcqRel) {
-                    let target_out = state.seek_target_frames.load(Ordering::Acquire);
-                    let target_in = (target_out * pcm.sample_rate as u64) / out_sr.max(1) as u64;
-                    cursor_frame = (target_in as usize).min(in_frames);
-                    resampler.reset();
-                    resampled.clear();
-                }
+    while !state.stop_worker.load(Ordering::Acquire)
+        && state.generation.load(Ordering::Acquire) == gen
+    {
+        if state.seek_pending.swap(false, Ordering::AcqRel) {
+            let target_out = state.seek_target_frames.load(Ordering::Acquire);
+            let target_in = (target_out * pcm.sample_rate as u64) / out_sr.max(1) as u64;
+            cursor_frame = (target_in as usize).min(in_frames);
+            resampler.reset();
+            resampled.clear();
+        }
 
-                if cursor_frame >= in_frames {
-                    // Wait briefly for possible seek; otherwise stay idle.
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
+        if cursor_frame >= in_frames {
+            // Wait briefly for possible seek; otherwise stay idle.
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
 
-                let end = (cursor_frame + chunk_frames).min(in_frames);
-                converted.clear();
-                for f in cursor_frame..end {
-                    let base = f * in_ch;
-                    for c in 0..out_ch {
-                        let src_c = if c < in_ch { c } else { in_ch - 1 };
-                        converted.push(pcm.samples[base + src_c]);
-                    }
-                }
-                cursor_frame = end;
-
-                resampled.clear();
-                resampler.process(&converted, &mut resampled);
-
-                let mut written = 0usize;
-                while written < resampled.len()
-                    && !state.stop_worker.load(Ordering::Acquire)
-                    && state.generation.load(Ordering::Acquire) == gen
-                {
-                    if state.seek_pending.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let n = producer.push_slice(&resampled[written..]);
-                    written += n;
-                    if n == 0 {
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                }
+        let end = (cursor_frame + chunk_frames).min(in_frames);
+        converted.clear();
+        for f in cursor_frame..end {
+            let base = f * in_ch;
+            for c in 0..out_ch {
+                let src_c = if c < in_ch { c } else { in_ch - 1 };
+                converted.push(pcm.samples[base + src_c]);
             }
         }
-        SourceSpec::Synth { seed, duration_ms } => {
-            let mut synth = SynthDemoTrack::new(out_sr, seed, duration_ms);
-            let mut buf = vec![0.0f32; 1024 * out_ch.max(2)];
-            let mut out_buf = vec![0.0f32; 1024 * out_ch];
+        cursor_frame = end;
 
-            while !state.stop_worker.load(Ordering::Acquire)
-                && state.generation.load(Ordering::Acquire) == gen
-            {
-                if state.seek_pending.swap(false, Ordering::AcqRel) {
-                    let target_out = state.seek_target_frames.load(Ordering::Acquire) as usize;
-                    synth.seek_frame(target_out);
-                }
-                if synth.is_finished() {
-                    thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                let frames = synth.render_stereo(&mut buf[..1024 * 2]);
-                if frames == 0 {
-                    continue;
-                }
-                let slice = if out_ch == 2 {
-                    &buf[..frames * 2]
-                } else {
-                    for f in 0..frames {
-                        for c in 0..out_ch {
-                            out_buf[f * out_ch + c] = if c == 0 {
-                                (buf[f * 2] + buf[f * 2 + 1]) * 0.5
-                            } else {
-                                buf[f * 2 + (c % 2)]
-                            };
-                        }
-                    }
-                    &out_buf[..frames * out_ch]
-                };
+        resampled.clear();
+        resampler.process(&converted, &mut resampled);
 
-                let mut written = 0usize;
-                while written < slice.len()
-                    && !state.stop_worker.load(Ordering::Acquire)
-                    && state.generation.load(Ordering::Acquire) == gen
-                {
-                    if state.seek_pending.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let n = producer.push_slice(&slice[written..]);
-                    written += n;
-                    if n == 0 {
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                }
+        let mut written = 0usize;
+        while written < resampled.len()
+            && !state.stop_worker.load(Ordering::Acquire)
+            && state.generation.load(Ordering::Acquire) == gen
+        {
+            if state.seek_pending.load(Ordering::Acquire) {
+                break;
+            }
+            let n = producer.push_slice(&resampled[written..]);
+            written += n;
+            if n == 0 {
+                thread::sleep(Duration::from_millis(4));
             }
         }
     }
@@ -536,40 +478,6 @@ fn worker_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn engine_demo_synth_and_rt_callback() {
-        let engine = AudioEngine::new();
-        engine.play_demo_synth("demo-1", 3, 5_000);
-        // Let background worker prefill the lock-free SPSC ring buffer.
-        let mut waited = 0;
-        while engine.snapshot().buffered_pct < 10.0 && waited < 200 {
-            thread::sleep(Duration::from_millis(5));
-            waited += 1;
-        }
-        let mut out = vec![0.0f32; 1024 * 2];
-        // Advance past the initial soft fade-in ramp (120 ms).
-        for _ in 0..8 {
-            engine.render_callback_f32(&mut out);
-        }
-        let snap = engine.snapshot();
-        assert!(snap.playing);
-        assert_eq!(snap.track_id, "demo-1");
-        assert!(snap.duration_ms == 5_000);
-        assert!(snap.rms_left > 0.01 && snap.rms_right > 0.01);
-        assert!(snap.position_ms > 0);
-
-        engine.set_volume(0.5);
-        engine.toggle_play_pause();
-        assert!(!engine.snapshot().playing);
-        engine.render_callback_f32(&mut out);
-        assert!(out.iter().all(|&s| s == 0.0));
-
-        engine.seek_ms(2_500);
-        assert_eq!(engine.snapshot().position_ms, 2_500);
-        engine.stop();
-        assert!(!engine.snapshot().playing);
-    }
 
     #[test]
     fn headless_sink_drains_ringbuf() {
@@ -586,5 +494,54 @@ mod tests {
         sink.read_samples(&mut buf);
         assert_eq!(buf, [0.0; 4]);
         sink.stop().unwrap();
+    }
+
+    #[test]
+    fn pcm_playback_drives_rt_callback() {
+        let engine = AudioEngine::new();
+        let sample_rate = 48_000u32;
+        let channels = 2u16;
+        let samples: Vec<f32> = (0..sample_rate as usize)
+            .flat_map(|i| {
+                let s = (i as f32 * 440.0 * std::f32::consts::TAU / sample_rate as f32).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        engine.play_pcm(
+            "pcm-1",
+            DecodedPcm {
+                sample_rate,
+                channels,
+                samples,
+            },
+        );
+
+        // Let the background worker prefill the lock-free SPSC ring buffer.
+        let mut waited = 0;
+        while engine.snapshot().buffered_pct < 10.0 && waited < 200 {
+            thread::sleep(Duration::from_millis(5));
+            waited += 1;
+        }
+
+        let mut out = vec![0.0f32; 1024 * channels as usize];
+        for _ in 0..8 {
+            engine.render_callback_f32(&mut out);
+        }
+        assert!(out.iter().any(|&s| s != 0.0));
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        let snap = engine.snapshot();
+        assert!(snap.playing);
+        assert_eq!(snap.track_id, "pcm-1");
+        assert_eq!(snap.duration_ms, 1_000);
+        assert!(snap.rms_left > 0.01 && snap.rms_right > 0.01);
+        assert!(snap.position_ms > 0);
+
+        engine.toggle_play_pause();
+        assert!(!engine.snapshot().playing);
+        engine.render_callback_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        engine.stop();
+        assert!(!engine.snapshot().playing);
     }
 }

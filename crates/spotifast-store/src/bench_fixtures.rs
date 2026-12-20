@@ -1,10 +1,10 @@
-//! Deterministic demo content: home feed, playlists, a 10,000-track stress
+//! Deterministic fixtures for benchmarks and tests: a 10,000-track stress
 //! dataset and vibrant procedural album art. Everything is generated without
-//! I/O so the app looks and scrolls great fully offline.
+//! I/O. This is not product content and is never shown as the user's library.
 
 use spotifast_codec::image::RgbaImage;
 
-use crate::model::{Album, HomeFeed, Playlist, Track};
+use crate::model::Track;
 
 /// Small deterministic xorshift RNG (no external crates).
 struct Rng(u64);
@@ -159,7 +159,7 @@ fn generated_track(rng: &mut Rng, index: usize) -> Track {
         artist: artist.to_string(),
         album: album.to_string(),
         album_id: format!("alb{:04}", index % ALBUMS.len()),
-        artist_id: format!("demo-artist-{artist_index:02}"),
+        artist_id: format!("fixture-artist-{artist_index:02}"),
         duration_ms: 48_000 + rng.below(240_000),
         artwork_url: None,
         liked: index.is_multiple_of(3),
@@ -179,114 +179,6 @@ pub fn build_stress_liked_tracks(count: usize) -> Vec<Track> {
         tracks.push(track);
     }
     tracks
-}
-
-const PLAYLIST_SPECS: &[(&str, &str, u32)] = &[
-    (
-        "Late Night Drive",
-        "Neon-lit synthwave for empty highways.",
-        0xFF2D6BFF,
-    ),
-    (
-        "Focus Flow",
-        "Deep, steady beats that disappear into the background.",
-        0xFF18B7A0,
-    ),
-    (
-        "Golden Hour",
-        "Warm acoustic glow for the last light of the day.",
-        0xFFE9A23B,
-    ),
-    (
-        "Rainy Window",
-        "Soft lo-fi textures and gentle piano.",
-        0xFF5C7CE0,
-    ),
-    (
-        "Weekend Reset",
-        "Bright indie pop to shake off the week.",
-        0xFFE0507A,
-    ),
-    (
-        "Slow Saturday",
-        "Mellow jazz and soul for unhurried mornings.",
-        0xFF9B6BE0,
-    ),
-    (
-        "Discover Weekly",
-        "Fresh finds picked for your taste.",
-        0xFF1ED760,
-    ),
-    (
-        "Liked Songs",
-        "Everything you have ever hearted.",
-        0xFF4B7BE5,
-    ),
-];
-
-/// Eight curated demo playlists with deterministic tracks.
-pub fn build_demo_playlists() -> Vec<Playlist> {
-    let mut rng = Rng::new(0xD3D0_71A7);
-    PLAYLIST_SPECS
-        .iter()
-        .enumerate()
-        .map(|(index, (name, description, accent))| {
-            let track_count = 8 + rng.below(9); // 8..=16
-            let tracks: Vec<Track> = (0..track_count)
-                .map(|offset| generated_track(&mut rng, index * 37 + offset as usize))
-                .collect();
-            Playlist {
-                id: format!("pl{index:03}"),
-                name: (*name).to_string(),
-                description: (*description).to_string(),
-                owner: "Spotifast".to_string(),
-                track_count: tracks.len() as u32,
-                artwork_url: None,
-                accent_color: *accent,
-                tracks,
-            }
-        })
-        .collect()
-}
-
-/// A complete demo home feed so the UI has real content without a network.
-pub fn build_demo_home() -> HomeFeed {
-    let playlists = build_demo_playlists();
-    let mut rng = Rng::new(0x40E3_5EED);
-
-    let recently_played: Vec<Track> = (0..12)
-        .map(|index| generated_track(&mut rng, index))
-        .collect();
-    let new_releases: Vec<Album> = (0..8)
-        .map(|index| {
-            let name = ALBUMS[index % ALBUMS.len()];
-            let artist = ARTISTS[index % ARTISTS.len()];
-            let tracks: Vec<Track> = (0..5 + index % 4)
-                .map(|offset| generated_track(&mut rng, 100 + index * 10 + offset))
-                .collect();
-            let index32 = index as u32;
-            let red = 0x30 + index32.wrapping_mul(0x11);
-            let green = 0x60 + index32.wrapping_mul(0x07);
-            let blue = 0x90 + index32.wrapping_mul(0x05);
-            Album {
-                id: format!("alb{index:04}"),
-                name: name.to_string(),
-                artist: artist.to_string(),
-                year: 2019 + (index % 7) as u16,
-                artwork_url: None,
-                accent_color: 0xFF00_0000 | (red << 16) | (green << 8) | blue,
-                tracks,
-            }
-        })
-        .collect();
-
-    HomeFeed {
-        greeting: "Good evening".to_string(),
-        quick_picks: playlists.iter().take(6).cloned().collect(),
-        recently_played,
-        new_releases,
-        made_for_you: playlists.iter().skip(2).take(6).cloned().collect(),
-    }
 }
 
 /// Rich multi-stop gradient plus geometric cover art, fully deterministic.
@@ -446,7 +338,6 @@ fn hash2(x: u32, y: u32, seed: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::HomeFeed;
     use std::collections::HashSet;
     use std::time::Instant;
 
@@ -494,38 +385,6 @@ mod tests {
             best.as_millis() < budget_ms,
             "10k track generation took {best:?} (budget {budget_ms}ms)"
         );
-    }
-
-    #[test]
-    fn demo_playlists_are_consistent() {
-        let playlists = build_demo_playlists();
-        assert_eq!(playlists.len(), 8);
-        for playlist in &playlists {
-            assert!(!playlist.name.is_empty());
-            assert!(!playlist.tracks.is_empty());
-            assert_eq!(playlist.track_count, playlist.tracks.len() as u32);
-            assert_ne!(playlist.accent_color, 0);
-        }
-        let unique: HashSet<&str> = playlists.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(unique.len(), playlists.len());
-    }
-
-    #[test]
-    fn demo_home_has_content_in_every_section() {
-        let home = build_demo_home();
-        assert!(!home.greeting.is_empty());
-        assert!(!home.quick_picks.is_empty());
-        assert!(!home.recently_played.is_empty());
-        assert!(!home.new_releases.is_empty());
-        assert!(!home.made_for_you.is_empty());
-        assert!(home
-            .new_releases
-            .iter()
-            .all(|album| !album.tracks.is_empty()));
-
-        // And it survives the compact binary codec unchanged.
-        let decoded = HomeFeed::from_bytes(&home.to_bytes()).expect("demo home roundtrip");
-        assert_eq!(decoded, home);
     }
 
     #[test]

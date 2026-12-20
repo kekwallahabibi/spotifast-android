@@ -15,13 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use spotifast_audio::engine::{AudioEngine, PlaybackSnapshot};
+use spotifast_audio::engine::AudioEngine;
 use spotifast_codec::image::RgbaImage;
 use spotifast_spotify::client::SpotifyClient;
 use spotifast_spotify::SpotifyError;
-use spotifast_store::demo_data::{
-    build_demo_home, build_demo_playlists, build_stress_liked_tracks, generate_procedural_album_art,
-};
 use spotifast_store::model::{
     Album, AppSettings, HomeFeed, PlaybackDevice, Playlist, RemotePlaybackState, RepeatMode,
     SearchResults, Track, UserProfile,
@@ -56,8 +53,6 @@ pub const COLOR_TEXT_FAINT: u32 = 0xFF72_7272;
 pub const COLOR_DIVIDER: u32 = 0x1AFF_FFFF;
 /// Playback bar background.
 pub const COLOR_TRACK_BG: u32 = 0x33FF_FFFF;
-/// Demo-mode badge: amber marks content that is not the real account.
-pub const COLOR_DEMO_BADGE: u32 = 0xFFE9_A23B;
 /// Error feedback (auth failures, unreadable session).
 pub const COLOR_ERROR: u32 = 0xFFE0_507A;
 
@@ -65,9 +60,8 @@ pub const COLOR_ERROR: u32 = 0xFFE0_507A;
 // Public event types
 // ---------------------------------------------------------------------------
 
-/// A top-level screen. `PlaylistDetail` carries an index into the active
-/// playlist list (demo or live, never mixed); album and artist screens carry
-/// the Spotify id they show.
+/// A top-level screen. `PlaylistDetail` carries an index into the live
+/// playlist list; album and artist screens carry the Spotify id they show.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Home,
@@ -260,17 +254,10 @@ struct PointerState {
 #[derive(Clone, Debug, PartialEq)]
 enum TapAction {
     Tab(Screen),
-    PlayLiked(usize),
-    PlayHome(usize),
-    PlayPlaylist(usize, usize),
-    OpenPlaylist(usize),
     PlayPause,
     NextTrack,
     PrevTrack,
     SeekBar,
-    ToggleLikeRow(usize),
-    ToggleLikeCurrent,
-    ToggleDemoMode,
     TogglePerfHud,
     ToggleShuffle,
     ToggleRepeat,
@@ -372,22 +359,16 @@ pub struct PerfSummary {
 // Texture registry
 // ---------------------------------------------------------------------------
 
-/// Edge length of procedural demo artwork.
-const ART_SIZE: u32 = 96;
 /// Maximum number of live (URL-keyed) artwork textures kept decoded.
 const MAX_ART_TEXTURES: usize = 96;
 
-/// Album-art texture pool with two strictly separated sources.
+/// Album-art texture pool keyed by CDN URL.
 ///
-/// * Demo mode: procedural art keyed by a 32-bit seed.
-/// * Live account: decoded artwork keyed by URL, LRU-bounded to
-///   [`MAX_ART_TEXTURES`] entries so memory never grows with the session.
-///
-/// Texture ids are reused after eviction: both renderers replace a texture by
-/// id, so the GPU/software registry stays bounded too.
+/// Decoded artwork is LRU-bounded to [`MAX_ART_TEXTURES`] entries so memory
+/// never grows with the session. Texture ids are reused after eviction: both
+/// renderers replace a texture by id, so the GPU/software registry stays
+/// bounded too.
 struct TextureRegistry {
-    /// Procedural demo art keyed by `seed % MAX_ART_TEXTURES`.
-    demo_by_seed: HashMap<u32, u32>,
     /// Live artwork keyed by its (immutable) CDN URL.
     live_by_url: HashMap<String, u32>,
     /// LRU order of `live_by_url` keys, oldest first.
@@ -405,7 +386,6 @@ struct TextureRegistry {
 impl TextureRegistry {
     fn new() -> Self {
         Self {
-            demo_by_seed: HashMap::new(),
             live_by_url: HashMap::new(),
             live_order: VecDeque::new(),
             in_flight: HashSet::new(),
@@ -422,20 +402,6 @@ impl TextureRegistry {
         }
         let id = self.next_id;
         self.next_id += 1;
-        id
-    }
-
-    /// Returns the texture id for a demo seed, generating the art on first
-    /// use. Only called in Demo mode (Rule 1).
-    fn demo_texture(&mut self, seed: u32) -> u32 {
-        let key = seed % MAX_ART_TEXTURES as u32;
-        if let Some(&id) = self.demo_by_seed.get(&key) {
-            return id;
-        }
-        let id = self.allocate_id();
-        let art = generate_procedural_album_art(seed, ART_SIZE);
-        self.pending.push((id, art));
-        self.demo_by_seed.insert(key, id);
         id
     }
 
@@ -491,18 +457,34 @@ impl TextureRegistry {
         self.failed.insert(url.to_string());
     }
 
-    /// Drops every artwork texture (mode switch, logout, account switch).
+    /// Drops every artwork texture (logout, account switch).
     fn clear_artwork(&mut self) {
         let ids = self
-            .demo_by_seed
+            .live_by_url
             .drain()
             .map(|(_, id)| id)
-            .chain(self.live_by_url.drain().map(|(_, id)| id))
             .collect::<Vec<_>>();
         self.free_ids.extend(ids);
         self.live_order.clear();
         self.in_flight.clear();
         self.failed.clear();
+    }
+
+    /// Re-seeds GPU state after the renderer lost its GL objects (window
+    /// recreate, context loss): queues the glyph atlas again and forgets every
+    /// cached artwork id so live art re-fetches. Pending artwork uploads are
+    /// dropped too: their ids are being forgotten, so uploading them would
+    /// orphan textures nothing can evict later.
+    fn reseed_all(&mut self) {
+        self.live_by_url.clear();
+        self.live_order.clear();
+        self.in_flight.clear();
+        self.failed.clear();
+        self.free_ids.clear();
+        self.next_id = 2;
+        self.pending.clear();
+        self.pending
+            .push((font::ATLAS_TEXTURE_ID, font::atlas_image().clone()));
     }
 
     fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
@@ -514,52 +496,6 @@ impl TextureRegistry {
     fn clear_in_flight(&mut self) {
         self.in_flight.clear();
     }
-}
-
-/// Stable FNV-1a hash for turning ids/names into texture seeds.
-fn seed_for(text: &str) -> u32 {
-    let mut hash: u32 = 0x811C_9DC5;
-    for byte in text.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
-
-/// ASCII case-insensitive substring search without allocating.
-fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.len() > hay.len() {
-        return false;
-    }
-    for start in 0..=hay.len() - needle.len() {
-        if hay[start..start + needle.len()]
-            .iter()
-            .zip(needle)
-            .all(|(h, n)| h.to_ascii_lowercase() == *n)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let channel = |shift: u32| -> u32 {
-        let ca = ((a >> shift) & 0xFF) as f32;
-        let cb = ((b >> shift) & 0xFF) as f32;
-        ((ca + (cb - ca) * t).round() as u32).min(255) << shift
-    };
-    channel(24) | channel(16) | channel(8) | channel(0)
-}
-
-fn with_alpha(color: u32, alpha: u8) -> u32 {
-    (color & 0x00FF_FFFF) | (u32::from(alpha) << 24)
 }
 
 fn format_time(ms: u32) -> String {
@@ -613,20 +549,6 @@ fn auth_error_text(err: &SpotifyError) -> String {
     }
 }
 
-fn empty_snapshot() -> PlaybackSnapshot {
-    PlaybackSnapshot {
-        playing: false,
-        position_ms: 0,
-        duration_ms: 0,
-        volume: 0.85,
-        rms_left: 0.0,
-        rms_right: 0.0,
-        buffered_pct: 0.0,
-        xruns: 0,
-        track_id: String::new(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Layout constants (logical pixels at dpi-independent scale)
 // ---------------------------------------------------------------------------
@@ -638,38 +560,37 @@ const ROW_H: f32 = 56.0;
 const PAD: f32 = 16.0;
 const TAB_BAR_BG: u32 = 0xFF0A_0A0A;
 const MINI_BG: u32 = 0xFF1F_1F1F;
-const LIB_BANNER_H: f32 = 104.0;
 const SETTINGS_ROW_H: f32 = 62.0;
 const SEARCH_FIELD_H: f32 = 48.0;
-const HOME_CONTENT_H: f32 = 1_180.0;
-const SEARCH_BROWSE_H: f32 = 560.0;
 /// Caps of the live Home sections (height and drawing share them).
 const HOME_RECENT_MAX: usize = 6;
 const HOME_PLAYLIST_MAX: usize = 8;
 const HOME_ALBUM_MAX: usize = 8;
 /// Filter pills, create button and paddings of the live Library.
 const LIB_LIVE_HEADER_H: f32 = 100.0;
-// Six settings rows (two toggles, client id, account, feedback, disk cache)
-// plus the telemetry block and footer.
-const SETTINGS_CONTENT_H: f32 = 6.0 * SETTINGS_ROW_H + 150.0;
+// Five settings rows (perf HUD toggle, client id, account, feedback, disk
+// cache) plus the telemetry block and footer.
+const SETTINGS_CONTENT_H: f32 = 5.0 * SETTINGS_ROW_H + 150.0;
+
+/// System-bar / cutout insets in logical pixels (dp), supplied by the
+/// platform host. Zero means the full surface is usable (host/devices
+/// without edge-to-edge).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
 
 // ---------------------------------------------------------------------------
 // Playback model
 // ---------------------------------------------------------------------------
 
-/// Where playback lives: the local demo synth or Spotify Connect remote
-/// control of another device.
-///
-/// One explicit enum instead of booleans: a frame is exactly one of the two,
-/// and remote state (device, track, progress) exists only in the remote mode.
-enum PlaybackMode {
-    /// Local procedural synth: the only audio the app itself plays.
-    DemoSynth,
-    /// Spotify Connect: commands go to another device, nothing plays here.
-    Remote(Box<RemoteControlState>),
-}
-
 /// Everything the remote-control screens know about the active device.
+///
+/// Playback in this app is Spotify Connect remote control: commands go to
+/// another device and nothing plays here (Rule 1).
 #[derive(Debug)]
 struct RemoteControlState {
     /// Devices of `GET /me/player/devices`.
@@ -765,19 +686,13 @@ pub struct SpotifastApp {
     width: u32,
     height: u32,
     dpi: f32,
+    insets: Insets,
     screen: Screen,
     history: Vec<Screen>,
-    home: HomeFeed,
-    playlists: Vec<Playlist>,
-    liked_tracks: Vec<Track>,
-    now_playing: Option<Track>,
     search_query: String,
-    search_filtered: Vec<usize>,
     search_focused: bool,
     scroll: [ScrollState; SCROLL_SLOTS],
     pointer: PointerState,
-    repeat_mode: RepeatMode,
-    shuffle: bool,
     client_id_focused: bool,
     account_status: AccountStatus,
     settings_error: Option<String>,
@@ -787,9 +702,6 @@ pub struct SpotifastApp {
     /// True when `session_warning` is about a missing profile rather than a
     /// failed disk check.
     profile_warning: bool,
-    /// Set after a demo/account mode change: the content lists are reloaded
-    /// when a screen that shows them is next opened.
-    content_stale: bool,
     /// State of the PKCE attempt whose browser launch is outstanding, so a
     /// launch failure cancels exactly that attempt.
     pending_login_state: Option<String>,
@@ -797,14 +709,14 @@ pub struct SpotifastApp {
     /// must not downgrade its `AuthInProgress` state to a failure.
     login_in_flight: bool,
     audio: Arc<AudioEngine>,
-    /// Single owner of the playback source: local synth or remote control.
-    playback_mode: PlaybackMode,
+    /// Spotify Connect state: devices, active device and playback.
+    remote: RemoteControlState,
     spotify: Arc<SpotifyClient>,
     /// Session generation: requests and results of an older generation are
-    /// discarded after logout, login, demo toggle or account switch.
+    /// discarded after logout, login or account switch.
     session_gen: Arc<AtomicU64>,
     worker: DataWorker,
-    // -- live account data, structurally separate from the demo lists ------
+    // -- live account data --------------------------------------------------
     live_home: HomeFeed,
     live_playlists: Vec<Playlist>,
     live_liked_tracks: Vec<Track>,
@@ -829,14 +741,12 @@ pub struct SpotifastApp {
     search_due: Option<Instant>,
     /// Query of the newest dispatched live search.
     search_requested: String,
-    snapshot: PlaybackSnapshot,
     textures: TextureRegistry,
     draw_list: DrawList,
     tap_targets: Vec<TapTarget>,
     clip: u32,
     visible_rows: usize,
     dirty: bool,
-    time_s: f32,
     cold_start_ms: f64,
     last_frame_us: f64,
     avg_frame_us: f64,
@@ -888,28 +798,7 @@ impl SpotifastApp {
                 AccountStatus::AuthError(format!("Saved session could not be loaded: {err}"))
             }
         };
-        let mut textures = TextureRegistry::new();
-        let (home, playlists) = if spotify.demo_mode() {
-            // Warm the cover-art pool so the very first frame is already rich.
-            let playlists = build_demo_playlists();
-            for playlist in &playlists {
-                textures.demo_texture(seed_for(&playlist.id));
-            }
-            textures.demo_texture(seed_for("hero-discover"));
-            for album_index in 0..8u32 {
-                textures.demo_texture(seed_for(&format!("album-{album_index}")));
-            }
-            (build_demo_home(), playlists)
-        } else {
-            (HomeFeed::default(), Vec::new())
-        };
-        let liked_tracks = if spotify.demo_mode() {
-            build_stress_liked_tracks(10_000)
-        } else {
-            // The synthetic library is demo-only; live lists come from the
-            // worker (built on demand when demo mode is switched back on).
-            Vec::new()
-        };
+        let textures = TextureRegistry::new();
         let audio = Arc::new(AudioEngine::new());
         let width = 1080u32;
         let height = 1920u32;
@@ -917,40 +806,26 @@ impl SpotifastApp {
         draw_list.clear_color = COLOR_BG;
         let session_gen = Arc::new(AtomicU64::new(1));
         let worker = DataWorker::spawn(Arc::clone(&spotify), Arc::clone(&session_gen));
-        // The playback source follows the saved mode from the first frame:
-        // demo synth, or remote control of the account's device.
-        let playback_mode = if spotify.demo_mode() {
-            PlaybackMode::DemoSynth
-        } else {
-            PlaybackMode::Remote(Box::default())
-        };
         let mut app = Self {
             width,
             height,
             dpi: 1.0,
+            insets: Insets::default(),
             screen: Screen::Home,
             history: Vec::new(),
-            home,
-            playlists,
-            liked_tracks,
-            now_playing: None,
             search_query: String::new(),
-            search_filtered: Vec::new(),
             search_focused: false,
             scroll: [ScrollState::default(); SCROLL_SLOTS],
             pointer: PointerState::default(),
-            repeat_mode: RepeatMode::Off,
-            shuffle: false,
             client_id_focused: false,
             account_status,
             settings_error,
             session_warning: None,
             profile_warning: false,
-            content_stale: false,
             pending_login_state: None,
             login_in_flight: false,
             audio,
-            playback_mode,
+            remote: RemoteControlState::default(),
             spotify,
             session_gen,
             worker,
@@ -969,14 +844,12 @@ impl SpotifastApp {
             pending_likes: HashSet::new(),
             search_due: None,
             search_requested: String::new(),
-            snapshot: empty_snapshot(),
             textures,
             draw_list,
             tap_targets: Vec::new(),
             clip: 0,
             visible_rows: 0,
             dirty: true,
-            time_s: 0.0,
             cold_start_ms: 0.0,
             last_frame_us: 0.0,
             avg_frame_us: 0.0,
@@ -1010,6 +883,45 @@ impl SpotifastApp {
             self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
         }
         self.dirty = true;
+    }
+
+    /// Stores platform insets (dp). Non-finite or negative sides become 0;
+    /// an axis whose sides would consume the whole viewport is zeroed by
+    /// [`Self::effective_insets`], so layout never inverts.
+    pub fn set_insets(&mut self, insets: Insets) {
+        let side = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        self.insets = Insets {
+            left: side(insets.left),
+            top: side(insets.top),
+            right: side(insets.right),
+            bottom: side(insets.bottom),
+        };
+        for screen in 0..SCROLL_SLOTS {
+            let max = self.max_scroll_for_slot(screen);
+            self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
+        }
+        self.dirty = true;
+    }
+
+    /// Stored insets clamped to the viewport: each axis is zeroed when its
+    /// sides would leave no room (`left+right < vw`, `top+bottom < vh`).
+    fn effective_insets(&self) -> Insets {
+        let mut insets = self.insets;
+        if insets.left + insets.right >= self.vw() {
+            insets.left = 0.0;
+            insets.right = 0.0;
+        }
+        if insets.top + insets.bottom >= self.vh() {
+            insets.top = 0.0;
+            insets.bottom = 0.0;
+        }
+        insets
     }
 
     /// Handles one input event, returning platform actions to perform.
@@ -1161,7 +1073,6 @@ impl SpotifastApp {
     pub fn tick_and_build_frame(&mut self, dt_secs: f32) -> (&DrawList, bool) {
         let started = Instant::now();
         let dt = dt_secs.clamp(0.0, 0.1);
-        self.time_s += dt;
 
         // Worker results and the debounced search run before layout so the
         // frame already renders the new data.
@@ -1193,7 +1104,6 @@ impl SpotifastApp {
             }
         }
 
-        self.snapshot = self.audio.snapshot();
         let playing = self.playback_is_playing();
         let flinging = self.scroll[slot].velocity.abs() > 1.0;
         let needs_redraw = self.dirty || playing || flinging || self.pointer.down;
@@ -1221,11 +1131,18 @@ impl SpotifastApp {
         self.textures.take_pending()
     }
 
+    /// Re-queues GPU textures after the renderer was rebuilt: the glyph atlas
+    /// is uploaded again and artwork ids are forgotten so they regenerate or
+    /// re-fetch on the next layout.
+    pub fn reseed_gpu_textures(&mut self) {
+        self.textures.reseed_all();
+    }
+
     /// Switches the active screen (used by tests and screenshot tooling).
     pub fn set_screen(&mut self, screen: Screen) {
         let previous = self.screen.clone();
         if let Screen::PlaylistDetail(index) = &screen {
-            if *index >= self.current_playlists().len() {
+            if *index >= self.live_playlists.len() {
                 return;
             }
         }
@@ -1236,17 +1153,6 @@ impl SpotifastApp {
         let is_tab = screen.is_tab();
         let is_search = screen == Screen::Search;
         self.screen = screen;
-        if self.content_stale
-            && matches!(
-                &self.screen,
-                Screen::Home | Screen::Library | Screen::Search | Screen::PlaylistDetail(_)
-            )
-        {
-            // Deferred reload: never do content work while a non-content
-            // screen (Settings) is visible.
-            self.reload_content();
-            self.content_stale = false;
-        }
         if is_tab {
             self.history.clear();
             if !is_search {
@@ -1281,11 +1187,6 @@ impl SpotifastApp {
         self.screen.clone()
     }
 
-    /// Current playback snapshot (position, RMS, playing state).
-    pub fn playback_snapshot(&self) -> PlaybackSnapshot {
-        self.snapshot.clone()
-    }
-
     /// Records the outcome of an OAuth redirect in the account UI state.
     ///
     /// The message is already fixed and token-free ([`WorkError`]): raw
@@ -1299,25 +1200,8 @@ impl SpotifastApp {
                 self.settings_error = None;
                 self.session_warning = None;
                 self.profile_warning = false;
-                // A successful login switches to the account's real data:
-                // stop demo playback and let the next content screen replace
-                // the demo lists instead of relabelling them (R-UI-3).
-                let left_demo = self.spotify.demo_mode();
-                if left_demo {
-                    self.spotify
-                        .update_settings(|settings| settings.demo_mode = false);
-                    self.audio.stop();
-                    self.now_playing = None;
-                    self.snapshot = self.audio.snapshot();
-                    self.persist_settings();
-                    self.content_stale = true;
-                }
                 // A new grant starts a new data session (R-AUTH-7).
                 self.clear_live_data();
-                if left_demo {
-                    // Outside demo mode playback is remote control only.
-                    self.enter_remote_playback();
-                }
                 self.request_screen_data();
             }
             Err(err) => {
@@ -1336,30 +1220,6 @@ impl SpotifastApp {
             }
         }
         self.dirty = true;
-    }
-
-    /// Reloads the demo content lists; live content is requested through the
-    /// worker instead so the event loop never blocks (R-UI-4).
-    fn reload_content(&mut self) {
-        self.textures.clear_artwork();
-        if self.spotify.demo_mode() {
-            self.home = build_demo_home();
-            self.playlists = build_demo_playlists();
-            if self.liked_tracks.is_empty() {
-                // Built lazily: a live session never pays for the synthetic
-                // demo library, and switching back to demo restores it.
-                self.liked_tracks = build_stress_liked_tracks(10_000);
-            }
-            for playlist in &self.playlists {
-                self.textures.demo_texture(seed_for(&playlist.id));
-            }
-            self.refilter_search();
-        } else {
-            self.home = HomeFeed::default();
-            self.playlists.clear();
-            self.liked_tracks.clear();
-            self.search_filtered.clear();
-        }
     }
 
     /// Mirrors the current settings into the client and persists them.
@@ -1392,9 +1252,7 @@ impl SpotifastApp {
                 // Another activity may have re-authorized with the playback
                 // scopes: a block is only valid while the grant lacks them.
                 if self.playback_scopes_granted() {
-                    if let Some(state) = self.remote_mut() {
-                        state.poll_blocked = false;
-                    }
+                    self.remote_mut().poll_blocked = false;
                 }
                 if self.spotify.is_logged_in() {
                     self.account_status =
@@ -1482,8 +1340,8 @@ impl SpotifastApp {
 
     /// Applies every completed worker result of the current generation.
     ///
-    /// Results of an older generation (logout, login, demo toggle, account
-    /// switch happened while the request ran) are discarded, never applied.
+    /// Results of an older generation (logout, login, account switch) are
+    /// discarded, never applied.
     fn drain_worker_results(&mut self) -> bool {
         let mut changed = false;
         while let Some(result) = self.worker.try_recv() {
@@ -1662,24 +1520,19 @@ impl SpotifastApp {
                 }
             },
             WorkResult::Devices { result, .. } => {
-                if let Some(state) = self.remote_mut() {
-                    state.devices_in_flight = false;
-                }
+                self.remote_mut().devices_in_flight = false;
                 match result {
                     Ok(devices) => {
-                        if let Some(state) = self.remote_mut() {
-                            state.devices = devices;
-                            state.devices_loaded = true;
-                            state.devices_error = false;
-                        }
+                        let state = self.remote_mut();
+                        state.devices = devices;
+                        state.devices_loaded = true;
+                        state.devices_error = false;
                         true
                     }
                     Err(err) => {
-                        if let Some(state) = self.remote_mut() {
-                            // The load answered with an error: the list area
-                            // must stop claiming to be loading.
-                            state.devices_error = true;
-                        }
+                        // The load answered with an error: the list area must
+                        // stop claiming to be loading.
+                        self.remote_mut().devices_error = true;
                         self.note_remote_error(&err);
                         self.report_work_error(err);
                         false
@@ -1687,17 +1540,13 @@ impl SpotifastApp {
                 }
             }
             WorkResult::PlaybackState { result, .. } => {
-                if let Some(state) = self.remote_mut() {
-                    state.state_in_flight = false;
-                }
+                self.remote_mut().state_in_flight = false;
                 match result {
                     Ok(playback) => {
                         self.apply_remote_playback(playback);
                         // A command landed while this load was in flight: its
                         // answer may predate the command, so reload now.
-                        let reload = self
-                            .remote_mut()
-                            .is_some_and(|state| std::mem::take(&mut state.reload_pending));
+                        let reload = std::mem::take(&mut self.remote_mut().reload_pending);
                         if reload {
                             self.dispatch_playback_state();
                         }
@@ -1706,9 +1555,7 @@ impl SpotifastApp {
                     Err(err) => {
                         // The reload is moot once the load failed; the next
                         // poll or command starts a fresh one.
-                        if let Some(state) = self.remote_mut() {
-                            state.reload_pending = false;
-                        }
+                        self.remote_mut().reload_pending = false;
                         self.note_remote_error(&err);
                         self.report_work_error(err);
                         false
@@ -1781,12 +1628,10 @@ impl SpotifastApp {
                 set(track);
             }
         }
-        if let Some(track) = self.now_playing.as_mut() {
-            set(track);
-        }
         if let Some(track) = self
             .remote_mut()
-            .and_then(|state| state.playback.as_mut())
+            .playback
+            .as_mut()
             .and_then(|playback| playback.track.as_mut())
         {
             set(track);
@@ -1835,7 +1680,7 @@ impl SpotifastApp {
     ///
     /// Only content the current screen displays is requested (R-UI-4).
     fn request_screen_data(&mut self) {
-        if self.spotify.demo_mode() || !self.spotify.is_logged_in() {
+        if !self.spotify.is_logged_in() {
             return;
         }
         if !self.worker.is_available() {
@@ -1885,30 +1730,11 @@ impl SpotifastApp {
         }
     }
 
-    /// Playlists of the active content mode. Demo and live lists are never
-    /// mixed: the mode selects exactly one source.
-    fn current_playlists(&self) -> &[Playlist] {
-        if self.spotify.demo_mode() {
-            &self.playlists
-        } else {
-            &self.live_playlists
-        }
-    }
-
-    /// Playlist the detail screen shows.
-    ///
-    /// Demo content is addressed by list index; live content is matched by the
-    /// open id, so a late Library refresh that reorders `live_playlists` can
-    /// never pair one playlist's header with another playlist's tracks.
-    fn detail_playlist(&self, index: usize) -> Option<&Playlist> {
-        if self.spotify.demo_mode() {
-            self.playlists.get(index)
-        } else {
-            self.opened_live_playlist()
-        }
-    }
-
     /// The live playlist currently open in `PlaylistDetail`, by id.
+    ///
+    /// Matched by the open id, so a late Library refresh that reorders
+    /// `live_playlists` can never pair one playlist's header with another
+    /// playlist's tracks.
     fn opened_live_playlist(&self) -> Option<&Playlist> {
         let open = self.live_playlist_open.as_deref()?;
         self.live_playlists
@@ -1954,14 +1780,10 @@ impl SpotifastApp {
         }
     }
 
-    /// Re-runs instant demo filtering or schedules the debounced live search.
+    /// Schedules the debounced live search: one request per pause, not per
+    /// keystroke.
     fn search_changed(&mut self) {
-        if self.spotify.demo_mode() {
-            self.refilter_search();
-        } else {
-            // 250 ms debounce: one request per pause, not per keystroke.
-            self.search_due = Some(Instant::now() + Duration::from_millis(250));
-        }
+        self.search_due = Some(Instant::now() + Duration::from_millis(250));
     }
 
     /// Fires the debounced live search once its deadline passed.
@@ -1983,7 +1805,7 @@ impl SpotifastApp {
     /// Sends the current query to the worker (Enter or debounce expiry).
     fn dispatch_live_search(&mut self) {
         self.search_due = None;
-        if self.spotify.demo_mode() || !self.spotify.is_logged_in() {
+        if !self.spotify.is_logged_in() {
             return;
         }
         let query = self.search_query.trim().to_string();
@@ -2001,37 +1823,19 @@ impl SpotifastApp {
 
     // -- Spotify Connect remote control ------------------------------------
 
-    /// Remote state, when the app is in remote mode.
-    fn remote(&self) -> Option<&RemoteControlState> {
-        match &self.playback_mode {
-            PlaybackMode::Remote(state) => Some(state.as_ref()),
-            PlaybackMode::DemoSynth => None,
-        }
+    /// Remote state of the active device.
+    fn remote(&self) -> &RemoteControlState {
+        &self.remote
     }
 
-    /// Mutable remote state, when the app is in remote mode.
-    fn remote_mut(&mut self) -> Option<&mut RemoteControlState> {
-        match &mut self.playback_mode {
-            PlaybackMode::Remote(state) => Some(state.as_mut()),
-            PlaybackMode::DemoSynth => None,
-        }
-    }
-
-    /// Switches to the local synth and drops every remote field.
-    fn enter_demo_playback(&mut self) {
-        self.playback_mode = PlaybackMode::DemoSynth;
-    }
-
-    /// Switches to remote control with a fresh, empty state.
-    fn enter_remote_playback(&mut self) {
-        self.playback_mode = PlaybackMode::Remote(Box::default());
+    /// Mutable remote state.
+    fn remote_mut(&mut self) -> &mut RemoteControlState {
+        &mut self.remote
     }
 
     /// Drops devices, active device and the remote track with the session.
     fn clear_remote_control(&mut self) {
-        if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-            self.enter_remote_playback();
-        }
+        self.remote = RemoteControlState::default();
     }
 
     /// Clears the in-flight flags after a generation bump.
@@ -2039,57 +1843,40 @@ impl SpotifastApp {
     /// A stale worker result is discarded before it is applied, so it can
     /// never clear the flag it set; the flags are reset with the bump.
     fn reset_remote_in_flight(&mut self) {
-        if let Some(state) = self.remote_mut() {
-            state.devices_in_flight = false;
-            state.state_in_flight = false;
-            state.reload_pending = false;
-        }
+        let state = self.remote_mut();
+        state.devices_in_flight = false;
+        state.state_in_flight = false;
+        state.reload_pending = false;
     }
 
-    /// Track the playback UI shows: the demo track or the remote device's.
+    /// Track the remote device shows in the playback UI.
     fn current_track(&self) -> Option<Track> {
-        match &self.playback_mode {
-            PlaybackMode::DemoSynth => self.now_playing.clone(),
-            PlaybackMode::Remote(state) => state
-                .playback
-                .as_ref()
-                .and_then(|playback| playback.track.clone()),
-        }
+        self.remote
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.track.clone())
     }
 
-    /// Whether the active source is playing.
+    /// Whether the remote device is playing.
     fn playback_is_playing(&self) -> bool {
-        match &self.playback_mode {
-            PlaybackMode::DemoSynth => self.snapshot.playing,
-            PlaybackMode::Remote(state) => state
-                .playback
-                .as_ref()
-                .is_some_and(|playback| playback.is_playing),
-        }
+        self.remote
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.is_playing)
     }
 
-    /// Current position: the engine's for the synth, interpolated for remote.
+    /// Interpolated remote position.
     fn playback_position_ms(&self) -> u32 {
-        match &self.playback_mode {
-            PlaybackMode::DemoSynth => self.snapshot.position_ms,
-            PlaybackMode::Remote(_) => self.remote_position_ms(),
-        }
+        self.remote_position_ms()
     }
 
     /// Duration of the current item, 0 when unknown.
     fn playback_duration_ms(&self) -> u32 {
-        match &self.playback_mode {
-            PlaybackMode::DemoSynth => self.snapshot.duration_ms.max(
-                self.now_playing
-                    .as_ref()
-                    .map_or(0, |track| track.duration_ms),
-            ),
-            PlaybackMode::Remote(state) => state
-                .playback
-                .as_ref()
-                .and_then(|playback| playback.track.as_ref())
-                .map_or(0, |track| track.duration_ms),
-        }
+        self.remote
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.track.as_ref())
+            .map_or(0, |track| track.duration_ms)
     }
 
     /// Remote position, interpolated locally while the device plays.
@@ -2097,9 +1884,7 @@ impl SpotifastApp {
     /// The 4 s poll corrects drift; between polls the bar moves smoothly
     /// without a request per frame.
     fn remote_position_ms(&self) -> u32 {
-        let Some(state) = self.remote() else {
-            return 0;
-        };
+        let state = self.remote();
         let duration = state
             .playback
             .as_ref()
@@ -2128,7 +1913,9 @@ impl SpotifastApp {
     fn remote_device_label(&self) -> String {
         match self
             .remote()
-            .and_then(|state| state.playback.as_ref()?.device.as_ref())
+            .playback
+            .as_ref()
+            .and_then(|playback| playback.device.as_ref())
         {
             Some(device) => format!("REMOTE CONTROL · {}", device.label()),
             None => "REMOTE · No active device".to_string(),
@@ -2141,9 +1928,7 @@ impl SpotifastApp {
             return;
         }
         let (wants_devices, wants_state) = {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
+            let state = self.remote_mut();
             let wants_devices = !state.devices_in_flight;
             let wants_state = !state.state_in_flight;
             // OR, never assign: a false `wants_*` means "already outstanding",
@@ -2160,23 +1945,19 @@ impl SpotifastApp {
             (wants_devices, wants_state)
         };
         if wants_devices && !self.send_remote_command(WorkKind::LoadDevices) {
-            if let Some(state) = self.remote_mut() {
-                state.devices_in_flight = false;
-            }
+            self.remote_mut().devices_in_flight = false;
         }
         if wants_state && !self.send_remote_command(WorkKind::LoadPlaybackState) {
-            if let Some(state) = self.remote_mut() {
-                state.state_in_flight = false;
-            }
+            self.remote_mut().state_in_flight = false;
         }
     }
 
     /// Queues a remote command only while a live remote session exists.
     ///
-    /// A tap target laid out before a mode switch or logout must not act now
-    /// (R-UI-6): the guard re-checks the current mode and grant.
+    /// A tap target laid out before a logout must not act now (R-UI-6): the
+    /// guard re-checks the current grant.
     fn send_remote_command(&mut self, kind: WorkKind) -> bool {
-        if self.remote().is_none() || !self.spotify.is_logged_in() {
+        if !self.spotify.is_logged_in() {
             return false;
         }
         if !self.playback_scopes_granted() {
@@ -2202,9 +1983,7 @@ impl SpotifastApp {
         }
         let now = Instant::now();
         let due = {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
+            let state = self.remote_mut();
             !state.state_in_flight
                 && !state.poll_blocked
                 && !state.rate_limited(now)
@@ -2225,9 +2004,7 @@ impl SpotifastApp {
             return;
         }
         {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
+            let state = self.remote_mut();
             if state.state_in_flight {
                 return;
             }
@@ -2235,16 +2012,13 @@ impl SpotifastApp {
             state.last_poll = Some(Instant::now());
         }
         if !self.request_work(WorkKind::LoadPlaybackState) {
-            if let Some(state) = self.remote_mut() {
-                state.state_in_flight = false;
-            }
+            self.remote_mut().state_in_flight = false;
         }
     }
 
     /// Starts remote playback of one track URI (track tap in live mode).
     ///
-    /// The demo synth is never started from a live list (Rule 1): the Web API
-    /// only controls another device.
+    /// The Web API only controls another device: nothing plays in this app.
     fn remote_play_track(&mut self, track: &Track) {
         if track.uri.is_empty() {
             self.live_status = Some("This track cannot be played remotely".to_string());
@@ -2258,18 +2032,11 @@ impl SpotifastApp {
     /// Sends the volume of the remote device, updating the shown value first.
     fn send_remote_volume(&mut self, volume: u8) {
         let created = self.remember_remote_controls(RemoteCommand::SetVolume);
-        let (previous, percent) = {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
-            let previous = state.volume_percent;
-            state.volume_percent = volume.min(100);
-            (previous, state.volume_percent)
-        };
+        let previous = self.remote.volume_percent;
+        self.remote.volume_percent = volume.min(100);
+        let percent = self.remote.volume_percent;
         if !self.send_remote_command(WorkKind::RemoteSetVolume(percent)) {
-            if let Some(state) = self.remote_mut() {
-                state.volume_percent = previous;
-            }
+            self.remote.volume_percent = previous;
             if created {
                 // Nothing is pending for this dispatch: its record would only
                 // mislead a later revert. An earlier command keeps its own.
@@ -2285,29 +2052,32 @@ impl SpotifastApp {
     /// Returns whether this call created the record, so a refused dispatch
     /// retires only its own record and never an earlier command's.
     fn remember_remote_controls(&mut self, command: RemoteCommand) -> bool {
-        let current = self.remote().map(|state| RemoteControls {
-            shuffle: state.shuffle,
-            repeat: state.repeat,
-            volume_percent: state.volume_percent,
-            progress_base_ms: state.progress_base_ms,
-            progress_at: state.progress_at,
-        });
-        if let (Some(current), Some(state)) = (current, self.remote_mut()) {
-            // One record per command kind: a burst of taps shares the values
-            // from before the burst instead of an intermediate optimistic one.
-            if !state.revert.iter().any(|(pending, _)| *pending == command) {
-                state.revert.push((command, current));
-                return true;
-            }
+        let current = RemoteControls {
+            shuffle: self.remote.shuffle,
+            repeat: self.remote.repeat,
+            volume_percent: self.remote.volume_percent,
+            progress_base_ms: self.remote.progress_base_ms,
+            progress_at: self.remote.progress_at,
+        };
+        // One record per command kind: a burst of taps shares the values
+        // from before the burst instead of an intermediate optimistic one.
+        if !self
+            .remote
+            .revert
+            .iter()
+            .any(|(pending, _)| *pending == command)
+        {
+            self.remote.revert.push((command, current));
+            return true;
         }
         false
     }
 
     /// Retires the rollback record of a command that landed.
     fn confirm_remote_controls(&mut self, command: RemoteCommand) {
-        if let Some(state) = self.remote_mut() {
-            state.revert.retain(|(pending, _)| *pending != command);
-        }
+        self.remote
+            .revert
+            .retain(|(pending, _)| *pending != command);
     }
 
     /// Restores the controls shown before a rejected command.
@@ -2317,9 +2087,7 @@ impl SpotifastApp {
     /// Other pending records survive: a playback answer without control
     /// values must not discard them.
     fn reconcile_remote_controls(&mut self, command: RemoteCommand) {
-        let Some(state) = self.remote_mut() else {
-            return;
-        };
+        let state = self.remote_mut();
         let Some(index) = state
             .revert
             .iter()
@@ -2338,9 +2106,7 @@ impl SpotifastApp {
     /// Installs a new `GET /me/player` answer and restarts interpolation.
     fn apply_remote_playback(&mut self, playback: Option<RemotePlaybackState>) {
         let owned_notice = {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
+            let state = self.remote_mut();
             state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
             state.progress_at = Some(Instant::now());
             // A successful answer proves the cooldown passed.
@@ -2391,9 +2157,7 @@ impl SpotifastApp {
 
     /// Reacts to a failed remote request without rendering its raw text.
     fn note_remote_error(&mut self, err: &WorkError) {
-        let Some(state) = self.remote_mut() else {
-            return;
-        };
+        let state = self.remote_mut();
         if err.kind == WorkErrorKind::RateLimited {
             // The shared cooldown refuses further calls; stop polling for the
             // full server interval instead of retrying into it.
@@ -2416,9 +2180,7 @@ impl SpotifastApp {
     fn refresh_after_remote_command(&mut self, command: RemoteCommand) {
         if matches!(command, RemoteCommand::Transfer) {
             let dispatch = {
-                let Some(state) = self.remote_mut() else {
-                    return;
-                };
+                let state = self.remote_mut();
                 if state.devices_in_flight {
                     false
                 } else {
@@ -2427,15 +2189,11 @@ impl SpotifastApp {
                 }
             };
             if dispatch && !self.send_remote_command(WorkKind::LoadDevices) {
-                if let Some(state) = self.remote_mut() {
-                    state.devices_in_flight = false;
-                }
+                self.remote_mut().devices_in_flight = false;
             }
         }
         let reload_now = {
-            let Some(state) = self.remote_mut() else {
-                return;
-            };
+            let state = self.remote_mut();
             if state.state_in_flight {
                 // The in-flight answer may predate the command: reload when
                 // it returns instead of stacking a second request.
@@ -2481,16 +2239,34 @@ impl SpotifastApp {
     }
 
     fn content_rect(&self) -> Rect {
+        let insets = self.effective_insets();
         Rect::new(
-            0.0,
-            HEADER_H,
-            self.vw(),
-            (self.vh() - HEADER_H - self.tab_height() - self.mini_height()).max(0.0),
+            insets.left,
+            HEADER_H + insets.top,
+            (self.vw() - insets.left - insets.right).max(0.0),
+            (self.vh()
+                - HEADER_H
+                - insets.top
+                - self.tab_height()
+                - self.mini_height()
+                - insets.bottom)
+                .max(0.0),
         )
     }
 
     fn is_scrollable(&self) -> bool {
         self.max_scroll() > 0.5
+    }
+
+    /// Horizontal band for content rows and tiles: the viewport minus the
+    /// system/cutout insets, with the usual [`PAD`] on both sides. Content
+    /// laid out from this band stays inside the same clip that
+    /// [`Self::content_rect`] establishes, so drawing and tap targets agree.
+    fn content_band(&self) -> (f32, f32) {
+        let insets = self.effective_insets();
+        let x = insets.left + PAD;
+        let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
+        (x, width)
     }
 
     fn scroll_mut(&mut self) -> &mut ScrollState {
@@ -2505,13 +2281,7 @@ impl SpotifastApp {
     fn max_scroll_for_slot(&self, slot: usize) -> f32 {
         let viewport = self.content_rect().h;
         let content = match slot {
-            0 => {
-                if self.spotify.demo_mode() {
-                    HOME_CONTENT_H
-                } else {
-                    self.live_home_height()
-                }
-            }
+            0 => self.live_home_height(),
             1 => self.search_content_height(),
             2 => self.library_content_height(),
             3 => self.playlist_detail_height(),
@@ -2534,13 +2304,9 @@ impl SpotifastApp {
 
     /// Scrollable height of the remote Now Playing screen.
     ///
-    /// The demo screen is fixed (0); the remote screen adds the device list,
-    /// so it mirrors exactly what [`SpotifastApp::draw_now_playing_remote`]
-    /// lays out.
+    /// Mirrors exactly what [`SpotifastApp::draw_now_playing`] lays out.
     fn now_playing_height(&self) -> f32 {
-        let Some(state) = self.remote() else {
-            return 0.0;
-        };
+        let state = self.remote();
         let art = self.remote_art_size(self.content_rect().h);
         let has_track = state
             .playback
@@ -2562,18 +2328,7 @@ impl SpotifastApp {
     }
 
     fn playlist_detail_height(&self) -> f32 {
-        let tracks = if self.spotify.demo_mode() {
-            match &self.screen {
-                Screen::PlaylistDetail(index) => self
-                    .playlists
-                    .get(*index)
-                    .map_or(0, |playlist| playlist.tracks.len()),
-                _ => 0,
-            }
-        } else {
-            self.live_playlist_tracks.len()
-        };
-        188.0 + tracks as f32 * ROW_H
+        188.0 + self.live_playlist_tracks.len() as f32 * ROW_H
     }
 
     /// Height of the live Home feed; the drawing code uses the same caps.
@@ -2581,7 +2336,8 @@ impl SpotifastApp {
         let recent = self.live_home.recently_played.len().min(HOME_RECENT_MAX);
         let playlists = self.live_home.made_for_you.len().min(HOME_PLAYLIST_MAX);
         let albums = self.live_home.new_releases.len().min(HOME_ALBUM_MAX);
-        let release_w = (self.vw() - PAD * 2.0 - 30.0) / 4.0;
+        let (_, band) = self.content_band();
+        let release_w = (band - 30.0) / 4.0;
         12.0 + 38.0
             + 26.0
             + recent as f32 * ROW_H
@@ -2595,11 +2351,7 @@ impl SpotifastApp {
     }
 
     fn library_content_height(&self) -> f32 {
-        if self.spotify.demo_mode() {
-            LIB_BANNER_H + self.liked_tracks.len() as f32 * ROW_H
-        } else {
-            LIB_LIVE_HEADER_H + self.library_row_count() as f32 * ROW_H
-        }
+        LIB_LIVE_HEADER_H + self.library_row_count() as f32 * ROW_H
     }
 
     /// Rows of the selected live Library filter.
@@ -2612,31 +2364,23 @@ impl SpotifastApp {
     }
 
     fn search_content_height(&self) -> f32 {
-        if self.spotify.demo_mode() {
-            if self.search_query.is_empty() {
-                SEARCH_BROWSE_H
-            } else {
-                64.0 + self.search_filtered.len() as f32 * ROW_H
-            }
-        } else {
-            let mut height = SEARCH_FIELD_H + 12.0;
-            match &self.live_search {
-                Some(results) if !self.search_query.trim().is_empty() => {
-                    for section in [
-                        results.tracks.len(),
-                        results.albums.len(),
-                        results.artists.len(),
-                        results.playlists.len(),
-                    ] {
-                        if section > 0 {
-                            height += 24.0 + section as f32 * ROW_H;
-                        }
+        let mut height = SEARCH_FIELD_H + 12.0;
+        match &self.live_search {
+            Some(results) if !self.search_query.trim().is_empty() => {
+                for section in [
+                    results.tracks.len(),
+                    results.albums.len(),
+                    results.artists.len(),
+                    results.playlists.len(),
+                ] {
+                    if section > 0 {
+                        height += 24.0 + section as f32 * ROW_H;
                     }
                 }
-                _ => height += 60.0,
             }
-            height
+            _ => height += 60.0,
         }
+        height
     }
 
     fn album_detail_height(&self) -> f32 {
@@ -2678,63 +2422,19 @@ impl SpotifastApp {
         let mut actions = Vec::new();
         match action {
             TapAction::Tab(screen) => self.set_screen(screen),
-            TapAction::PlayLiked(index) => {
-                // A target laid out before a mode switch must not act now.
-                if self.spotify.demo_mode() {
-                    if let Some(track) = self.liked_tracks.get(index).cloned() {
-                        self.play_track(track);
-                    }
-                }
-            }
-            TapAction::PlayHome(index) => {
-                if self.spotify.demo_mode() {
-                    if let Some(track) = self.home.recently_played.get(index).cloned() {
-                        self.play_track(track);
-                    }
-                }
-            }
-            TapAction::PlayPlaylist(playlist, position) => {
-                if self.spotify.demo_mode() {
-                    if let Some(track) = self
-                        .playlists
-                        .get(playlist)
-                        .and_then(|pl| pl.tracks.get(position))
-                        .cloned()
-                    {
-                        self.play_track(track);
-                    }
-                }
-            }
-            TapAction::OpenPlaylist(index) => {
-                if self.spotify.demo_mode() {
-                    self.set_screen(Screen::PlaylistDetail(index));
-                }
-            }
             TapAction::PlayPause => {
-                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-                    let playing = self.playback_is_playing();
-                    self.send_remote_command(if playing {
-                        WorkKind::RemotePause
-                    } else {
-                        WorkKind::RemotePlay { uris: None }
-                    });
+                let playing = self.playback_is_playing();
+                self.send_remote_command(if playing {
+                    WorkKind::RemotePause
                 } else {
-                    self.audio.toggle_play_pause();
-                }
+                    WorkKind::RemotePlay { uris: None }
+                });
             }
             TapAction::NextTrack => {
-                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-                    self.send_remote_command(WorkKind::RemoteNext);
-                } else {
-                    self.next_track();
-                }
+                self.send_remote_command(WorkKind::RemoteNext);
             }
             TapAction::PrevTrack => {
-                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-                    self.send_remote_command(WorkKind::RemotePrevious);
-                } else {
-                    self.prev_track();
-                }
+                self.send_remote_command(WorkKind::RemotePrevious);
             }
             TapAction::SeekBar => {
                 let fraction = if rect.w > 0.0 {
@@ -2742,76 +2442,21 @@ impl SpotifastApp {
                 } else {
                     0.0
                 };
-                if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-                    let duration = self.playback_duration_ms();
-                    if duration > 0 {
-                        let target = (fraction * duration as f32) as u32;
-                        // Optimistic only once the command was actually
-                        // queued: the bar follows the finger, the next state
-                        // load corrects it. A refused dispatch moves nothing.
-                        let created = self.remember_remote_controls(RemoteCommand::Seek);
-                        if self.send_remote_command(WorkKind::RemoteSeek(target)) {
-                            if let Some(state) = self.remote_mut() {
-                                state.progress_base_ms = target;
-                                state.progress_at = Some(Instant::now());
-                            }
-                        } else if created {
-                            self.confirm_remote_controls(RemoteCommand::Seek);
-                        }
-                    }
-                } else {
-                    let duration = self
-                        .now_playing
-                        .as_ref()
-                        .map_or(0, |track| track.duration_ms);
-                    if duration > 0 {
-                        self.audio.seek_ms((fraction * duration as f32) as u32);
+                let duration = self.playback_duration_ms();
+                if duration > 0 {
+                    let target = (fraction * duration as f32) as u32;
+                    // Optimistic only once the command was actually queued:
+                    // the bar follows the finger, the next state load corrects
+                    // it. A refused dispatch moves nothing.
+                    let created = self.remember_remote_controls(RemoteCommand::Seek);
+                    if self.send_remote_command(WorkKind::RemoteSeek(target)) {
+                        let state = self.remote_mut();
+                        state.progress_base_ms = target;
+                        state.progress_at = Some(Instant::now());
+                    } else if created {
+                        self.confirm_remote_controls(RemoteCommand::Seek);
                     }
                 }
-            }
-            TapAction::ToggleLikeRow(index) => {
-                if self.spotify.demo_mode() {
-                    if let Some(track) = self.liked_tracks.get_mut(index) {
-                        track.liked = !track.liked;
-                    }
-                    self.sync_now_playing_like();
-                }
-            }
-            TapAction::ToggleLikeCurrent => {
-                if let Some(track) = self.now_playing.as_mut() {
-                    track.liked = !track.liked;
-                    let id = track.id.clone();
-                    let liked = track.liked;
-                    if let Some(row) = self.liked_tracks.iter_mut().find(|t| t.id == id) {
-                        row.liked = liked;
-                    }
-                }
-            }
-            TapAction::ToggleDemoMode => {
-                let demo = !self.spotify.demo_mode();
-                self.spotify
-                    .update_settings(|settings| settings.demo_mode = demo);
-                // A mode change is a session change: everything in flight
-                // belongs to the previous mode (R-UI-3, R-UI-6).
-                self.bump_session_gen();
-                self.clear_live_data();
-                // Controls laid out for the old mode must not act now (R-UI-6).
-                self.tap_targets.clear();
-                if demo {
-                    self.enter_demo_playback();
-                } else {
-                    // Demo playback must never keep running (or stay on the
-                    // now-playing bar) once the DEMO badge is gone.
-                    self.enter_remote_playback();
-                    self.audio.stop();
-                    self.now_playing = None;
-                    self.snapshot = self.audio.snapshot();
-                }
-                // Demo and account content never share a list: the matching
-                // source is reloaded lazily when a content screen opens.
-                self.content_stale = true;
-                self.search_changed();
-                self.persist_settings();
             }
             TapAction::TogglePerfHud => {
                 self.spotify
@@ -2820,72 +2465,53 @@ impl SpotifastApp {
             }
             TapAction::ToggleShuffle => {
                 let created = self.remember_remote_controls(RemoteCommand::SetShuffle);
-                let remote = self.remote_mut().map(|state| {
-                    state.shuffle = !state.shuffle;
-                    state.shuffle
-                });
-                match remote {
-                    Some(enabled) => {
-                        if !self.send_remote_command(WorkKind::RemoteSetShuffle(enabled)) {
-                            if let Some(state) = self.remote_mut() {
-                                state.shuffle = !enabled;
-                            }
-                            if created {
-                                self.confirm_remote_controls(RemoteCommand::SetShuffle);
-                            }
-                        }
+                self.remote.shuffle = !self.remote.shuffle;
+                let enabled = self.remote.shuffle;
+                if !self.send_remote_command(WorkKind::RemoteSetShuffle(enabled)) {
+                    self.remote.shuffle = !enabled;
+                    if created {
+                        self.confirm_remote_controls(RemoteCommand::SetShuffle);
                     }
-                    None => self.shuffle = !self.shuffle,
                 }
             }
             TapAction::ToggleRepeat => {
                 let created = self.remember_remote_controls(RemoteCommand::SetRepeat);
-                let remote = self.remote_mut().map(|state| {
-                    let previous = state.repeat;
-                    state.repeat = previous.toggled();
-                    (previous, state.repeat)
-                });
-                match remote {
-                    Some((previous, mode)) => {
-                        if !self.send_remote_command(WorkKind::RemoteSetRepeat(mode)) {
-                            // Restore the exact previous mode: the three-state
-                            // cycle is not its own inverse.
-                            if let Some(state) = self.remote_mut() {
-                                state.repeat = previous;
-                            }
-                            if created {
-                                self.confirm_remote_controls(RemoteCommand::SetRepeat);
-                            }
-                        }
+                let previous = self.remote.repeat;
+                self.remote.repeat = previous.toggled();
+                let mode = self.remote.repeat;
+                if !self.send_remote_command(WorkKind::RemoteSetRepeat(mode)) {
+                    // Restore the exact previous mode: the three-state cycle is
+                    // not its own inverse.
+                    self.remote.repeat = previous;
+                    if created {
+                        self.confirm_remote_controls(RemoteCommand::SetRepeat);
                     }
-                    None => self.repeat_mode = self.repeat_mode.toggled(),
                 }
             }
             TapAction::VolumeDown => {
-                let volume = self.remote().map_or(0, |state| {
-                    state.volume_percent.saturating_sub(REMOTE_VOLUME_STEP)
-                });
+                let volume = self
+                    .remote
+                    .volume_percent
+                    .saturating_sub(REMOTE_VOLUME_STEP);
                 self.send_remote_volume(volume);
             }
             TapAction::VolumeUp => {
-                let volume = self.remote().map_or(100, |state| {
-                    state
-                        .volume_percent
-                        .saturating_add(REMOTE_VOLUME_STEP)
-                        .min(100)
-                });
+                let volume = self
+                    .remote
+                    .volume_percent
+                    .saturating_add(REMOTE_VOLUME_STEP)
+                    .min(100);
                 self.send_remote_volume(volume);
             }
             TapAction::RefreshDevices => self.request_remote_state(),
             TapAction::TransferDevice(device_id) => {
                 // Re-resolve by id: a refreshed list may have reordered rows.
-                let device = self.remote().and_then(|state| {
-                    state
-                        .devices
-                        .iter()
-                        .find(|device| device.id == device_id)
-                        .cloned()
-                });
+                let device = self
+                    .remote
+                    .devices
+                    .iter()
+                    .find(|device| device.id == device_id)
+                    .cloned();
                 if let Some(device) = device {
                     if !device.is_restricted {
                         self.send_remote_command(WorkKind::RemoteTransfer(device.id));
@@ -2950,7 +2576,6 @@ impl SpotifastApp {
             }
             TapAction::ClearSearch => {
                 self.search_query.clear();
-                self.refilter_search();
                 self.live_search = None;
                 self.search_requested.clear();
                 self.search_due = None;
@@ -2958,10 +2583,6 @@ impl SpotifastApp {
             TapAction::OpenAlbum(album_id) => self.set_screen(Screen::AlbumDetail(album_id)),
             TapAction::OpenArtist(artist_id) => self.set_screen(Screen::ArtistDetail(artist_id)),
             TapAction::OpenLivePlaylist { origin, index } => {
-                if self.spotify.demo_mode() {
-                    // Stale target from a previous live frame: never mix.
-                    return actions;
-                }
                 let playlist = match origin {
                     PlaylistOrigin::Home => self.live_home.made_for_you.get(index).cloned(),
                     PlaylistOrigin::Search => self
@@ -2976,18 +2597,11 @@ impl SpotifastApp {
                 }
             }
             TapAction::LivePlay(source, index) => {
-                // Live rows only exist in live mode; a stale target must never
-                // start the demo synth (Rule 1).
-                if !self.spotify.demo_mode() {
-                    if let Some(track) = self.live_track(source, index) {
-                        self.remote_play_track(&track);
-                    }
+                if let Some(track) = self.live_track(source, index) {
+                    self.remote_play_track(&track);
                 }
             }
             TapAction::LiveLike(source, index) => {
-                if self.spotify.demo_mode() {
-                    return actions;
-                }
                 if let Some(track) = self.live_track(source, index) {
                     if !self.pending_likes.contains(&track.id) {
                         let previous = track.liked;
@@ -3041,87 +2655,6 @@ impl SpotifastApp {
         }
         self.dirty = true;
         actions
-    }
-
-    fn refilter_search(&mut self) {
-        let needle = self.search_query.to_ascii_lowercase();
-        self.search_filtered.clear();
-        // The synthetic demo library is searchable only in Demo mode; with it
-        // off it must not be filtered or offered for playback.
-        if needle.is_empty() || !self.spotify.demo_mode() {
-            return;
-        }
-        for (index, track) in self.liked_tracks.iter().enumerate() {
-            if contains_ignore_ascii_case(&track.title, &needle)
-                || contains_ignore_ascii_case(&track.artist, &needle)
-                || contains_ignore_ascii_case(&track.album, &needle)
-            {
-                self.search_filtered.push(index);
-            }
-        }
-    }
-
-    fn sync_now_playing_like(&mut self) {
-        let Some(current) = self.now_playing.clone() else {
-            return;
-        };
-        if let Some(row) = self.liked_tracks.iter().find(|t| t.id == current.id) {
-            if let Some(np) = self.now_playing.as_mut() {
-                np.liked = row.liked;
-            }
-        }
-    }
-
-    // -- playback ----------------------------------------------------------
-
-    fn play_track(&mut self, track: Track) {
-        // The only in-app audio source is the demo synth: never start it once
-        // demo mode is off, even from a tap target laid out before the change.
-        // Outside demo mode playback is remote control (Spotify Connect).
-        if !self.spotify.demo_mode() {
-            self.live_status = Some("Enable Demo mode for local playback".to_string());
-            self.dirty = true;
-            return;
-        }
-        let seed = seed_for(&track.id);
-        let duration = track.duration_ms.max(1_000);
-        self.audio.play_demo_synth(track.id.clone(), seed, duration);
-        self.textures.demo_texture(seed_for(&track.album_id));
-        self.now_playing = Some(track);
-        self.dirty = true;
-    }
-
-    fn current_liked_position(&self) -> Option<usize> {
-        let current = self.now_playing.as_ref()?;
-        self.liked_tracks.iter().position(|t| t.id == current.id)
-    }
-
-    fn next_track(&mut self) {
-        let count = self.liked_tracks.len();
-        if count == 0 {
-            return;
-        }
-        let next = match self.current_liked_position() {
-            Some(position) => (position + 1) % count,
-            None => 0,
-        };
-        if let Some(track) = self.liked_tracks.get(next).cloned() {
-            self.play_track(track);
-        }
-    }
-
-    fn prev_track(&mut self) {
-        let count = self.liked_tracks.len();
-        if count == 0 {
-            return;
-        }
-        let previous = match self.current_liked_position() {
-            Some(position) => (position + count - 1) % count,
-            None => 0,
-        };
-        if let Some(track) = self.liked_tracks.get(previous).cloned() {
-            self.play_track(track);
-        }
     }
 
     // -- draw helpers ------------------------------------------------------
@@ -3224,10 +2757,10 @@ impl SpotifastApp {
         self.set_clip(content);
         let screen = self.screen.clone();
         match screen {
-            Screen::Home => self.draw_home(),
-            Screen::Search => self.draw_search(),
-            Screen::Library => self.draw_library(),
-            Screen::PlaylistDetail(index) => self.draw_playlist_detail(index),
+            Screen::Home => self.draw_live_home(),
+            Screen::Search => self.draw_live_search(),
+            Screen::Library => self.draw_live_library(),
+            Screen::PlaylistDetail(index) => self.draw_live_playlist_detail(index),
             Screen::NowPlaying => self.draw_now_playing(),
             Screen::Settings => self.draw_settings(),
             Screen::AlbumDetail(album_id) => self.draw_album_detail(&album_id),
@@ -3250,18 +2783,16 @@ impl SpotifastApp {
 
     /// Fixed one-line feedback for live actions, above the tab bar.
     fn draw_live_notice(&mut self) {
-        if self.spotify.demo_mode() {
-            return;
-        }
         let Some(status) = self.live_status.clone() else {
             return;
         };
-        let width = self.vw() - PAD * 2.0;
+        let insets = self.effective_insets();
+        let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
         let (first, second) = wrap_notice(&status, width - 24.0);
         let notice_h = if second.is_empty() { 40.0 } else { 56.0 };
         let notice = Rect::new(
-            PAD,
-            self.vh() - self.tab_height() - self.mini_height() - notice_h - 12.0,
+            PAD + insets.left,
+            self.vh() - insets.bottom - self.tab_height() - self.mini_height() - notice_h - 12.0,
             width,
             notice_h,
         );
@@ -3310,9 +2841,10 @@ impl SpotifastApp {
     // -- chrome ------------------------------------------------------------
 
     fn draw_header(&mut self) {
+        let insets = self.effective_insets();
         let width = self.vw();
         self.gradient(
-            Rect::new(0.0, 0.0, width, HEADER_H),
+            Rect::new(0.0, 0.0, width, HEADER_H + insets.top),
             0xFF18_1818,
             COLOR_BG,
             0.0,
@@ -3322,7 +2854,7 @@ impl SpotifastApp {
             Screen::Home | Screen::Search | Screen::Library | Screen::Settings
         );
         if back {
-            let button = Rect::new(8.0, 12.0, 32.0, 32.0);
+            let button = Rect::new(8.0 + insets.left, 12.0 + insets.top, 32.0, 32.0);
             self.icon(DrawKind::IconBack, button, COLOR_TEXT);
             self.tap(button, TapAction::Back);
         }
@@ -3330,8 +2862,8 @@ impl SpotifastApp {
             Screen::Home => "Spotifast".to_string(),
             Screen::Search => "Search".to_string(),
             Screen::Library => "Your Library".to_string(),
-            Screen::PlaylistDetail(index) => self
-                .detail_playlist(*index)
+            Screen::PlaylistDetail(_) => self
+                .opened_live_playlist()
                 .map_or_else(|| "Playlist".to_string(), |playlist| playlist.name.clone()),
             Screen::NowPlaying => "Now Playing".to_string(),
             Screen::Settings => "Settings".to_string(),
@@ -3339,29 +2871,24 @@ impl SpotifastApp {
             Screen::ArtistDetail(_) => "Artist".to_string(),
             Screen::AddToPlaylist(_) => "Add to playlist".to_string(),
         };
-        let title_x = if back { 48.0 } else { PAD };
-        self.text_bold(title_x, 18.0, &title, 1.9, COLOR_TEXT);
-        if self.spotify.demo_mode() {
-            let badge = Rect::new(
-                title_x + font::measure_text_bold(&title, 1.9) + 10.0,
-                17.0,
-                50.0,
-                21.0,
-            );
-            self.rect(badge, COLOR_DEMO_BADGE, 6.0);
-            self.text_center_bold(badge.center().0, badge.y + 4.0, "DEMO", 1.0, 0xFF00_0000);
-        }
+        let title_x = if back { 48.0 } else { PAD } + insets.left;
+        self.text_bold(title_x, 18.0 + insets.top, &title, 1.9, COLOR_TEXT);
         if matches!(&self.screen, Screen::Home) {
-            let gear = Rect::new(width - 44.0, 12.0, 28.0, 28.0);
+            let gear = Rect::new(width - 44.0 - insets.right, 12.0 + insets.top, 28.0, 28.0);
             self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
             self.tap(gear, TapAction::Tab(Screen::Settings));
         }
     }
 
     fn draw_tab_bar(&mut self) {
+        let insets = self.effective_insets();
         let width = self.vw();
-        let top = self.vh() - TAB_H;
-        self.rect(Rect::new(0.0, top, width, TAB_H), TAB_BAR_BG, 0.0);
+        let top = self.vh() - insets.bottom - TAB_H;
+        self.rect(
+            Rect::new(0.0, top, width, TAB_H + insets.bottom),
+            TAB_BAR_BG,
+            0.0,
+        );
         self.rect(Rect::new(0.0, top, width, 1.0), COLOR_DIVIDER, 0.0);
         let tabs = [
             (Screen::Home, DrawKind::IconHome, "Home"),
@@ -3370,9 +2897,10 @@ impl SpotifastApp {
             (Screen::NowPlaying, DrawKind::IconPlay, "Playing"),
             (Screen::Settings, DrawKind::IconSettings, "Settings"),
         ];
-        let cell = width / tabs.len() as f32;
+        let usable = (width - insets.left - insets.right).max(0.0);
+        let cell = usable / tabs.len() as f32;
         for (index, (screen, icon, label)) in tabs.iter().enumerate() {
-            let x = index as f32 * cell;
+            let x = insets.left + index as f32 * cell;
             let active = self.screen == *screen;
             let color = if active {
                 COLOR_ACCENT
@@ -3393,8 +2921,10 @@ impl SpotifastApp {
         let Some(track) = self.current_track() else {
             return;
         };
+        let insets = self.effective_insets();
         let width = self.vw();
-        let top = self.vh() - TAB_H - MINI_H;
+        let usable = (width - insets.left - insets.right).max(0.0);
+        let top = self.vh() - insets.bottom - TAB_H - MINI_H;
         self.rect(Rect::new(0.0, top, width, MINI_H), MINI_BG, 0.0);
         let position = self.playback_position_ms();
         let duration = self.playback_duration_ms();
@@ -3404,23 +2934,20 @@ impl SpotifastApp {
             0.0
         };
         self.rect(
-            Rect::new(0.0, top, width * progress, 2.0),
+            Rect::new(insets.left, top, usable * progress, 2.0),
             COLOR_ACCENT,
             0.0,
         );
-        let art = Rect::new(10.0, top + 9.0, 40.0, 40.0);
-        self.track_art(&track, art, 6.0);
+        let art = Rect::new(10.0 + insets.left, top + 9.0, 40.0, 40.0);
+        self.artwork_for(track.artwork_url.as_deref(), art, 6.0);
         let text_x = art.right() + 10.0;
-        let text_w = width - text_x - 92.0;
+        let text_w = (width - insets.right - text_x - 92.0).max(0.0);
         self.text_max_bold(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
-        // Live mode is remote control of another device: say so instead of
+        // Playback is remote control of another device: say so instead of
         // implying the app plays this track itself (Rule 1).
-        let subtitle = match &self.playback_mode {
-            PlaybackMode::DemoSynth => track.artist.clone(),
-            PlaybackMode::Remote(_) => self.remote_device_label(),
-        };
+        let subtitle = self.remote_device_label();
         self.text_max(text_x, top + 29.0, &subtitle, 1.0, COLOR_TEXT_DIM, text_w);
-        let play = Rect::new(width - 66.0, top + 17.0, 24.0, 24.0);
+        let play = Rect::new(width - insets.right - 66.0, top + 17.0, 24.0, 24.0);
         let pause_kind = if self.playback_is_playing() {
             DrawKind::IconPause
         } else {
@@ -3428,10 +2955,10 @@ impl SpotifastApp {
         };
         self.icon(pause_kind, play, COLOR_TEXT);
         self.tap(play, TapAction::PlayPause);
-        let next = Rect::new(width - 34.0, top + 17.0, 24.0, 24.0);
+        let next = Rect::new(width - insets.right - 34.0, top + 17.0, 24.0, 24.0);
         self.icon(DrawKind::IconNext, next, COLOR_TEXT);
         self.tap(next, TapAction::NextTrack);
-        let info = Rect::new(0.0, top, width - 92.0, MINI_H);
+        let info = Rect::new(insets.left, top, (usable - 92.0).max(0.0), MINI_H);
         self.tap(info, TapAction::Tab(Screen::NowPlaying));
     }
 
@@ -3444,8 +2971,8 @@ impl SpotifastApp {
     /// Renders one song row: body tap plus optional heart, add-to-playlist
     /// button and an artist-page target on the artist line.
     fn song_row(&mut self, track: &Track, position: Option<usize>, y: f32, actions: RowActions) {
-        let width = self.vw();
-        let row = Rect::new(PAD, y, width - PAD * 2.0, ROW_H - 4.0);
+        let (x, width) = self.content_band();
+        let row = Rect::new(x, y, width, ROW_H - 4.0);
         let is_current = self
             .current_track()
             .is_some_and(|current| current.id == track.id);
@@ -3453,7 +2980,7 @@ impl SpotifastApp {
             self.rect(row, 0x1A1D_B954, 8.0);
         }
         let art = Rect::new(row.x + 2.0, row.y + 6.0, 40.0, 40.0);
-        self.track_art(track, art, 6.0);
+        self.artwork_for(track.artwork_url.as_deref(), art, 6.0);
         let text_x = art.right() + 10.0;
         let buttons = u32::from(actions.like.is_some()) + u32::from(actions.add.is_some());
         let reserved = if buttons > 0 {
@@ -3520,17 +3047,6 @@ impl SpotifastApp {
         }
     }
 
-    /// Album art of one track: procedural in Demo mode, decoded CDN artwork
-    /// (or a neutral placeholder) for a live account. Never mixed (Rule 1).
-    fn track_art(&mut self, track: &Track, rect: Rect, radius: f32) {
-        if self.spotify.demo_mode() {
-            let texture = self.textures.demo_texture(seed_for(&track.album_id));
-            self.art(texture, rect, radius);
-        } else {
-            self.artwork_for(track.artwork_url.as_deref(), rect, radius);
-        }
-    }
-
     /// Live artwork tile by URL with in-flight dedupe and a neutral placeholder.
     fn artwork_for(&mut self, url: Option<&str>, rect: Rect, radius: f32) {
         let Some(url) = url else {
@@ -3551,7 +3067,7 @@ impl SpotifastApp {
         }
     }
 
-    /// Neutral dark tile shown while live artwork loads (never demo art).
+    /// Neutral dark tile shown while artwork loads.
     fn placeholder_art(&mut self, rect: Rect, radius: f32) {
         self.rect(rect, COLOR_CARD, radius);
         let icon = Rect::new(
@@ -3582,19 +3098,16 @@ impl SpotifastApp {
 
     /// Honest empty state for live screens without a signed-in account.
     ///
-    /// Without Web API data there is nothing truthful to show: demo tracks
-    /// must never masquerade as the user's library.
+    /// Without Web API data there is nothing truthful to show: invented
+    /// tracks must never masquerade as the user's library.
     fn draw_content_placeholder(&mut self) {
-        self.draw_empty_state(
-            "Sign in to Spotify",
-            "Sign in under Settings or enable Demo mode",
-        );
+        self.draw_empty_state("Sign in to Spotify", "Sign in under Settings");
     }
 
     /// Centered empty state with a Settings shortcut.
     fn draw_empty_state(&mut self, title: &str, subtitle: &str) {
         let content = self.content_rect();
-        let cx = self.vw() * 0.5;
+        let cx = content.x + content.w * 0.5;
         let mut y = content.y + content.h * 0.30;
         self.icon(
             DrawKind::IconLibrary,
@@ -3611,342 +3124,12 @@ impl SpotifastApp {
         self.tap(button, TapAction::Tab(Screen::Settings));
     }
 
-    fn draw_home(&mut self) {
-        if !self.spotify.demo_mode() {
-            self.draw_live_home();
-            return;
-        }
-        let content = self.content_rect();
-        let offset = self.scroll[0].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
-        let mut y = content.y + 12.0 - offset;
-        let greeting = self.home.greeting.clone();
-        self.text_bold(x, y, &greeting, 2.2, COLOR_TEXT);
-        y += 38.0;
-
-        let hero = Rect::new(x, y, width, 128.0);
-        if self.rect_visible(hero) {
-            self.gradient(hero, 0xFF1D_B954, 0xFF0C_3A1D, 16.0);
-            let texture = self.textures.demo_texture(seed_for("hero-discover"));
-            self.art(
-                texture,
-                Rect::new(hero.right() - 112.0, y + 14.0, 100.0, 100.0),
-                10.0,
-            );
-            self.text_bold(x + 16.0, y + 22.0, "Discover Weekly", 1.9, COLOR_TEXT);
-            self.text(x + 16.0, y + 50.0, "Your weekly mixtape", 1.0, 0xCCFF_FFFF);
-            self.text(x + 16.0, y + 88.0, "Tap to open", 1.0, 0xAAFF_FFFF);
-            self.tap(hero, TapAction::OpenPlaylist(6));
-        }
-        y += 128.0 + 20.0;
-
-        self.text_bold(x, y, "Made for you", 1.8, COLOR_TEXT);
-        y += 26.0;
-        let tile_w = (width - 10.0) * 0.5;
-        for index in 0..6 {
-            let col = index % 2;
-            let row = index / 2;
-            let tile = Rect::new(
-                x + col as f32 * (tile_w + 10.0),
-                y + row as f32 * 66.0,
-                tile_w,
-                56.0,
-            );
-            if !self.rect_visible(tile) {
-                continue;
-            }
-            let Some(playlist) = self.playlists.get(index) else {
-                continue;
-            };
-            let (name, seed) = (playlist.name.clone(), seed_for(&playlist.id));
-            self.rect(tile, COLOR_CARD, 10.0);
-            let texture = self.textures.demo_texture(seed);
-            self.art(
-                texture,
-                Rect::new(tile.x + 4.0, tile.y + 4.0, 48.0, 48.0),
-                6.0,
-            );
-            self.text_max_bold(
-                tile.x + 58.0,
-                tile.y + 21.0,
-                &name,
-                1.05,
-                COLOR_TEXT,
-                tile_w - 64.0,
-            );
-            self.tap(tile, TapAction::OpenPlaylist(index));
-        }
-        y += 3.0 * 66.0 + 14.0;
-
-        self.text_bold(x, y, "Recently played", 1.8, COLOR_TEXT);
-        y += 26.0;
-        for index in 0..4 {
-            let row = Rect::new(x, y + index as f32 * ROW_H, width, ROW_H - 4.0);
-            if !self.rect_visible(row) {
-                continue;
-            }
-            let Some(track) = self.home.recently_played.get(index).cloned() else {
-                continue;
-            };
-            self.song_row(
-                &track,
-                None,
-                row.y,
-                RowActions::play(TapAction::PlayHome(index)),
-            );
-        }
-        y += 4.0 * ROW_H + 14.0;
-
-        self.text_bold(x, y, "New releases", 1.8, COLOR_TEXT);
-        y += 26.0;
-        let release_w = (width - 30.0) / 4.0;
-        for index in 0..4 {
-            let tile = Rect::new(
-                x + index as f32 * (release_w + 10.0),
-                y,
-                release_w,
-                release_w + 26.0,
-            );
-            if !self.rect_visible(tile) {
-                continue;
-            }
-            let (name, seed) = self
-                .home
-                .new_releases
-                .get(index)
-                .map(|album| (album.name.clone(), seed_for(&album.id)))
-                .unwrap_or_else(|| ("Album".to_string(), index as u32));
-            let texture = self.textures.demo_texture(seed);
-            self.art(
-                texture,
-                Rect::new(tile.x, tile.y, release_w, release_w),
-                8.0,
-            );
-            self.text_max(
-                tile.x,
-                tile.y + release_w + 4.0,
-                &name,
-                1.0,
-                COLOR_TEXT_DIM,
-                release_w,
-            );
-            let playlist_index = index % self.playlists.len().max(1);
-            self.tap(tile, TapAction::OpenPlaylist(playlist_index));
-        }
-    }
-
-    fn draw_library(&mut self) {
-        if !self.spotify.demo_mode() {
-            self.draw_live_library();
-            return;
-        }
-        let content = self.content_rect();
-        let offset = self.scroll[2].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
-        let top = content.y + 8.0 - offset;
-        if top + LIB_BANNER_H > content.y && top < content.bottom() {
-            let banner = Rect::new(x, top, width, 88.0);
-            self.gradient(banner, 0xFF4B7BE5, 0xFF2B3E8C, 14.0);
-            self.icon(
-                DrawKind::IconHeartFilled,
-                Rect::new(banner.x + 18.0, banner.y + 26.0, 36.0, 36.0),
-                COLOR_TEXT,
-            );
-            self.text_bold(
-                banner.x + 68.0,
-                banner.y + 20.0,
-                "Liked Songs",
-                1.8,
-                COLOR_TEXT,
-            );
-            let count = format!("{} tracks", self.liked_tracks.len());
-            self.text(banner.x + 68.0, banner.y + 48.0, &count, 1.0, 0xCCFF_FFFF);
-        }
-
-        let list_top = content.y + LIB_BANNER_H - offset;
-        let (first, last) = self.visible_range(list_top, self.liked_tracks.len());
-        for index in first..last {
-            let y = list_top + index as f32 * ROW_H;
-            if y + ROW_H < content.y || y > content.bottom() {
-                continue;
-            }
-            let track = self.liked_tracks[index].clone();
-            self.song_row(
-                &track,
-                Some(index),
-                y,
-                RowActions::play(TapAction::PlayLiked(index))
-                    .with_like(TapAction::ToggleLikeRow(index)),
-            );
-            self.visible_rows += 1;
-        }
-    }
-
-    fn draw_search(&mut self) {
-        let content = self.content_rect();
-        let offset = self.scroll[1].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
-        let mut y = content.y + 8.0 - offset;
-
-        self.draw_search_field(x, y, width);
-        y += SEARCH_FIELD_H + 12.0;
-
-        if !self.spotify.demo_mode() {
-            self.draw_live_search();
-            return;
-        }
-
-        if self.search_query.is_empty() {
-            self.text_bold(x, y, "Browse all", 1.8, COLOR_TEXT);
-            y += 26.0;
-            let tile_w = (width - 10.0) * 0.5;
-            let palette = [
-                0xFFE0_507A,
-                0xFF18_B7A0,
-                0xFFE9_A23B,
-                0xFF5C_7CE0,
-                0xFF9B_6BE0,
-                0xFF1D_B954,
-            ];
-            let labels = ["Pop", "Chill", "Focus", "Indie", "Jazz", "Fresh"];
-            for index in 0..6 {
-                let col = index % 2;
-                let row = index / 2;
-                let tile = Rect::new(
-                    x + col as f32 * (tile_w + 10.0),
-                    y + row as f32 * 84.0,
-                    tile_w,
-                    74.0,
-                );
-                self.gradient(
-                    tile,
-                    palette[index],
-                    lerp_color(palette[index], 0xFF00_0000, 0.45),
-                    10.0,
-                );
-                self.text_bold(tile.x + 12.0, tile.y + 12.0, labels[index], 1.6, COLOR_TEXT);
-                self.tap(tile, TapAction::Tab(Screen::Library));
-            }
-        } else if self.search_filtered.is_empty() {
-            self.text(x, y + 20.0, "No results found", 1.4, COLOR_TEXT_DIM);
-        } else {
-            let count = format!("{} results", self.search_filtered.len());
-            self.text(x, y, &count, 1.0, COLOR_TEXT_FAINT);
-            y += 18.0;
-            let list_top = y;
-            let (first, last) = self.visible_range(list_top, self.search_filtered.len());
-            for position in first..last {
-                let Some(&track_index) = self.search_filtered.get(position) else {
-                    continue;
-                };
-                let row_y = list_top + position as f32 * ROW_H;
-                if row_y + ROW_H < content.y || row_y > content.bottom() {
-                    continue;
-                }
-                let track = self.liked_tracks[track_index].clone();
-                self.song_row(
-                    &track,
-                    None,
-                    row_y,
-                    RowActions::play(TapAction::PlayLiked(track_index))
-                        .with_like(TapAction::ToggleLikeRow(track_index)),
-                );
-                self.visible_rows += 1;
-            }
-        }
-    }
-
-    fn draw_playlist_detail(&mut self, index: usize) {
-        if !self.spotify.demo_mode() {
-            self.draw_live_playlist_detail(index);
-            return;
-        }
-        let Some(playlist) = self.detail_playlist(index) else {
-            return;
-        };
-        let (name, description, owner, count, seed, tracks) = (
-            playlist.name.clone(),
-            playlist.description.clone(),
-            playlist.owner.clone(),
-            playlist.track_count as usize,
-            seed_for(&playlist.id),
-            playlist.tracks.clone(),
-        );
-        let content = self.content_rect();
-        let offset = self.scroll[3].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
-        let top = content.y + 12.0 - offset;
-
-        if top + 130.0 > content.y && top < content.bottom() {
-            let texture = self.textures.demo_texture(seed);
-            self.art(texture, Rect::new(x, top, 110.0, 110.0), 12.0);
-            self.text_max_bold(x + 122.0, top + 8.0, &name, 1.9, COLOR_TEXT, width - 122.0);
-            self.text_max(
-                x + 122.0,
-                top + 38.0,
-                &description,
-                1.0,
-                COLOR_TEXT_DIM,
-                width - 122.0,
-            );
-            let meta = format!("{} · {count} songs", owner);
-            self.text_max(
-                x + 122.0,
-                top + 82.0,
-                &meta,
-                1.0,
-                COLOR_TEXT_FAINT,
-                width - 122.0,
-            );
-        }
-
-        let play_y = content.y + 132.0 - offset;
-        let play_button = Rect::new(x, play_y, 112.0, 40.0);
-        if self.rect_visible(play_button) {
-            self.rect(play_button, COLOR_ACCENT, 20.0);
-            self.icon(
-                DrawKind::IconPlay,
-                Rect::new(play_button.x + 12.0, play_button.y + 10.0, 20.0, 20.0),
-                0xFF00_0000,
-            );
-            self.text_bold(
-                play_button.x + 40.0,
-                play_button.y + 12.0,
-                "Play",
-                1.2,
-                0xFF00_0000,
-            );
-            self.tap(play_button, TapAction::PlayPlaylist(index, 0));
-        }
-
-        let list_top = content.y + 188.0 - offset;
-        let (first, last) = self.visible_range(list_top, tracks.len());
-        for (position, track) in tracks.iter().enumerate().take(last).skip(first) {
-            let y = list_top + position as f32 * ROW_H;
-            if y + ROW_H < content.y || y > content.bottom() {
-                continue;
-            }
-            let track = track.clone();
-            self.song_row(
-                &track,
-                Some(position),
-                y,
-                RowActions::play(TapAction::PlayPlaylist(index, position)),
-            );
-            self.visible_rows += 1;
-        }
-    }
-
     // -- live screens ------------------------------------------------------
 
     /// Small centered hint without a navigation button (loading states).
     fn draw_hint(&mut self, title: &str, subtitle: &str) {
         let content = self.content_rect();
-        let cx = self.vw() * 0.5;
+        let cx = content.x + content.w * 0.5;
         let mut y = content.y + content.h * 0.30;
         self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
         y += 28.0;
@@ -3964,8 +3147,7 @@ impl SpotifastApp {
         }
         let content = self.content_rect();
         let offset = self.scroll[0].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 12.0 - offset;
 
         let greeting = if self.live_home.greeting.is_empty() {
@@ -4089,8 +3271,7 @@ impl SpotifastApp {
         }
         let content = self.content_rect();
         let offset = self.scroll[2].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
 
         let pills = [
@@ -4244,7 +3425,7 @@ impl SpotifastApp {
         }
     }
 
-    /// Search field shared by the demo and live search screens.
+    /// Search field of the live search screen.
     fn draw_search_field(&mut self, x: f32, y: f32, width: f32) {
         let field = Rect::new(x, y, width, SEARCH_FIELD_H);
         self.rect(field, COLOR_CARD, 12.0);
@@ -4282,8 +3463,7 @@ impl SpotifastApp {
     fn draw_live_search(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[1].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
         self.draw_search_field(x, y, width);
         y += SEARCH_FIELD_H + 12.0;
@@ -4513,8 +3693,7 @@ impl SpotifastApp {
         };
         let content = self.content_rect();
         let offset = self.scroll[3].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 130.0 > content.y && top < content.bottom() {
@@ -4595,8 +3774,7 @@ impl SpotifastApp {
             return;
         }
         let offset = self.scroll[6].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 132.0 > content.y && top < content.bottom() {
@@ -4689,8 +3867,7 @@ impl SpotifastApp {
             return;
         }
         let offset = self.scroll[7].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 116.0 > content.y && top < content.bottom() {
@@ -4774,8 +3951,7 @@ impl SpotifastApp {
     fn draw_add_to_playlist(&mut self, track_uri: &str) {
         let content = self.content_rect();
         let offset = self.scroll[8].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
         self.text(x, y, "Choose where the track goes", 1.1, COLOR_TEXT_DIM);
         y += 30.0;
@@ -4833,148 +4009,12 @@ impl SpotifastApp {
         }
     }
 
+    /// Now Playing: Spotify Connect remote control, never in-app playback
+    /// (Rule 1).
     fn draw_now_playing(&mut self) {
-        if matches!(self.playback_mode, PlaybackMode::Remote(_)) {
-            self.draw_now_playing_remote();
-            return;
-        }
         let content = self.content_rect();
-        let width = self.vw();
-        let Some(track) = self.now_playing.clone() else {
-            self.text_center_bold(
-                width * 0.5,
-                content.y + 60.0,
-                "Nothing playing",
-                1.6,
-                COLOR_TEXT_DIM,
-            );
-            return;
-        };
-        let art_size = (width - 96.0).min(content.h * 0.36).clamp(96.0, 320.0);
-        let art_x = (width - art_size) * 0.5;
-        let art = Rect::new(art_x, content.y + 18.0, art_size, art_size);
-        self.track_art(&track, art, 14.0);
-        let mut y = art.bottom() + 18.0;
-
-        let title_w = width - 64.0;
-        let title = &track.title;
-        let title_scale = 2.0;
-        let title_x = (width - font::measure_text_bold(title, title_scale).min(title_w)) * 0.5;
-        self.text_max_bold(
-            title_x.max(32.0),
-            y,
-            title,
-            title_scale,
-            COLOR_TEXT,
-            title_w,
-        );
-        y += 30.0;
-        self.text_center(width * 0.5, y, &track.artist, 1.2, COLOR_TEXT_DIM);
-        y += 34.0;
-
-        // Seek bar.
-        let bar = Rect::new(PAD + 8.0, y, width - (PAD + 8.0) * 2.0, 18.0);
-        let progress = if self.snapshot.duration_ms > 0 {
-            (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.rect(
-            Rect::new(bar.x, bar.y + 7.0, bar.w, 4.0),
-            COLOR_TRACK_BG,
-            2.0,
-        );
-        self.rect(
-            Rect::new(bar.x, bar.y + 7.0, bar.w * progress, 4.0),
-            COLOR_ACCENT,
-            2.0,
-        );
-        self.circle_center(bar.x + bar.w * progress, bar.y + 9.0, 12.0, COLOR_TEXT);
-        self.tap(bar, TapAction::SeekBar);
-        y += 20.0;
-        let elapsed = format_time(self.snapshot.position_ms);
-        let total = format_time(self.snapshot.duration_ms.max(track.duration_ms));
-        self.text(bar.x, y, &elapsed, 1.0, COLOR_TEXT_FAINT);
-        let total_w = font::measure_text(&total, 1.0);
-        self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
-        y += 26.0;
-
-        // Live RMS visualizer.
-        let bars = 24usize;
-        let spacing = 4.0;
-        let bar_w = ((width - PAD * 2.0) - spacing * (bars - 1) as f32) / bars as f32;
-        let rms = ((self.snapshot.rms_left + self.snapshot.rms_right) * 0.5).sqrt();
-        let wave_y = y;
-        for index in 0..bars {
-            let phase = self.time_s * 6.0 + index as f32 * 0.55;
-            let wobble = 0.55 + 0.45 * phase.sin().abs();
-            let height = (3.0 + rms * 46.0 * wobble).clamp(3.0, 46.0);
-            let bx = PAD + index as f32 * (bar_w + spacing);
-            self.rect(
-                Rect::new(bx, wave_y + (46.0 - height), bar_w, height),
-                with_alpha(COLOR_ACCENT, (110.0 + 145.0 * wobble) as u8),
-                2.0,
-            );
-        }
-        y += 66.0;
-
-        // Transport controls.
-        let center = width * 0.5;
-        let controls_y = y + 8.0;
-        let shuffle = Rect::new(center - 148.0, controls_y, 28.0, 28.0);
-        let prev = Rect::new(center - 98.0, controls_y, 34.0, 34.0);
-        let play = Rect::new(center - 36.0, controls_y - 14.0, 72.0, 72.0);
-        let next = Rect::new(center + 64.0, controls_y, 34.0, 34.0);
-        let repeat = Rect::new(center + 120.0, controls_y, 28.0, 28.0);
-        self.icon(
-            DrawKind::IconShuffle,
-            shuffle,
-            if self.shuffle {
-                COLOR_ACCENT
-            } else {
-                COLOR_TEXT_DIM
-            },
-        );
-        self.tap(shuffle, TapAction::ToggleShuffle);
-        self.icon(DrawKind::IconPrev, prev, COLOR_TEXT);
-        self.tap(prev, TapAction::PrevTrack);
-        self.circle_center(play.center().0, play.center().1, play.w, COLOR_ACCENT);
-        let kind = if self.snapshot.playing {
-            DrawKind::IconPause
-        } else {
-            DrawKind::IconPlay
-        };
-        self.icon(
-            kind,
-            Rect::new(play.x + 20.0, play.y + 20.0, 32.0, 32.0),
-            0xFF00_0000,
-        );
-        self.tap(play, TapAction::PlayPause);
-        self.icon(DrawKind::IconNext, next, COLOR_TEXT);
-        self.tap(next, TapAction::NextTrack);
-        let (repeat_kind, repeat_color) = match self.repeat_mode {
-            RepeatMode::Off => (DrawKind::IconRepeat, COLOR_TEXT_DIM),
-            _ => (DrawKind::IconRepeat, COLOR_ACCENT),
-        };
-        self.icon(repeat_kind, repeat, repeat_color);
-        self.tap(repeat, TapAction::ToggleRepeat);
-        y += 84.0;
-
-        let like = Rect::new(center - 16.0, y, 32.0, 32.0);
-        let (heart, heart_color) = if track.liked {
-            (DrawKind::IconHeartFilled, COLOR_ACCENT)
-        } else {
-            (DrawKind::IconHeart, COLOR_TEXT_DIM)
-        };
-        self.icon(heart, like, heart_color);
-        self.tap(like, TapAction::ToggleLikeCurrent);
-    }
-
-    /// Now Playing in live mode: Spotify Connect remote control, never
-    /// in-app playback (Rule 1).
-    fn draw_now_playing_remote(&mut self) {
-        let content = self.content_rect();
-        let width = self.vw();
+        let (x0, width) = self.content_band();
+        let cx = x0 + width * 0.5;
         let offset = self.scroll[4].offset;
         let (
             track,
@@ -4988,9 +4028,7 @@ impl SpotifastApp {
             devices_loaded,
             devices_error,
         ) = {
-            let Some(state) = self.remote() else {
-                return;
-            };
+            let state = self.remote();
             (
                 state
                     .playback
@@ -5020,11 +4058,11 @@ impl SpotifastApp {
             Some(device) => format!("REMOTE CONTROL · {}", device.label()),
             None => "REMOTE · No active device".to_string(),
         };
-        self.text_center_bold(width * 0.5, y, &label, 1.2, COLOR_ACCENT);
+        self.text_center_bold(cx, y, &label, 1.2, COLOR_ACCENT);
         y += 26.0;
 
         let art_size = self.remote_art_size(content.h);
-        let art = Rect::new((width - art_size) * 0.5, y, art_size, art_size);
+        let art = Rect::new(x0 + (width - art_size) * 0.5, y, art_size, art_size);
         match &track {
             Some(track) => self.artwork_for(track.artwork_url.as_deref(), art, 14.0),
             None => self.placeholder_art(art, 14.0),
@@ -5032,10 +4070,11 @@ impl SpotifastApp {
         y = art.bottom() + 14.0;
 
         if let Some(track) = &track {
-            let title_w = width - 64.0;
+            let title_w = width - 32.0;
             let title = track.title.clone();
             let title_scale = 1.8;
-            let title_x = (width - font::measure_text_bold(&title, title_scale).min(title_w)) * 0.5;
+            let title_x =
+                x0 + (width - font::measure_text_bold(&title, title_scale).min(title_w)) * 0.5;
             self.text_max_bold(
                 title_x.max(32.0),
                 y,
@@ -5046,15 +4085,15 @@ impl SpotifastApp {
             );
             y += 28.0;
             let artist = track.artist.clone();
-            self.text_center(width * 0.5, y, &artist, 1.2, COLOR_TEXT_DIM);
+            self.text_center(cx, y, &artist, 1.2, COLOR_TEXT_DIM);
             y += 30.0;
         } else {
-            self.text_center(width * 0.5, y, "Nothing playing", 1.4, COLOR_TEXT_DIM);
+            self.text_center(cx, y, "Nothing playing", 1.4, COLOR_TEXT_DIM);
             y += 34.0;
         }
 
         // Seek bar over the interpolated remote position.
-        let bar = Rect::new(PAD + 8.0, y, width - (PAD + 8.0) * 2.0, 18.0);
+        let bar = Rect::new(x0 + 8.0, y, width - 16.0, 18.0);
         let progress = if duration > 0 {
             (position as f32 / duration as f32).clamp(0.0, 1.0)
         } else {
@@ -5082,13 +4121,25 @@ impl SpotifastApp {
         self.text(bar.right() - total_w, y, &total, 1.0, COLOR_TEXT_FAINT);
         y += 30.0;
 
-        // Transport controls of the remote device.
-        let center = width * 0.5;
-        let shuffle_rect = Rect::new(center - 148.0, y + 4.0, 28.0, 28.0);
-        let prev = Rect::new(center - 98.0, y, 34.0, 34.0);
-        let play = Rect::new(center - 36.0, y - 14.0, 72.0, 72.0);
-        let next = Rect::new(center + 64.0, y, 34.0, 34.0);
-        let repeat_rect = Rect::new(center + 120.0, y + 4.0, 28.0, 28.0);
+        // Transport controls of the remote device. Sizes and gaps scale
+        // down together when the inset-adjusted band is narrower than the
+        // 196 dp minimum; above it the four gaps share the leftover width
+        // (clamped to 22 dp). The group therefore fits the band at any width.
+        let center = cx;
+        let scale = (width / 196.0).min(1.0);
+        let gap = ((width - 196.0 * scale) / 4.0).clamp(0.0, 22.0 * scale);
+        let sizes = [28.0_f32, 34.0, 72.0, 34.0, 28.0].map(|size| size * scale);
+        let group_w: f32 = sizes.iter().sum::<f32>() + gap * 4.0;
+        let mut control_x = center - group_w * 0.5;
+        let shuffle_rect = Rect::new(control_x, y + 4.0 * scale, sizes[0], sizes[0]);
+        control_x += sizes[0] + gap;
+        let prev = Rect::new(control_x, y, sizes[1], sizes[1]);
+        control_x += sizes[1] + gap;
+        let play = Rect::new(control_x, y - 14.0 * scale, sizes[2], sizes[2]);
+        control_x += sizes[2] + gap;
+        let next = Rect::new(control_x, y, sizes[3], sizes[3]);
+        control_x += sizes[3] + gap;
+        let repeat_rect = Rect::new(control_x, y + 4.0 * scale, sizes[4], sizes[4]);
         self.icon(
             DrawKind::IconShuffle,
             shuffle_rect,
@@ -5109,7 +4160,12 @@ impl SpotifastApp {
         };
         self.icon(
             kind,
-            Rect::new(play.x + 20.0, play.y + 20.0, 32.0, 32.0),
+            Rect::new(
+                play.x + 20.0 * scale,
+                play.y + 20.0 * scale,
+                32.0 * scale,
+                32.0 * scale,
+            ),
             0xFF00_0000,
         );
         self.tap(play, TapAction::PlayPause);
@@ -5129,7 +4185,7 @@ impl SpotifastApp {
 
         // Volume row, disabled on a restricted device.
         let restricted = device.as_ref().is_some_and(|device| device.is_restricted);
-        let volume_row = Rect::new(PAD, y, width - PAD * 2.0, 36.0);
+        let volume_row = Rect::new(x0, y, width, 36.0);
         self.rect(volume_row, COLOR_SURFACE, 10.0);
         let minus = Rect::new(volume_row.x + 8.0, volume_row.y + 4.0, 28.0, 28.0);
         self.text_center_bold(
@@ -5182,8 +4238,8 @@ impl SpotifastApp {
         y += 48.0;
 
         // Connect devices: every row names its device and transfers on tap.
-        self.text_bold(PAD, y, "Connect devices", 1.6, COLOR_TEXT);
-        let refresh = Rect::new(width - PAD - 120.0, y - 6.0, 120.0, 30.0);
+        self.text_bold(x0, y, "Connect devices", 1.6, COLOR_TEXT);
+        let refresh = Rect::new(x0 + width - 120.0, y - 6.0, 120.0, 30.0);
         self.rect(refresh, COLOR_CARD, 15.0);
         self.text_center_bold(
             refresh.center().0,
@@ -5211,16 +4267,11 @@ impl SpotifastApp {
             } else {
                 "Loading devices..."
             };
-            self.text_center(width * 0.5, y + 8.0, message, 1.1, COLOR_TEXT_DIM);
+            self.text_center(cx, y + 8.0, message, 1.1, COLOR_TEXT_DIM);
             return;
         }
         for (index, device) in devices.iter().enumerate() {
-            let row = Rect::new(
-                PAD,
-                y + index as f32 * ROW_H,
-                width - PAD * 2.0,
-                ROW_H - 6.0,
-            );
+            let row = Rect::new(x0, y + index as f32 * ROW_H, width, ROW_H - 6.0);
             if !self.rect_visible(row) {
                 continue;
             }
@@ -5276,20 +4327,8 @@ impl SpotifastApp {
     fn draw_settings(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[5].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 10.0 - offset;
-
-        let demo_mode = self.spotify.demo_mode();
-        self.settings_toggle_row(
-            x,
-            y,
-            width,
-            "Demo mode",
-            demo_mode,
-            TapAction::ToggleDemoMode,
-        );
-        y += SETTINGS_ROW_H;
 
         let perf_hud = self.spotify.show_perf_hud();
         self.settings_toggle_row(
@@ -5363,7 +4402,7 @@ impl SpotifastApp {
         y += 108.0;
 
         self.text_center(
-            self.vw() * 0.5,
+            x + width * 0.5,
             y + 12.0,
             "Spotifast v0.1 · 100% pure Rust",
             1.0,
@@ -5531,9 +4570,15 @@ impl SpotifastApp {
             format!("rows {}", self.visible_rows),
             format!("cache {:.1}%", self.cache_hit_pct),
         ];
+        let insets = self.effective_insets();
         let width = 132.0;
-        let x = self.vw() - width - 10.0;
-        let panel = Rect::new(x, HEADER_H + 8.0, width, 16.0 + lines.len() as f32 * 16.0);
+        let x = self.vw() - width - 10.0 - insets.right;
+        let panel = Rect::new(
+            x,
+            HEADER_H + insets.top + 8.0,
+            width,
+            16.0 + lines.len() as f32 * 16.0,
+        );
         self.rect(panel, 0xE600_0000, 8.0);
         for (index, line) in lines.iter().enumerate() {
             self.text(
@@ -5555,6 +4600,7 @@ impl SpotifastApp {
 mod tests {
     use super::*;
     use crate::sw_render::SoftwareRenderer;
+    use spotifast_store::bench_fixtures::build_stress_liked_tracks;
 
     /// Unique temp directory removed on drop.
     struct TestDir(PathBuf);
@@ -5584,6 +4630,27 @@ mod tests {
     fn test_app() -> (TestDir, SpotifastApp) {
         let dir = TestDir::new("app");
         let app = SpotifastApp::new(dir.path());
+        (dir, app)
+    }
+
+    /// A grant with both playback scopes, as a completed login leaves it.
+    fn grant_playback(app: &SpotifastApp) {
+        app.spotify
+            .restore_tokens(spotifast_spotify::auth::AuthTokens {
+                access_token: "AT".into(),
+                refresh_token: None,
+                expires_at_unix: u64::MAX,
+                token_type: "Bearer".into(),
+                scope: "user-read-playback-state user-modify-playback-state".into(),
+            });
+    }
+
+    /// Signed-in app with a dead worker: live screens draw from lists the
+    /// test seeds explicitly, without touching the network.
+    fn seeded_app() -> (TestDir, SpotifastApp) {
+        let (dir, mut app) = test_app();
+        grant_playback(&app);
+        app.worker = DataWorker::disconnected_for_tests();
         (dir, app)
     }
 
@@ -5786,8 +4853,9 @@ mod tests {
 
     #[test]
     fn library_10k_scroll_stays_o_visible_under_120_structural_cmds() {
-        let (_dir, mut app) = test_app();
+        let (_dir, mut app) = seeded_app();
         app.resize(540, 960, 1.0);
+        app.live_liked_tracks = build_stress_liked_tracks(10_000);
         app.set_screen(Screen::Library);
         // Warm-up frame creates the texture pool.
         let _ = app.tick_and_build_frame(1.0 / 60.0);
@@ -5810,8 +4878,8 @@ mod tests {
         assert!(total_10k < 1_500, "total cmds {total_10k}");
 
         // O(visible): doubling the dataset to 20,000 tracks changes nothing.
-        let doubled: Vec<Track> = app.liked_tracks.clone();
-        app.liked_tracks.extend(doubled);
+        let doubled: Vec<Track> = app.live_liked_tracks.clone();
+        app.live_liked_tracks.extend(doubled);
         let (dl_big, _) = app.tick_and_build_frame(1.0 / 60.0);
         assert_eq!(dl_big.cmds.len(), total_10k);
 
@@ -5825,34 +4893,38 @@ mod tests {
     }
 
     #[test]
-    fn touch_tap_plays_track_and_toggle_pauses() {
-        let (_dir, mut app) = test_app();
+    fn touch_tap_controls_the_remote_device_and_toggles_like() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Library);
+        pump_until(&mut app, "library", |app| !app.live_liked_tracks.is_empty());
         let _ = app.tick_and_build_frame(0.016);
-        let row = find_target(&app, &TapAction::PlayLiked(0));
+
+        // Row tap asks the active device to play; nothing plays in-app.
+        let row = find_target(&app, &TapAction::LivePlay(LiveSource::LibraryLiked, 0));
         tap_rect(&mut app, row);
-        assert!(app.now_playing.is_some(), "row tap must start playback");
+        pump_until(&mut app, "remote play", |_| {
+            server.request_count("PUT /v1/me/player/play") == 1
+        });
+        assert!(!app.audio_engine().snapshot().playing);
 
-        let _ = app.tick_and_build_frame(0.016);
-        assert!(app.playback_snapshot().playing);
-
-        let play = find_target(&app, &TapAction::PlayPause);
-        tap_rect(&mut app, play);
-        let _ = app.tick_and_build_frame(0.016);
-        assert!(!app.playback_snapshot().playing, "pause toggle must stop");
-
-        // Heart toggle flips the like flag of the row.
-        let heart = find_target(&app, &TapAction::ToggleLikeRow(0));
-        let before = app.liked_tracks[0].liked;
+        // Heart toggle flips the row optimistically and the API confirms it.
+        let heart = find_target(&app, &TapAction::LiveLike(LiveSource::LibraryLiked, 0));
+        let before = app.live_liked_tracks[0].liked;
         tap_rect(&mut app, heart);
-        assert_eq!(app.liked_tracks[0].liked, !before);
+        assert_eq!(app.live_liked_tracks[0].liked, !before);
+        pump_until(&mut app, "like confirmed", |app| {
+            app.pending_likes.is_empty()
+        });
+        assert_eq!(app.live_liked_tracks[0].liked, !before);
     }
 
     #[test]
     fn drag_and_fling_scrolls_library() {
-        let (_dir, mut app) = test_app();
+        let (_dir, mut app) = seeded_app();
         app.resize(540, 960, 1.0);
+        app.live_liked_tracks = build_stress_liked_tracks(100);
         app.set_screen(Screen::Library);
         let _ = app.tick_and_build_frame(0.016);
 
@@ -5904,9 +4976,14 @@ mod tests {
 
         // Now Playing is a stack screen: mini-player opens it, back returns.
         app.set_screen(Screen::Library);
-        let _ = app.tick_and_build_frame(0.016);
-        let row = find_target(&app, &TapAction::PlayLiked(3));
-        tap_rect(&mut app, row);
+        app.remote.playback = Some(RemotePlaybackState {
+            track: Some(Track {
+                id: "t1".into(),
+                title: "Song".into(),
+                ..Track::default()
+            }),
+            ..RemotePlaybackState::default()
+        });
         let _ = app.tick_and_build_frame(0.016);
         let info = find_target(&app, &TapAction::Tab(Screen::NowPlaying));
         tap_rect(&mut app, info);
@@ -5916,91 +4993,83 @@ mod tests {
     }
 
     #[test]
-    fn search_filters_instantly_and_backspace_clears() {
-        let (_dir, mut app) = test_app();
+    fn search_debounces_and_backspace_clears() {
+        let server = LoopbackServer::spawn(live_routes);
+        let (_dir, mut app) = live_app(&server);
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Search);
-        let needle: String = app.liked_tracks[0]
-            .title
-            .chars()
-            .take(3)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        for ch in needle.chars() {
+        for ch in "night".chars() {
             app.handle_input(InputEvent::TextInput(ch));
         }
-        assert_eq!(app.search_query, needle);
-        assert!(!app.search_filtered.is_empty());
-        assert!(app.search_filtered.contains(&0));
-        assert!(app.search_filtered.len() <= app.liked_tracks.len());
-        for &index in &app.search_filtered {
-            let track = &app.liked_tracks[index];
-            let haystack =
-                format!("{} {} {}", track.title, track.artist, track.album).to_ascii_lowercase();
-            assert!(haystack.contains(&needle), "{index} does not match");
-        }
-        let _ = app.tick_and_build_frame(0.016);
-        assert!(app.visible_rows > 0);
+        assert_eq!(app.search_query, "night");
+        assert_eq!(server.request_count("GET /v1/search"), 0, "debounce first");
+        pump_until(&mut app, "search", |app| app.live_search.is_some());
+        assert_eq!(server.request_count("GET /v1/search"), 1);
 
-        for _ in 0..needle.chars().count() {
+        for _ in 0.."night".chars().count() {
             app.handle_input(InputEvent::Backspace);
         }
         assert!(app.search_query.is_empty());
-        assert!(app.search_filtered.is_empty());
+        let (dl, _) = app.tick_and_build_frame(0.016);
+        // Empty query draws the field and its hint, never result rows.
+        assert!(!dl
+            .cmds
+            .iter()
+            .any(|cmd| cmd.kind == DrawKind::TexturedRect.as_u32()));
     }
 
     #[test]
-    fn search_with_demo_mode_off_lists_nothing_and_cannot_play() {
-        let (_dir, mut app) = test_app();
-        app.resize(540, 960, 1.0);
-        app.spotify
-            .update_settings(|settings| settings.demo_mode = false);
-        app.set_screen(Screen::Search);
-
-        let needle: String = app.liked_tracks[0].title.chars().take(3).collect();
-        for ch in needle.chars() {
-            app.handle_input(InputEvent::TextInput(ch));
-        }
-        assert_eq!(app.search_query, needle);
-        // The synthetic demo library is neither filtered nor offered.
-        assert!(app.search_filtered.is_empty());
-        let _ = app.tick_and_build_frame(0.016);
-        assert_eq!(app.visible_rows, 0);
-        assert!(!app.tap_targets.iter().any(|target| matches!(
-            target.action,
-            TapAction::PlayLiked(_) | TapAction::ToggleLikeRow(_)
-        )));
-        assert!(app.now_playing.is_none());
-        assert!(!app.playback_snapshot().playing);
-    }
-
-    #[test]
-    fn texture_uploads_start_with_glyph_atlas_then_album_art() {
+    fn texture_uploads_start_with_the_glyph_atlas_only() {
         let (_dir, mut app) = test_app();
         let uploads = app.take_pending_texture_uploads();
+        assert_eq!(uploads.len(), 1);
         assert_eq!(uploads[0].0, font::ATLAS_TEXTURE_ID);
         assert_eq!(
             (uploads[0].1.width, uploads[0].1.height),
             (font::atlas_image().width, font::atlas_image().height)
         );
-        assert!(uploads.iter().any(|(id, _)| *id >= 2));
         assert!(app.take_pending_texture_uploads().is_empty());
 
-        // New screens generate more procedural art on demand.
+        // Screens without newly decoded artwork queue no further uploads.
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::Home);
         let _ = app.tick_and_build_frame(0.016);
-        let uploads = app.take_pending_texture_uploads();
-        assert!(!uploads.is_empty());
-        assert!(uploads.iter().all(|(id, img)| *id >= 2 && img.width == 96));
+        assert!(app.take_pending_texture_uploads().is_empty());
+    }
+
+    #[test]
+    fn reseed_all_requeues_atlas_for_an_empty_renderer() {
+        let mut registry = TextureRegistry::new();
+        registry.insert_artwork("https://example.com/cover.jpg", RgbaImage::new(2, 2));
+        assert!(!registry.take_pending().is_empty());
+        assert!(registry.take_pending().is_empty());
+
+        registry.reseed_all();
+
+        assert!(registry.live_by_url.is_empty());
+        assert!(registry.live_order.is_empty());
+        assert!(registry.in_flight.is_empty());
+        assert!(registry.failed.is_empty());
+        assert!(registry.free_ids.is_empty());
+        let pending = registry.take_pending();
+        assert!(
+            pending.iter().any(|(id, _)| *id == font::ATLAS_TEXTURE_ID),
+            "fresh renderer must receive the glyph atlas again"
+        );
+        // Cleared on reseed, so the same URLs are requestable again.
+        assert!(registry.wants_artwork("https://example.com/cover.jpg"));
     }
 
     #[test]
     fn software_renderer_outputs_valid_rgba_frames_for_all_screens() {
-        let (_dir, mut app) = test_app();
+        let (_dir, mut app) = seeded_app();
         app.resize(540, 960, 1.0);
-        let track = app.liked_tracks[5].clone();
-        app.play_track(track);
+        app.live_playlists = vec![Playlist {
+            id: "p1".into(),
+            name: "Mix One".into(),
+            ..Playlist::default()
+        }];
+        app.live_playlist_open = Some("p1".into());
 
         let mut renderer = SoftwareRenderer::new(540, 960);
         let screens = [
@@ -6064,6 +5133,243 @@ mod tests {
         assert_eq!((dl.width, dl.height), (1080, 2400));
         // Commands are emitted in physical pixels after the DPI transform.
         assert!(dl.cmds.iter().any(|cmd| cmd.x > 540.0));
+    }
+
+    #[test]
+    fn zero_insets_keep_current_layout() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        app.set_insets(Insets::default());
+        let _ = app.tick_and_build_frame(0.016);
+        let content = app.content_rect();
+        assert_eq!(content.x, 0.0);
+        assert_eq!(content.y, HEADER_H);
+        assert_eq!(content.w, app.vw());
+        assert_eq!(content.h, app.vh() - HEADER_H - TAB_H);
+        // The tab-bar target sits at the very bottom with zero insets
+        // (find_target would return the header gear, also Tab(Settings)).
+        assert!(app.tap_targets.iter().any(|target| {
+            target.action == TapAction::Tab(Screen::Settings) && target.rect.bottom() == app.vh()
+        }));
+    }
+
+    #[test]
+    fn non_zero_insets_shift_chrome_and_taps_clear_of_system_bars() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        let insets = Insets {
+            left: 20.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        let content = app.content_rect();
+        assert_eq!(content.x, insets.left);
+        assert_eq!(content.y, HEADER_H + insets.top);
+        assert_eq!(content.w, app.vw() - insets.left - insets.right);
+        assert_eq!(
+            content.h,
+            app.vh() - HEADER_H - insets.top - TAB_H - insets.bottom
+        );
+
+        let _ = app.tick_and_build_frame(0.016);
+        // Header gear tap sits below the status band, clear of the right edge.
+        let gear = app
+            .tap_targets
+            .iter()
+            .find(|target| {
+                target.action == TapAction::Tab(Screen::Settings)
+                    && target.rect.y > insets.top
+                    && target.rect.bottom() < HEADER_H + insets.top + 8.0
+            })
+            .expect("header gear tap target");
+        assert_eq!(gear.rect.y, 12.0 + insets.top);
+        assert!(gear.rect.right() <= app.vw() - insets.right);
+        // Tab-bar taps end above the gesture/nav inset.
+        let tabs: Vec<_> = app
+            .tap_targets
+            .iter()
+            .filter(|target| {
+                matches!(target.action, TapAction::Tab(_))
+                    && target.rect.bottom() > app.vh() - TAB_H - insets.bottom - 1.0
+            })
+            .collect();
+        assert_eq!(tabs.len(), 5);
+        for tab in tabs {
+            assert_eq!(tab.rect.bottom(), app.vh() - insets.bottom);
+            assert!(tab.rect.x >= insets.left);
+            assert!(tab.rect.right() <= app.vw() - insets.right);
+        }
+        // No tap target reaches into the top status band.
+        assert!(app
+            .tap_targets
+            .iter()
+            .all(|target| target.rect.y >= insets.top));
+    }
+
+    /// Every tap target stays inside the horizontal system/cutout insets.
+    fn assert_targets_within_insets(app: &SpotifastApp, insets: Insets) {
+        assert!(!app.tap_targets.is_empty());
+        for target in &app.tap_targets {
+            assert!(
+                target.rect.x >= insets.left - 0.5,
+                "{:?} starts at {} under the left inset {}",
+                target.action,
+                target.rect.x,
+                insets.left
+            );
+            assert!(
+                target.rect.right() <= app.vw() - insets.right + 0.5,
+                "{:?} ends at {} under the right inset {}",
+                target.action,
+                target.rect.right(),
+                insets.right
+            );
+        }
+    }
+
+    #[test]
+    fn content_tap_targets_stay_inside_asymmetric_horizontal_insets() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(1080, 1920, 1.0);
+        app.live_liked_tracks = build_stress_liked_tracks(20);
+        // A landscape cutout/nav inset wider than PAD on one side.
+        let insets = Insets {
+            left: 48.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        app.set_screen(Screen::Library);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_targets_within_insets(&app, insets);
+    }
+
+    #[test]
+    fn now_playing_transport_fits_a_narrow_inset_band() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(360, 640, 1.0);
+        let insets = Insets {
+            left: 48.0,
+            top: 24.0,
+            right: 24.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        app.set_screen(Screen::NowPlaying);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_targets_within_insets(&app, insets);
+        // The transport group shares the leftover band width instead of
+        // overflowing it.
+        let shuffle = find_target(&app, &TapAction::ToggleShuffle);
+        let repeat = find_target(&app, &TapAction::ToggleRepeat);
+        assert!(shuffle.x >= insets.left + PAD - 0.5);
+        assert!(repeat.right() <= app.vw() - insets.right - PAD + 0.5);
+
+        // Extreme: the band drops below the 196 dp minimum, so control
+        // sizes scale down with the gaps instead of overflowing.
+        let extreme = Insets {
+            left: 100.0,
+            right: 100.0,
+            ..insets
+        };
+        app.set_insets(extreme);
+        let _ = app.tick_and_build_frame(0.016);
+        let shuffle = find_target(&app, &TapAction::ToggleShuffle);
+        let repeat = find_target(&app, &TapAction::ToggleRepeat);
+        assert!(shuffle.x >= extreme.left + PAD - 0.5);
+        assert!(repeat.right() <= app.vw() - extreme.right - PAD + 0.5);
+    }
+
+    #[test]
+    fn excessive_insets_zero_the_axis_instead_of_inverting_layout() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        app.set_insets(Insets {
+            left: 5_000.0,
+            top: 5_000.0,
+            right: 5_000.0,
+            bottom: 5_000.0,
+        });
+        let content = app.content_rect();
+        assert_eq!(content.x, 0.0);
+        assert_eq!(content.y, HEADER_H);
+        assert_eq!(content.w, app.vw());
+        assert_eq!(content.h, app.vh() - HEADER_H - TAB_H);
+
+        // Non-finite and negative sides are sanitized at the seam.
+        app.set_insets(Insets {
+            left: -5.0,
+            top: f32::NAN,
+            right: 3.0,
+            bottom: f32::INFINITY,
+        });
+        assert_eq!(
+            app.insets,
+            Insets {
+                left: 0.0,
+                top: 0.0,
+                right: 3.0,
+                bottom: 0.0
+            }
+        );
+        // A shrink re-clamps kept insets at use instead of trusting them.
+        app.set_insets(Insets {
+            left: 100.0,
+            top: 200.0,
+            right: 100.0,
+            bottom: 200.0,
+        });
+        app.resize(120, 300, 1.0);
+        assert_eq!(app.effective_insets(), Insets::default());
+    }
+
+    #[test]
+    fn mini_player_and_notice_stay_above_the_navigation_inset() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(540, 960, 1.0);
+        app.remote.playback = Some(RemotePlaybackState {
+            track: Some(Track {
+                id: "t1".into(),
+                title: "Song".into(),
+                ..Track::default()
+            }),
+            ..RemotePlaybackState::default()
+        });
+        app.live_status = Some("Playlist created".to_string());
+        let insets = Insets {
+            left: 24.0,
+            top: 30.0,
+            right: 20.0,
+            bottom: 40.0,
+        };
+        app.set_insets(insets);
+        let _ = app.tick_and_build_frame(0.016);
+
+        let tab_top = app.vh() - insets.bottom - TAB_H;
+        let mini_top = tab_top - MINI_H;
+        let play = app
+            .tap_targets
+            .iter()
+            .find(|target| target.action == TapAction::PlayPause)
+            .expect("mini player play button");
+        assert!(play.rect.y >= mini_top);
+        assert!(play.rect.bottom() <= tab_top);
+        assert!(play.rect.x >= insets.left);
+        assert!(play.rect.right() <= app.vw() - insets.right);
+
+        // The live notice is the strip drawn just above the mini player.
+        let notice = app
+            .draw_list
+            .cmds
+            .iter()
+            .find(|cmd| cmd.color0 == 0xE624_2424)
+            .expect("live notice background");
+        assert_eq!(notice.y, mini_top - 40.0 - 12.0);
+        assert_eq!(notice.x, insets.left + PAD);
+        assert_eq!(notice.w, app.vw() - insets.left - insets.right - PAD * 2.0);
     }
 
     #[test]
@@ -6213,25 +5519,6 @@ mod tests {
     }
 
     #[test]
-    fn disabling_demo_mode_stops_demo_playback() {
-        let (_dir, mut app) = test_app();
-        app.resize(540, 960, 1.0);
-        let track = app.liked_tracks[0].clone();
-        app.play_track(track);
-        assert!(app.now_playing.is_some());
-
-        app.set_screen(Screen::Settings);
-        let _ = app.tick_and_build_frame(0.016);
-        let row = find_target(&app, &TapAction::ToggleDemoMode);
-        tap_rect(&mut app, row);
-
-        assert!(!app.spotify.demo_mode());
-        // No demo track stays visible or audible without the DEMO badge.
-        assert!(app.now_playing.is_none());
-        assert!(!app.playback_snapshot().playing);
-    }
-
-    #[test]
     fn login_tap_requires_client_id_and_never_fakes_login() {
         let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
@@ -6304,9 +5591,6 @@ mod tests {
         assert_eq!(profile.id, "user-1");
         assert_eq!(profile.display_name, "User One");
         assert!(app.spotify.is_logged_in());
-        // Logging in leaves demo mode: the screens show the account's data,
-        // never a relabelled demo list (R-UI-3).
-        assert!(!app.spotify.demo_mode());
         assert!(matches!(
             &app.account_status,
             AccountStatus::LoggedIn(profile) if profile.display_name == "User One"
@@ -6350,29 +5634,17 @@ mod tests {
     }
 
     #[test]
-    fn demo_mode_off_and_logged_out_hides_demo_content() {
+    fn logged_out_screens_show_honest_empty_states() {
         let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
-        let (dl, _) = app.tick_and_build_frame(0.016);
-        assert!(
-            dl.cmds.iter().any(|cmd| cmd.color0 == COLOR_DEMO_BADGE),
-            "demo content must carry the DEMO badge"
-        );
 
-        app.set_screen(Screen::Settings);
-        let _ = app.tick_and_build_frame(0.016);
-        let toggle = find_target(&app, &TapAction::ToggleDemoMode);
-        tap_rect(&mut app, toggle);
-        assert!(!app.spotify.demo_mode());
-
-        // Library: no demo rows dressed up as the user's liked songs.
+        // Library: no rows dressed up as the user's liked songs.
         app.set_screen(Screen::Library);
-        let (dl, _) = app.tick_and_build_frame(0.016);
-        assert!(!dl.cmds.iter().any(|cmd| cmd.color0 == COLOR_DEMO_BADGE));
-        assert!(!app
-            .tap_targets
-            .iter()
-            .any(|target| matches!(target.action, TapAction::PlayLiked(_))));
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(app.tap_targets.iter().all(|target| !matches!(
+            target.action,
+            TapAction::LivePlay(..) | TapAction::LiveLike(..)
+        )));
         assert_eq!(app.visible_rows, 0);
         assert!(
             app.tap_targets
@@ -6383,26 +5655,28 @@ mod tests {
             "empty state must offer a Settings button"
         );
 
-        // Home: no demo playlists or tracks either.
-        app.set_screen(Screen::Home);
-        let _ = app.tick_and_build_frame(0.016);
-        assert!(!app
-            .tap_targets
-            .iter()
-            .any(|target| matches!(target.action, TapAction::PlayHome(_))));
-        assert!(!app
-            .tap_targets
-            .iter()
-            .any(|target| matches!(target.action, TapAction::OpenPlaylist(_))));
+        // Home and Search: no invented playlists, tracks or browse tiles.
+        for screen in [Screen::Home, Screen::Search] {
+            app.set_screen(screen.clone());
+            let _ = app.tick_and_build_frame(0.016);
+            assert!(!app
+                .tap_targets
+                .iter()
+                .any(|target| matches!(target.action, TapAction::LivePlay(..))));
+            assert!(!app.tap_targets.iter().any(|target| matches!(
+                target.action,
+                TapAction::OpenLivePlaylist { .. }
+                    | TapAction::OpenAlbum(_)
+                    | TapAction::OpenArtist(_)
+            )));
+        }
 
-        // Playlist detail: no demo tracks without Demo mode.
-        app.set_screen(Screen::PlaylistDetail(0));
+        // Now Playing shows the remote screen with nothing playing.
+        app.set_screen(Screen::NowPlaying);
         let _ = app.tick_and_build_frame(0.016);
-        assert_eq!(app.visible_rows, 0);
-        assert!(!app
-            .tap_targets
-            .iter()
-            .any(|target| matches!(target.action, TapAction::PlayPlaylist(..))));
+        assert!(app.current_track().is_none());
+        assert!(!app.playback_is_playing());
+        assert_eq!(app.remote_device_label(), "REMOTE · No active device");
     }
 
     // -- live worker end-to-end tests ---------------------------------------
@@ -6518,9 +5792,8 @@ mod tests {
         }
     }
 
-    /// App in live mode with a persisted grant and the loopback endpoints.
+    /// App signed in with the loopback endpoints.
     fn live_app(server: &LoopbackServer) -> (TestDir, SpotifastApp) {
-        use spotifast_store::model::AppSettings;
         let dir = TestDir::new("live");
         let tokens = spotifast_spotify::auth::AuthTokens {
             access_token: "AT".into(),
@@ -6530,14 +5803,6 @@ mod tests {
             scope: String::new(),
         };
         spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).expect("save tokens");
-        SettingsStore::save(
-            &dir.path(),
-            &AppSettings {
-                demo_mode: false,
-                ..AppSettings::default()
-            },
-        )
-        .expect("save settings");
         let app = SpotifastApp::new_with_endpoints(
             dir.path(),
             server.url("/api/token"),
@@ -6560,10 +5825,6 @@ mod tests {
         assert_eq!(
             app.spotify.profile().map(|profile| profile.id),
             Some("user-1".into())
-        );
-        assert!(
-            app.home.recently_played.is_empty(),
-            "demo list stays separate"
         );
 
         // Library: liked songs, playlists and saved albums in one worker pass.
@@ -6689,10 +5950,6 @@ mod tests {
             .find(|(_, image)| image.width == crate::worker::ARTWORK_TEXTURE_SIZE)
             .expect("decoded live artwork was queued for upload");
         assert_eq!(image, &expected, "real JPEG decoded, not procedural art");
-        assert!(
-            app.textures.demo_by_seed.is_empty(),
-            "live mode never creates procedural demo art"
-        );
 
         // The real artwork renders through the software renderer.
         let mut renderer = SoftwareRenderer::new(540, 960);
@@ -6715,8 +5972,6 @@ mod tests {
     fn playlist_detail_header_follows_the_open_id_across_reorders() {
         let (_dir, mut app) = test_app();
         app.resize(540, 960, 1.0);
-        app.spotify
-            .update_settings(|settings| settings.demo_mode = false);
         let playlist = |id: &str, name: &str| spotifast_store::model::Playlist {
             id: id.into(),
             name: name.into(),
@@ -6728,16 +5983,21 @@ mod tests {
         app.set_screen(Screen::PlaylistDetail(0));
 
         // A stale index must never select the header of a different playlist.
-        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), Some("B"));
+        assert_eq!(
+            app.opened_live_playlist().map(|pl| pl.id.as_str()),
+            Some("B")
+        );
 
         // A late Library refresh reorders the list: the open id still wins.
         app.live_playlists.swap(0, 1);
-        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), Some("B"));
-        assert_eq!(app.detail_playlist(1).map(|pl| pl.id.as_str()), Some("B"));
+        assert_eq!(
+            app.opened_live_playlist().map(|pl| pl.id.as_str()),
+            Some("B")
+        );
 
         // Closing the playlist falls back to the placeholder, never to A.
         app.live_playlist_open = None;
-        assert_eq!(app.detail_playlist(0).map(|pl| pl.id.as_str()), None);
+        assert_eq!(app.opened_live_playlist().map(|pl| pl.id.as_str()), None);
     }
 
     #[test]
@@ -6829,14 +6089,16 @@ mod tests {
 
     #[test]
     fn a_dead_worker_reverts_like_and_resolves_login_without_hanging() {
-        let (_dir, mut app) = test_app();
+        let (_dir, mut app) = seeded_app();
         app.resize(540, 960, 1.0);
-        app.worker = DataWorker::disconnected_for_tests();
-        app.spotify
-            .update_settings(|settings| settings.demo_mode = false);
 
         // A like that cannot be dispatched is reverted, not left pending.
-        let track = app.liked_tracks[0].clone();
+        let track = Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            liked: true,
+            ..Track::default()
+        };
         app.live_liked_tracks = vec![track.clone()];
         let _ = app.perform_action(
             TapAction::LiveLike(LiveSource::LibraryLiked, 0),
@@ -6958,7 +6220,7 @@ mod tests {
     }
 
     #[test]
-    fn live_track_tap_sends_remote_play_and_never_starts_the_demo_synth() {
+    fn live_track_tap_sends_remote_play_and_never_starts_audio() {
         let server = LoopbackServer::spawn(live_routes);
         let (_dir, mut app) = live_app(&server);
         app.resize(540, 960, 1.0);
@@ -6970,9 +6232,7 @@ mod tests {
         let row = find_target(&app, &TapAction::LivePlay(LiveSource::HomeRecent, 0));
         tap_rect(&mut app, row);
         // Remote control never plays in-app audio.
-        assert!(app.now_playing.is_none(), "live tap must not play anything");
-        assert!(!app.playback_snapshot().playing);
-        assert!(app.textures.demo_by_seed.is_empty());
+        assert!(!app.audio_engine().snapshot().playing);
 
         pump_until(&mut app, "remote play", |_| {
             server.request_count("PUT /v1/me/player/play") == 1
@@ -6994,10 +6254,9 @@ mod tests {
 
         app.set_screen(Screen::NowPlaying);
         pump_until(&mut app, "remote state", |app| {
-            app.remote()
-                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+            app.remote().playback.is_some() && !app.remote().devices.is_empty()
         });
-        let state = app.remote().expect("remote mode");
+        let state = app.remote();
         assert_eq!(state.devices.len(), 3);
         assert_eq!(
             state
@@ -7014,8 +6273,6 @@ mod tests {
         assert_eq!(app.remote_device_label(), "REMOTE CONTROL · Phone");
         // The remote track is shown, but nothing is played inside the app.
         assert_eq!(app.current_track().unwrap().title, "Night Drive");
-        assert!(app.now_playing.is_none());
-        assert!(!app.playback_snapshot().playing);
         assert!(!app.audio_engine().snapshot().playing);
 
         let _ = app.tick_and_build_frame(0.016);
@@ -7039,8 +6296,7 @@ mod tests {
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::NowPlaying);
         pump_until(&mut app, "remote state", |app| {
-            app.remote()
-                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+            app.remote().playback.is_some() && !app.remote().devices.is_empty()
         });
         let _ = app.tick_and_build_frame(0.016);
 
@@ -7100,25 +6356,23 @@ mod tests {
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::NowPlaying);
         pump_until(&mut app, "remote state", |app| {
-            app.remote()
-                .is_some_and(|state| state.playback.is_some() && !state.state_in_flight)
+            app.remote().playback.is_some() && !app.remote().state_in_flight
         });
         let before = server.request_count("GET /v1/me/player ");
 
         // Pretend the last poll is older than the interval: one fires.
-        if let Some(state) = app.remote_mut() {
-            state.last_poll = Some(Instant::now() - Duration::from_secs(5));
-        }
+        app.remote_mut().last_poll = Some(Instant::now() - Duration::from_secs(5));
         pump_until(&mut app, "second poll", |_| {
             server.request_count("GET /v1/me/player ") > before
         });
         pump_until(&mut app, "poll applied", |app| {
-            app.remote().is_some_and(|state| !state.state_in_flight)
+            !app.remote().state_in_flight
         });
         let after = server.request_count("GET /v1/me/player ");
 
         // A rate-limited state pauses polling until the cooldown.
-        if let Some(state) = app.remote_mut() {
+        {
+            let state = app.remote_mut();
             state.last_poll = Some(Instant::now() - Duration::from_secs(5));
             state.rate_limit = Some((Instant::now(), Duration::from_secs(30)));
         }
@@ -7164,7 +6418,7 @@ mod tests {
         );
         assert!(!app.live_status.as_deref().unwrap().contains("attack"));
         // A 404 means nothing is active: no remote track is kept.
-        assert!(app.remote().unwrap().playback.is_none());
+        assert!(app.remote().playback.is_none());
     }
 
     #[test]
@@ -7180,8 +6434,7 @@ mod tests {
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::NowPlaying);
         pump_until(&mut app, "remote state", |app| {
-            app.remote()
-                .is_some_and(|state| state.playback.is_some() && !state.devices.is_empty())
+            app.remote().playback.is_some() && !app.remote().devices.is_empty()
         });
         let _ = app.tick_and_build_frame(0.016);
 
@@ -7196,17 +6449,16 @@ mod tests {
         tap_rect(&mut app, target);
         assert!(!app.spotify.is_logged_in());
         let generation = app.current_gen();
-        // The mode stays remote (demo is off) but every remote field is gone.
-        assert!(app.remote().is_some());
-        assert!(app.remote().unwrap().devices.is_empty());
-        assert!(app.remote().unwrap().playback.is_none());
+        // Every remote field is dropped with the session.
+        assert!(app.remote().devices.is_empty());
+        assert!(app.remote().playback.is_none());
         assert!(app.live_status.is_none());
 
         // The stalled command result arrives now: older generation, dropped.
         std::thread::sleep(std::time::Duration::from_millis(350));
         let _ = app.tick_and_build_frame(0.016);
-        assert!(app.remote().unwrap().devices.is_empty());
-        assert!(app.remote().unwrap().playback.is_none());
+        assert!(app.remote().devices.is_empty());
+        assert!(app.remote().playback.is_none());
         assert!(app.live_status.is_none());
         assert_eq!(app.current_gen(), generation);
     }
@@ -7218,13 +6470,11 @@ mod tests {
         app.resize(540, 960, 1.0);
         app.set_screen(Screen::NowPlaying);
         pump_until(&mut app, "remote state", |app| {
-            app.remote().is_some_and(|state| state.playback.is_some())
+            app.remote().playback.is_some()
         });
 
         // An earlier shuffle command is still pending: its baseline is kept.
-        if let Some(state) = app.remote_mut() {
-            state.shuffle = false;
-        }
+        app.remote_mut().shuffle = false;
         assert!(app.remember_remote_controls(RemoteCommand::SetShuffle));
 
         // A grant without the playback scopes refuses the next dispatch.
@@ -7236,14 +6486,12 @@ mod tests {
 
         // The refused tap must not retire the earlier command's record:
         // otherwise a later 429 could not restore its optimistic change.
-        assert_eq!(app.remote().unwrap().revert.len(), 1);
-        assert!(!app.remote().unwrap().shuffle);
+        assert_eq!(app.remote().revert.len(), 1);
+        assert!(!app.remote().shuffle);
     }
 
     #[test]
     fn invalid_grant_signs_out_with_a_fixed_message() {
-        use spotifast_store::model::AppSettings;
-
         let server = LoopbackServer::spawn(|head| {
             let line = head.lines().next().unwrap_or("");
             if line.starts_with("POST /api/token") {
@@ -7266,14 +6514,6 @@ mod tests {
             scope: String::new(),
         };
         spotifast_spotify::auth::save_tokens(&dir.path(), &expired).expect("save tokens");
-        SettingsStore::save(
-            &dir.path(),
-            &AppSettings {
-                demo_mode: false,
-                ..AppSettings::default()
-            },
-        )
-        .expect("save settings");
         let mut app = SpotifastApp::new_with_endpoints(
             dir.path(),
             server.url("/api/token"),

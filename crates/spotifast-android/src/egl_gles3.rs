@@ -29,6 +29,23 @@ use crate::ffi::*;
 /// Texture id reserved for the glyph atlas (bilinearly filtered).
 pub const GLYPH_TEXTURE_ID: u32 = ATLAS_TEXTURE_ID;
 
+/// `EGL_CONTEXT_LOST` (EGL 1.4): the context was reset (e.g. the driver
+/// reclaimed it); every GL object is invalid and must be rebuilt.
+pub const EGL_CONTEXT_LOST: EglInt = 0x300E;
+
+/// Outcome of one [`EglGlesRenderer::render_frame`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// The frame was drawn and the buffers swapped.
+    Drawn,
+    /// Nothing was drawn (no bound surface or zero-size viewport); the caller
+    /// keeps any forced frame pending.
+    Skipped,
+    /// EGL could not make the surface current or swap: the caller must tear
+    /// the renderer down and rebuild it.
+    ContextLost,
+}
+
 /// GLES 3.0 vertex shader (`#version 300 es`).
 ///
 /// Position/size/corner attributes carry each quad's logical-pixel rect
@@ -380,6 +397,8 @@ pub fn build_quad_vertices(cmd: &DrawCmd, out: &mut Vec<GpuVertex>) {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct EglGlesRenderer {
     display: EglDisplay,
+    /// Config the context and every window surface are created from.
+    config: EglConfig,
     surface: EglSurface,
     context: EglContext,
     program: GlUint,
@@ -480,6 +499,7 @@ impl EglGlesRenderer {
 
         let mut renderer = Self {
             display,
+            config,
             surface,
             context,
             program: 0,
@@ -496,6 +516,61 @@ impl EglGlesRenderer {
             return Err(e);
         }
         Ok(renderer)
+    }
+
+    /// Unbinds and destroys the window surface while keeping the EGL
+    /// display, context and every GL object (program, VAO, VBO, textures)
+    /// alive, so [`Self::recreate_surface`] reuses them instead of forcing a
+    /// texture re-upload.
+    ///
+    /// # Safety
+    /// Must be called on the thread that owns this renderer's GL context.
+    pub unsafe fn destroy_surface(&mut self) {
+        if self.display == EGL_NO_DISPLAY {
+            return;
+        }
+        eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if self.surface != EGL_NO_SURFACE {
+            eglDestroySurface(self.display, self.surface);
+            self.surface = EGL_NO_SURFACE;
+        }
+    }
+
+    /// Creates a new window surface for `window` on the kept EGL context and
+    /// makes it current.
+    ///
+    /// # Safety
+    /// `window` must be a valid `ANativeWindow` kept alive by the caller;
+    /// must be called on the thread that owns this renderer's GL context.
+    pub unsafe fn recreate_surface(&mut self, window: *mut ANativeWindow) -> Result<(), String> {
+        if self.display == EGL_NO_DISPLAY || self.context == EGL_NO_CONTEXT {
+            return Err("recreate_surface: renderer has no EGL context".to_string());
+        }
+        if window.is_null() {
+            return Err("recreate_surface: null window".to_string());
+        }
+        if self.surface != EGL_NO_SURFACE {
+            self.destroy_surface();
+        }
+        let surface = eglCreateWindowSurface(self.display, self.config, window, std::ptr::null());
+        if surface == EGL_NO_SURFACE {
+            let err = eglGetError();
+            return Err(format!("eglCreateWindowSurface failed (0x{err:x})"));
+        }
+        self.surface = surface;
+        if eglMakeCurrent(self.display, surface, surface, self.context) == EGL_FALSE {
+            let err = eglGetError();
+            eglDestroySurface(self.display, surface);
+            self.surface = EGL_NO_SURFACE;
+            return Err(format!("eglMakeCurrent failed (0x{err:x})"));
+        }
+        eglSwapInterval(self.display, 1);
+        Ok(())
+    }
+
+    /// True while a window surface is bound and usable for rendering.
+    pub fn has_surface(&self) -> bool {
+        self.display != EGL_NO_DISPLAY && self.surface != EGL_NO_SURFACE
     }
 
     /// Compiles/links the program and sets up the VAO/VBO attribute layout.
@@ -587,23 +662,38 @@ impl EglGlesRenderer {
         if self.display == EGL_NO_DISPLAY {
             return;
         }
-        let names: Vec<GlUint> = self.textures.values().copied().collect();
-        if !names.is_empty() {
-            glDeleteTextures(names.len() as GlInt, names.as_ptr());
-            self.textures.clear();
+        // GL deletions need a current context. After `destroy_surface`
+        // the context is detached; bind it (surfaceless when no surface is
+        // left). EGL 1.4 does not guarantee a surfaceless context, so when
+        // the bind fails the deletions are skipped: destroying the context
+        // below frees its objects anyway and deleting without a current
+        // context is undefined.
+        let context_current = if self.context == EGL_NO_CONTEXT {
+            false
+        } else if self.surface != EGL_NO_SURFACE {
+            eglMakeCurrent(self.display, self.surface, self.surface, self.context) == EGL_TRUE
+        } else {
+            eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, self.context) == EGL_TRUE
+        };
+        if context_current {
+            let names: Vec<GlUint> = self.textures.values().copied().collect();
+            if !names.is_empty() {
+                glDeleteTextures(names.len() as GlInt, names.as_ptr());
+            }
+            if self.vao != 0 {
+                glDeleteVertexArrays(1, &self.vao);
+            }
+            if self.vbo != 0 {
+                glDeleteBuffers(1, &self.vbo);
+            }
+            if self.program != 0 {
+                glDeleteProgram(self.program);
+            }
         }
-        if self.vao != 0 {
-            glDeleteVertexArrays(1, &self.vao);
-            self.vao = 0;
-        }
-        if self.vbo != 0 {
-            glDeleteBuffers(1, &self.vbo);
-            self.vbo = 0;
-        }
-        if self.program != 0 {
-            glDeleteProgram(self.program);
-            self.program = 0;
-        }
+        self.textures.clear();
+        self.vao = 0;
+        self.vbo = 0;
+        self.program = 0;
         eglMakeCurrent(self.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if self.surface != EGL_NO_SURFACE {
             eglDestroySurface(self.display, self.surface);
@@ -716,20 +806,31 @@ impl EglGlesRenderer {
 
     /// Renders one complete [`DrawList`] and swaps buffers.
     ///
+    /// Returns [`FrameOutcome::Skipped`] without touching GL when no surface
+    /// is bound or the surface reports no valid size (the caller keeps its
+    /// forced frame), [`FrameOutcome::Drawn`] after a successful swap, and
+    /// [`FrameOutcome::ContextLost`] when EGL cannot make the surface current
+    /// or loses the context (the caller must tear down and rebuild).
+    ///
     /// # Safety
     /// Must be called on the thread that owns this renderer's GL context
     /// while its window surface is alive.
-    pub unsafe fn render_frame(&mut self, dl: &DrawList) {
-        if self.display == EGL_NO_DISPLAY || self.program == 0 {
-            return;
+    pub unsafe fn render_frame(&mut self, dl: &DrawList) -> FrameOutcome {
+        if self.display == EGL_NO_DISPLAY || self.program == 0 || self.surface == EGL_NO_SURFACE {
+            return FrameOutcome::Skipped;
         }
-        let (vw, vh) = self
-            .query_size()
-            .unwrap_or((dl.width.max(1), dl.height.max(1)));
-        if vw == 0 || vh == 0 {
-            return;
+        if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == EGL_FALSE {
+            let err = eglGetError();
+            log_error(&format!("eglMakeCurrent failed (0x{err:x})"));
+            return FrameOutcome::ContextLost;
         }
-        eglMakeCurrent(self.display, self.surface, self.surface, self.context);
+        // A surface that reports no valid size (minimized/zero-sized window)
+        // must not be drawn with stale draw-list dimensions and swapped: keep
+        // the frame pending and retry once the surface has a size.
+        let (vw, vh) = match self.query_size() {
+            Some(size) => size,
+            None => return FrameOutcome::Skipped,
+        };
         let clear = unpack_argb(dl.clear_color);
         glViewport(0, 0, vw as GlInt, vh as GlInt);
         glClearColor(clear[0], clear[1], clear[2], clear[3]);
@@ -782,8 +883,15 @@ impl EglGlesRenderer {
 
         glBindVertexArray(0);
         if eglSwapBuffers(self.display, self.surface) == EGL_FALSE {
-            log_error("eglSwapBuffers failed");
+            let err = eglGetError();
+            if err == EGL_CONTEXT_LOST {
+                log_error("eglSwapBuffers failed: EGL_CONTEXT_LOST");
+            } else {
+                log_error(&format!("eglSwapBuffers failed (0x{err:x})"));
+            }
+            return FrameOutcome::ContextLost;
         }
+        FrameOutcome::Drawn
     }
 }
 

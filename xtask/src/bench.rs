@@ -1,9 +1,8 @@
-//! `cargo xtask bench`: real benchmarks for the foundation crates.
+//! `cargo xtask bench`: real benchmarks for the workspace crates.
 //!
-//! Only crates that are merged today are measured. Rows for `spotifast-ui`
-//! (virtualized 10k-track frame p50/p99) and `spotifast-net` (TLS handshake,
-//! HTTP keep-alive) are added once those crates land; nothing here depends on
-//! their unmerged APIs.
+//! Crypto/codec/store/audio/net rows measure the pure crates; the UI rows
+//! build the logged-out Home/Library frames and software-render one portrait
+//! frame.
 
 use spotifast_codec::image::{decode_png, encode_png};
 use spotifast_codec::json;
@@ -11,13 +10,11 @@ use spotifast_crypto::aes::aes128_ctr_apply;
 use spotifast_crypto::sha256::sha256;
 use spotifast_crypto::shannon::Shannon;
 use spotifast_net::http::HttpClient;
-use spotifast_store::demo_data::{
-    build_demo_home, build_stress_liked_tracks, generate_procedural_album_art,
-};
+use spotifast_store::bench_fixtures::{build_stress_liked_tracks, generate_procedural_album_art};
 use spotifast_store::l1_cache::L1Cache;
 use spotifast_store::l2_disk::L2DiskCache;
-use spotifast_store::model::HomeFeed;
-use spotifast_ui::app::{InputEvent, Screen, SpotifastApp};
+use spotifast_store::model::{Album, HomeFeed, Playlist};
+use spotifast_ui::app::{Screen, SpotifastApp};
 use spotifast_ui::sw_render::SoftwareRenderer;
 use std::fs;
 use std::hint::black_box;
@@ -171,7 +168,7 @@ fn synthetic_json(entries: usize) -> String {
 
 fn bench_store(rows: &mut Vec<Row>) -> Result<(), String> {
     // Cold-start path: binary TLV decode of the home feed.
-    let home = build_demo_home();
+    let home = bench_home_feed();
     let encoded = home.to_bytes();
     let iterations = 200;
     let start = Instant::now();
@@ -235,6 +232,48 @@ fn bench_store(rows: &mut Vec<Row>) -> Result<(), String> {
         format!("512-byte values, fsync per write, {entries} entries"),
     ));
     Ok(())
+}
+
+/// Deterministic `HomeFeed` fixture for the TLV cold-start bench: real model
+/// types filled from the stress fixture, with no fabricated tables.
+fn bench_home_feed() -> HomeFeed {
+    let tracks = build_stress_liked_tracks(96);
+    let playlists: Vec<Playlist> = (0..6)
+        .map(|index| {
+            let start = index * 8;
+            Playlist {
+                id: format!("pl{index:03}"),
+                name: format!("Fixture playlist {index}"),
+                description: "bench fixture".to_string(),
+                owner: "Spotifast".to_string(),
+                track_count: 16,
+                artwork_url: None,
+                accent_color: 0xFF00_0000 | (index as u32 * 0x0011_2233),
+                tracks: tracks[start..start + 16].to_vec(),
+            }
+        })
+        .collect();
+    let albums: Vec<Album> = (0..4)
+        .map(|index| {
+            let start = index * 4;
+            Album {
+                id: format!("alb{index:04}"),
+                name: format!("Fixture album {index}"),
+                artist: format!("Fixture artist {index}"),
+                year: 2020 + index as u16,
+                artwork_url: None,
+                accent_color: 0xFF10_2030 | index as u32,
+                tracks: tracks[start..start + 4].to_vec(),
+            }
+        })
+        .collect();
+    HomeFeed {
+        greeting: "Good evening".to_string(),
+        quick_picks: playlists[..4].to_vec(),
+        recently_played: tracks[..12].to_vec(),
+        new_releases: albums,
+        made_for_you: playlists[2..].to_vec(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -340,37 +379,39 @@ fn bench_ui(rows: &mut Vec<Row>) {
     let mut app = SpotifastApp::new(dir.clone());
     let cold_ms = boot_start.elapsed().as_secs_f64() * 1_000.0;
     app.resize(1080, 2400, 2.75);
-    app.set_screen(Screen::Library);
-    let _ = app.tick_and_build_frame(1.0 / 60.0);
 
-    // Measure 200 virtualized scroll frames over the 10,000-track library.
+    // Logged-out empty states: the honest screens a fresh install renders.
+    // The 10k-track virtualization is exercised by the spotifast-ui tests.
     let iterations = 200;
-    let mut samples_us = Vec::with_capacity(iterations);
-    let mut cmd_count = 0usize;
-    for step in 0..iterations {
-        let delta = if step % 2 == 0 { 180.0 } else { 120.0 };
-        let _ = app.handle_input(InputEvent::Scroll { delta_y: delta });
-        let t0 = Instant::now();
-        let (dl, _) = app.tick_and_build_frame(1.0 / 60.0);
-        samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        cmd_count = dl.cmds.len();
+    for (screen, label) in [(Screen::Home, "Home"), (Screen::Library, "Library")] {
+        app.set_screen(screen);
+        let _ = app.tick_and_build_frame(1.0 / 60.0);
+        let mut samples_us = Vec::with_capacity(iterations);
+        let mut cmd_count = 0usize;
+        for _ in 0..iterations {
+            let t0 = Instant::now();
+            let (dl, _) = app.tick_and_build_frame(1.0 / 60.0);
+            samples_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            cmd_count = dl.cmds.len();
+        }
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let p50 = samples_us[samples_us.len() / 2];
+        let p99 = samples_us[(samples_us.len() * 99) / 100];
+        rows.push(Row::new(
+            format!("UI {label} frame build"),
+            format!("p50 {p50:.1} us / p99 {p99:.1} us"),
+            format!("{cmd_count} draw cmds (logged-out empty state)"),
+        ));
     }
-    samples_us.sort_by(|a, b| a.total_cmp(b));
-    let p50 = samples_us[samples_us.len() / 2];
-    let p99 = samples_us[(samples_us.len() * 99) / 100];
 
     rows.push(Row::new(
         "App cold start",
         format!("{cold_ms:.2} ms"),
-        "10k tracks + home + playlists + art pool + font atlas",
-    ));
-    rows.push(Row::new(
-        "UI 10k-track frame build",
-        format!("p50 {p50:.1} us / p99 {p99:.1} us"),
-        format!("{cmd_count} draw cmds (virtualized O(visible))"),
+        "logged-out first paint + font atlas",
     ));
 
     // Software render one 540x1200 portrait frame.
+    app.set_screen(Screen::Home);
     app.resize(540, 1200, 1.35);
     let mut renderer = SoftwareRenderer::new(540, 1200);
     for (id, tex) in app.take_pending_texture_uploads() {

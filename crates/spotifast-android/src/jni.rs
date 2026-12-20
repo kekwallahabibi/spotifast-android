@@ -28,6 +28,15 @@ pub const INTENT_INIT_SIG: &str = "(Ljava/lang/String;Landroid/net/Uri;)V";
 /// `Uri.parse(String)` signature.
 pub const URI_PARSE_SIG: &str = "(Ljava/lang/String;)Landroid/net/Uri;";
 
+/// Window insets in physical pixels, clamped to be non-negative per side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
 /// Converts a Rust string to a NUL-terminated C string for JNI calls
 /// (fails on embedded NUL bytes instead of truncating silently).
 pub fn to_cstring(value: &str) -> Result<CString, std::ffi::NulError> {
@@ -372,6 +381,33 @@ pub unsafe fn call_boolean_method_a(
             return false;
         }
         result == JNI_TRUE
+    }
+}
+
+/// `CallIntMethodA` (slot 51, +0x198). Returns `None` on failure so a
+/// genuine `0` inset stays distinguishable from a failed call.
+///
+/// # Safety
+/// Same contract as [`call_object_method_a`].
+#[cfg(target_os = "android")]
+pub unsafe fn call_int_method_a(
+    env: *mut JEnv,
+    obj: JObject,
+    method: JMethodId,
+    args: &[JValue],
+) -> Option<i32> {
+    // SAFETY: env/obj/method/args validity is the caller's contract.
+    unsafe {
+        if obj.is_null() || method.is_null() {
+            return None;
+        }
+        let f = table(env).and_then(|t| t.call_int_method_a)?;
+        let result = f(env, obj, method, args.as_ptr());
+        if exception_pending(env) {
+            clear_pending_exception(env);
+            return None;
+        }
+        Some(result)
     }
 }
 
@@ -905,6 +941,142 @@ pub unsafe fn get_display_density(env: *mut JEnv, activity: JObject) -> Option<f
         for local in locals {
             delete_local_ref(env, local);
         }
+        result
+    }
+}
+
+/// Queries window insets in pixels via pure JNI polling:
+/// `getWindow().getDecorView().getRootWindowInsets()` system-bar insets,
+/// maxed per side with `DisplayCutout` safe insets on API 28+ (guarded by
+/// `sdk_version`, read from `ANativeActivity.sdk_version` by the caller).
+/// No Java listener class is involved, so `android:hasCode="false"` holds.
+/// Returns `None` when the root insets are not available yet (pre-layout)
+/// or any required call fails; exceptions are cleared and local refs freed.
+///
+/// # Safety
+/// `env` must be valid for the calling (main) thread and `activity` a live
+/// ref to the `NativeActivity` instance usable from it.
+#[cfg(target_os = "android")]
+pub unsafe fn get_window_insets(
+    env: *mut JEnv,
+    activity: JObject,
+    sdk_version: i32,
+) -> Option<WindowInsets> {
+    // SAFETY: env/activity validity is the caller's contract.
+    unsafe {
+        let mut locals: Vec<JObject> = Vec::new();
+        let result = (|| -> Option<WindowInsets> {
+            let activity_class = get_object_class(env, activity);
+            if activity_class.is_null() {
+                return None;
+            }
+            locals.push(activity_class);
+            let window = call_object_method_a(
+                env,
+                activity,
+                get_method_id(env, activity_class, "getWindow", "()Landroid/view/Window;"),
+                &[],
+            );
+            if window.is_null() {
+                return None;
+            }
+            locals.push(window);
+            let window_class = get_object_class(env, window);
+            if window_class.is_null() {
+                return None;
+            }
+            locals.push(window_class);
+            let decor_view = call_object_method_a(
+                env,
+                window,
+                get_method_id(env, window_class, "getDecorView", "()Landroid/view/View;"),
+                &[],
+            );
+            if decor_view.is_null() {
+                return None;
+            }
+            locals.push(decor_view);
+            let decor_class = get_object_class(env, decor_view);
+            if decor_class.is_null() {
+                return None;
+            }
+            locals.push(decor_class);
+            let root_insets = call_object_method_a(
+                env,
+                decor_view,
+                get_method_id(
+                    env,
+                    decor_class,
+                    "getRootWindowInsets",
+                    "()Landroid/view/WindowInsets;",
+                ),
+                &[],
+            );
+            if root_insets.is_null() {
+                return None;
+            }
+            locals.push(root_insets);
+            let insets_class = get_object_class(env, root_insets);
+            if insets_class.is_null() {
+                return None;
+            }
+            locals.push(insets_class);
+            let read_system = |name: &str| {
+                call_int_method_a(
+                    env,
+                    root_insets,
+                    get_method_id(env, insets_class, name, "()I"),
+                    &[],
+                )
+            };
+            let mut insets = WindowInsets {
+                left: read_system("getSystemWindowInsetLeft")?.max(0),
+                top: read_system("getSystemWindowInsetTop")?.max(0),
+                right: read_system("getSystemWindowInsetRight")?.max(0),
+                bottom: read_system("getSystemWindowInsetBottom")?.max(0),
+            };
+            if sdk_version >= 28 {
+                let cutout = call_object_method_a(
+                    env,
+                    root_insets,
+                    get_method_id(
+                        env,
+                        insets_class,
+                        "getDisplayCutout",
+                        "()Landroid/view/DisplayCutout;",
+                    ),
+                    &[],
+                );
+                if !cutout.is_null() {
+                    locals.push(cutout);
+                    let cutout_class = get_object_class(env, cutout);
+                    if !cutout_class.is_null() {
+                        locals.push(cutout_class);
+                        // Each side falls back to 0 on its own: one missing
+                        // getter must not discard the other three cutout sides.
+                        let safe = |name: &str| {
+                            call_int_method_a(
+                                env,
+                                cutout,
+                                get_method_id(env, cutout_class, name, "()I"),
+                                &[],
+                            )
+                            .map(|value| value.max(0))
+                            .unwrap_or(0)
+                        };
+                        insets.left = insets.left.max(safe("getSafeInsetLeft"));
+                        insets.top = insets.top.max(safe("getSafeInsetTop"));
+                        insets.right = insets.right.max(safe("getSafeInsetRight"));
+                        insets.bottom = insets.bottom.max(safe("getSafeInsetBottom"));
+                    }
+                }
+            }
+            Some(insets)
+        })();
+        for local in locals {
+            delete_local_ref(env, local);
+        }
+        let _ = clear_pending_exception(env);
         result
     }
 }

@@ -4,8 +4,8 @@
 //! that combines both. Everything here is pure Rust using only `std` plus the
 //! workspace-internal `spotifast-crypto` and `spotifast-codec` crates.
 
+pub mod bench_fixtures;
 pub mod cache;
-pub mod demo_data;
 pub mod l1_cache;
 pub mod l2_disk;
 pub mod model;
