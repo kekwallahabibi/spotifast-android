@@ -671,6 +671,17 @@ const LIB_LIVE_HEADER_H: f32 = 100.0;
 // plus the telemetry block and footer.
 const SETTINGS_CONTENT_H: f32 = 6.0 * SETTINGS_ROW_H + 150.0;
 
+/// System-bar / cutout insets in logical pixels (dp), supplied by the
+/// platform host. Zero means the full surface is usable (host/devices
+/// without edge-to-edge).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
 // ---------------------------------------------------------------------------
 // Playback model
 // ---------------------------------------------------------------------------
@@ -783,6 +794,7 @@ pub struct SpotifastApp {
     width: u32,
     height: u32,
     dpi: f32,
+    insets: Insets,
     screen: Screen,
     history: Vec<Screen>,
     home: HomeFeed,
@@ -946,6 +958,7 @@ impl SpotifastApp {
             width,
             height,
             dpi: 1.0,
+            insets: Insets::default(),
             screen: Screen::Home,
             history: Vec::new(),
             home,
@@ -1028,6 +1041,45 @@ impl SpotifastApp {
             self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
         }
         self.dirty = true;
+    }
+
+    /// Stores platform insets (dp). Non-finite or negative sides become 0;
+    /// an axis whose sides would consume the whole viewport is zeroed by
+    /// [`Self::effective_insets`], so layout never inverts.
+    pub fn set_insets(&mut self, insets: Insets) {
+        let side = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                0.0
+            }
+        };
+        self.insets = Insets {
+            left: side(insets.left),
+            top: side(insets.top),
+            right: side(insets.right),
+            bottom: side(insets.bottom),
+        };
+        for screen in 0..SCROLL_SLOTS {
+            let max = self.max_scroll_for_slot(screen);
+            self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
+        }
+        self.dirty = true;
+    }
+
+    /// Stored insets clamped to the viewport: each axis is zeroed when its
+    /// sides would leave no room (`left+right < vw`, `top+bottom < vh`).
+    fn effective_insets(&self) -> Insets {
+        let mut insets = self.insets;
+        if insets.left + insets.right >= self.vw() {
+            insets.left = 0.0;
+            insets.right = 0.0;
+        }
+        if insets.top + insets.bottom >= self.vh() {
+            insets.top = 0.0;
+            insets.bottom = 0.0;
+        }
+        insets
     }
 
     /// Handles one input event, returning platform actions to perform.
@@ -2506,11 +2558,18 @@ impl SpotifastApp {
     }
 
     fn content_rect(&self) -> Rect {
+        let insets = self.effective_insets();
         Rect::new(
-            0.0,
-            HEADER_H,
-            self.vw(),
-            (self.vh() - HEADER_H - self.tab_height() - self.mini_height()).max(0.0),
+            insets.left,
+            HEADER_H + insets.top,
+            (self.vw() - insets.left - insets.right).max(0.0),
+            (self.vh()
+                - HEADER_H
+                - insets.top
+                - self.tab_height()
+                - self.mini_height()
+                - insets.bottom)
+                .max(0.0),
         )
     }
 
@@ -3281,12 +3340,13 @@ impl SpotifastApp {
         let Some(status) = self.live_status.clone() else {
             return;
         };
-        let width = self.vw() - PAD * 2.0;
+        let insets = self.effective_insets();
+        let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
         let (first, second) = wrap_notice(&status, width - 24.0);
         let notice_h = if second.is_empty() { 40.0 } else { 56.0 };
         let notice = Rect::new(
-            PAD,
-            self.vh() - self.tab_height() - self.mini_height() - notice_h - 12.0,
+            PAD + insets.left,
+            self.vh() - insets.bottom - self.tab_height() - self.mini_height() - notice_h - 12.0,
             width,
             notice_h,
         );
@@ -3335,9 +3395,10 @@ impl SpotifastApp {
     // -- chrome ------------------------------------------------------------
 
     fn draw_header(&mut self) {
+        let insets = self.effective_insets();
         let width = self.vw();
         self.gradient(
-            Rect::new(0.0, 0.0, width, HEADER_H),
+            Rect::new(0.0, 0.0, width, HEADER_H + insets.top),
             0xFF18_1818,
             COLOR_BG,
             0.0,
@@ -3347,7 +3408,7 @@ impl SpotifastApp {
             Screen::Home | Screen::Search | Screen::Library | Screen::Settings
         );
         if back {
-            let button = Rect::new(8.0, 12.0, 32.0, 32.0);
+            let button = Rect::new(8.0 + insets.left, 12.0 + insets.top, 32.0, 32.0);
             self.icon(DrawKind::IconBack, button, COLOR_TEXT);
             self.tap(button, TapAction::Back);
         }
@@ -3364,12 +3425,12 @@ impl SpotifastApp {
             Screen::ArtistDetail(_) => "Artist".to_string(),
             Screen::AddToPlaylist(_) => "Add to playlist".to_string(),
         };
-        let title_x = if back { 48.0 } else { PAD };
-        self.text_bold(title_x, 18.0, &title, 1.9, COLOR_TEXT);
+        let title_x = if back { 48.0 } else { PAD } + insets.left;
+        self.text_bold(title_x, 18.0 + insets.top, &title, 1.9, COLOR_TEXT);
         if self.spotify.demo_mode() {
             let badge = Rect::new(
                 title_x + font::measure_text_bold(&title, 1.9) + 10.0,
-                17.0,
+                17.0 + insets.top,
                 50.0,
                 21.0,
             );
@@ -3377,16 +3438,21 @@ impl SpotifastApp {
             self.text_center_bold(badge.center().0, badge.y + 4.0, "DEMO", 1.0, 0xFF00_0000);
         }
         if matches!(&self.screen, Screen::Home) {
-            let gear = Rect::new(width - 44.0, 12.0, 28.0, 28.0);
+            let gear = Rect::new(width - 44.0 - insets.right, 12.0 + insets.top, 28.0, 28.0);
             self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
             self.tap(gear, TapAction::Tab(Screen::Settings));
         }
     }
 
     fn draw_tab_bar(&mut self) {
+        let insets = self.effective_insets();
         let width = self.vw();
-        let top = self.vh() - TAB_H;
-        self.rect(Rect::new(0.0, top, width, TAB_H), TAB_BAR_BG, 0.0);
+        let top = self.vh() - insets.bottom - TAB_H;
+        self.rect(
+            Rect::new(0.0, top, width, TAB_H + insets.bottom),
+            TAB_BAR_BG,
+            0.0,
+        );
         self.rect(Rect::new(0.0, top, width, 1.0), COLOR_DIVIDER, 0.0);
         let tabs = [
             (Screen::Home, DrawKind::IconHome, "Home"),
@@ -3395,9 +3461,10 @@ impl SpotifastApp {
             (Screen::NowPlaying, DrawKind::IconPlay, "Playing"),
             (Screen::Settings, DrawKind::IconSettings, "Settings"),
         ];
-        let cell = width / tabs.len() as f32;
+        let usable = (width - insets.left - insets.right).max(0.0);
+        let cell = usable / tabs.len() as f32;
         for (index, (screen, icon, label)) in tabs.iter().enumerate() {
-            let x = index as f32 * cell;
+            let x = insets.left + index as f32 * cell;
             let active = self.screen == *screen;
             let color = if active {
                 COLOR_ACCENT
@@ -3418,8 +3485,10 @@ impl SpotifastApp {
         let Some(track) = self.current_track() else {
             return;
         };
+        let insets = self.effective_insets();
         let width = self.vw();
-        let top = self.vh() - TAB_H - MINI_H;
+        let usable = (width - insets.left - insets.right).max(0.0);
+        let top = self.vh() - insets.bottom - TAB_H - MINI_H;
         self.rect(Rect::new(0.0, top, width, MINI_H), MINI_BG, 0.0);
         let position = self.playback_position_ms();
         let duration = self.playback_duration_ms();
@@ -3429,14 +3498,14 @@ impl SpotifastApp {
             0.0
         };
         self.rect(
-            Rect::new(0.0, top, width * progress, 2.0),
+            Rect::new(insets.left, top, usable * progress, 2.0),
             COLOR_ACCENT,
             0.0,
         );
-        let art = Rect::new(10.0, top + 9.0, 40.0, 40.0);
+        let art = Rect::new(10.0 + insets.left, top + 9.0, 40.0, 40.0);
         self.track_art(&track, art, 6.0);
         let text_x = art.right() + 10.0;
-        let text_w = width - text_x - 92.0;
+        let text_w = (width - insets.right - text_x - 92.0).max(0.0);
         self.text_max_bold(text_x, top + 12.0, &track.title, 1.2, COLOR_TEXT, text_w);
         // Live mode is remote control of another device: say so instead of
         // implying the app plays this track itself (Rule 1).
@@ -3445,7 +3514,7 @@ impl SpotifastApp {
             PlaybackMode::Remote(_) => self.remote_device_label(),
         };
         self.text_max(text_x, top + 29.0, &subtitle, 1.0, COLOR_TEXT_DIM, text_w);
-        let play = Rect::new(width - 66.0, top + 17.0, 24.0, 24.0);
+        let play = Rect::new(width - insets.right - 66.0, top + 17.0, 24.0, 24.0);
         let pause_kind = if self.playback_is_playing() {
             DrawKind::IconPause
         } else {
@@ -3453,10 +3522,10 @@ impl SpotifastApp {
         };
         self.icon(pause_kind, play, COLOR_TEXT);
         self.tap(play, TapAction::PlayPause);
-        let next = Rect::new(width - 34.0, top + 17.0, 24.0, 24.0);
+        let next = Rect::new(width - insets.right - 34.0, top + 17.0, 24.0, 24.0);
         self.icon(DrawKind::IconNext, next, COLOR_TEXT);
         self.tap(next, TapAction::NextTrack);
-        let info = Rect::new(0.0, top, width - 92.0, MINI_H);
+        let info = Rect::new(insets.left, top, (usable - 92.0).max(0.0), MINI_H);
         self.tap(info, TapAction::Tab(Screen::NowPlaying));
     }
 
@@ -5556,9 +5625,15 @@ impl SpotifastApp {
             format!("rows {}", self.visible_rows),
             format!("cache {:.1}%", self.cache_hit_pct),
         ];
+        let insets = self.effective_insets();
         let width = 132.0;
-        let x = self.vw() - width - 10.0;
-        let panel = Rect::new(x, HEADER_H + 8.0, width, 16.0 + lines.len() as f32 * 16.0);
+        let x = self.vw() - width - 10.0 - insets.right;
+        let panel = Rect::new(
+            x,
+            HEADER_H + insets.top + 8.0,
+            width,
+            16.0 + lines.len() as f32 * 16.0,
+        );
         self.rect(panel, 0xE600_0000, 8.0);
         for (index, line) in lines.iter().enumerate() {
             self.text(
@@ -6117,6 +6192,166 @@ mod tests {
         assert_eq!((dl.width, dl.height), (1080, 2400));
         // Commands are emitted in physical pixels after the DPI transform.
         assert!(dl.cmds.iter().any(|cmd| cmd.x > 540.0));
+    }
+
+    #[test]
+    fn zero_insets_keep_current_layout() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        app.set_insets(Insets::default());
+        let _ = app.tick_and_build_frame(0.016);
+        let content = app.content_rect();
+        assert_eq!(content.x, 0.0);
+        assert_eq!(content.y, HEADER_H);
+        assert_eq!(content.w, app.vw());
+        assert_eq!(content.h, app.vh() - HEADER_H - TAB_H);
+        // The tab-bar target sits at the very bottom with zero insets
+        // (find_target would return the header gear, also Tab(Settings)).
+        assert!(app.tap_targets.iter().any(|target| {
+            target.action == TapAction::Tab(Screen::Settings) && target.rect.bottom() == app.vh()
+        }));
+    }
+
+    #[test]
+    fn non_zero_insets_shift_chrome_and_taps_clear_of_system_bars() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        let insets = Insets {
+            left: 20.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        let content = app.content_rect();
+        assert_eq!(content.x, insets.left);
+        assert_eq!(content.y, HEADER_H + insets.top);
+        assert_eq!(content.w, app.vw() - insets.left - insets.right);
+        assert_eq!(
+            content.h,
+            app.vh() - HEADER_H - insets.top - TAB_H - insets.bottom
+        );
+
+        let _ = app.tick_and_build_frame(0.016);
+        // Header gear tap sits below the status band, clear of the right edge.
+        let gear = app
+            .tap_targets
+            .iter()
+            .find(|target| {
+                target.action == TapAction::Tab(Screen::Settings)
+                    && target.rect.y > insets.top
+                    && target.rect.bottom() < HEADER_H + insets.top + 8.0
+            })
+            .expect("header gear tap target");
+        assert_eq!(gear.rect.y, 12.0 + insets.top);
+        assert!(gear.rect.right() <= app.vw() - insets.right);
+        // Tab-bar taps end above the gesture/nav inset.
+        let tabs: Vec<_> = app
+            .tap_targets
+            .iter()
+            .filter(|target| {
+                matches!(target.action, TapAction::Tab(_))
+                    && target.rect.bottom() > app.vh() - TAB_H - insets.bottom - 1.0
+            })
+            .collect();
+        assert_eq!(tabs.len(), 5);
+        for tab in tabs {
+            assert_eq!(tab.rect.bottom(), app.vh() - insets.bottom);
+            assert!(tab.rect.x >= insets.left);
+            assert!(tab.rect.right() <= app.vw() - insets.right);
+        }
+        // No tap target reaches into the top status band.
+        assert!(app
+            .tap_targets
+            .iter()
+            .all(|target| target.rect.y >= insets.top));
+    }
+
+    #[test]
+    fn excessive_insets_zero_the_axis_instead_of_inverting_layout() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 1920, 1.0);
+        app.set_insets(Insets {
+            left: 5_000.0,
+            top: 5_000.0,
+            right: 5_000.0,
+            bottom: 5_000.0,
+        });
+        let content = app.content_rect();
+        assert_eq!(content.x, 0.0);
+        assert_eq!(content.y, HEADER_H);
+        assert_eq!(content.w, app.vw());
+        assert_eq!(content.h, app.vh() - HEADER_H - TAB_H);
+
+        // Non-finite and negative sides are sanitized at the seam.
+        app.set_insets(Insets {
+            left: -5.0,
+            top: f32::NAN,
+            right: 3.0,
+            bottom: f32::INFINITY,
+        });
+        assert_eq!(
+            app.insets,
+            Insets {
+                left: 0.0,
+                top: 0.0,
+                right: 3.0,
+                bottom: 0.0
+            }
+        );
+        // A shrink re-clamps kept insets at use instead of trusting them.
+        app.set_insets(Insets {
+            left: 100.0,
+            top: 200.0,
+            right: 100.0,
+            bottom: 200.0,
+        });
+        app.resize(120, 300, 1.0);
+        assert_eq!(app.effective_insets(), Insets::default());
+    }
+
+    #[test]
+    fn mini_player_and_notice_stay_above_the_navigation_inset() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        let track = app.liked_tracks[5].clone();
+        app.play_track(track);
+        // The live notice is suppressed in demo mode; this test is about
+        // its inset-aware position.
+        app.spotify
+            .update_settings(|settings| settings.demo_mode = false);
+        app.live_status = Some("Playlist created".to_string());
+        let insets = Insets {
+            left: 24.0,
+            top: 30.0,
+            right: 20.0,
+            bottom: 40.0,
+        };
+        app.set_insets(insets);
+        let _ = app.tick_and_build_frame(0.016);
+
+        let tab_top = app.vh() - insets.bottom - TAB_H;
+        let mini_top = tab_top - MINI_H;
+        let play = app
+            .tap_targets
+            .iter()
+            .find(|target| target.action == TapAction::PlayPause)
+            .expect("mini player play button");
+        assert!(play.rect.y >= mini_top);
+        assert!(play.rect.bottom() <= tab_top);
+        assert!(play.rect.x >= insets.left);
+        assert!(play.rect.right() <= app.vw() - insets.right);
+
+        // The live notice is the strip drawn just above the mini player.
+        let notice = app
+            .draw_list
+            .cmds
+            .iter()
+            .find(|cmd| cmd.color0 == 0xE624_2424)
+            .expect("live notice background");
+        assert_eq!(notice.y, mini_top - 40.0 - 12.0);
+        assert_eq!(notice.x, insets.left + PAD);
+        assert_eq!(notice.w, app.vw() - insets.left - insets.right - PAD * 2.0);
     }
 
     #[test]

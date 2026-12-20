@@ -126,6 +126,25 @@ pub fn scroll_delta_to_input(delta_y: f32) -> Option<InputEvent> {
     }
 }
 
+/// Converts pixel [`jni::WindowInsets`] to dp [`spotifast_ui::app::Insets`]
+/// by dividing by `density` (the unit boundary between the platform host
+/// and the UI). Returns `None` for a non-positive or non-finite density.
+pub fn window_insets_to_dp(
+    insets: jni::WindowInsets,
+    density: f32,
+) -> Option<spotifast_ui::app::Insets> {
+    if !density.is_finite() || density <= 0.0 {
+        return None;
+    }
+    let dp = |px: i32| px.max(0) as f32 / density;
+    Some(spotifast_ui::app::Insets {
+        left: dp(insets.left),
+        top: dp(insets.top),
+        right: dp(insets.right),
+        bottom: dp(insets.bottom),
+    })
+}
+
 /// True when `uri` is exactly a `spotifast://callback` OAuth redirect.
 ///
 /// The suffix must be empty or start the query/fragment, so a lookalike host
@@ -199,7 +218,7 @@ mod platform {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use spotifast_ui::app::{InputEvent, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
 
     use crate::aaudio_sink::AAudioSink;
     use crate::egl_gles3::{EglGlesRenderer, FrameOutcome};
@@ -227,7 +246,10 @@ mod platform {
         WindowDestroyed,
         Pause,
         Resume,
+        ConfigChanged,
         Destroy,
+        /// Window insets in dp (converted at the platform boundary).
+        Insets(Insets),
         Input(InputEvent),
         /// OAuth callback URI delivered by an activity intent.
         DeepLink(String),
@@ -376,6 +398,13 @@ mod platform {
                     log_error(&format!("failed to queue launch intent: {err}"));
                 }
             }
+            // Main-thread insets poll; may be None pre-layout and is retried
+            // on resume/resize/content-rect/config callbacks.
+            if let Some(insets) = read_insets_dp(act, (*act).clazz) {
+                if let Err(err) = tx.send(Command::Insets(insets)) {
+                    log_error(&format!("failed to queue window insets: {err}"));
+                }
+            }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
@@ -440,6 +469,7 @@ mod platform {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
+                send_insets_query(act, state);
                 state.send(Command::Resume);
             }
         }
@@ -546,6 +576,8 @@ mod platform {
         // SAFETY: act/window are framework-provided.
         unsafe {
             if let Some(state) = state_from(act) {
+                // Retry point: root insets may only exist after layout.
+                send_insets_query(act, state);
                 state.send(Command::WindowResized(window as usize));
             }
         }
@@ -617,7 +649,6 @@ mod platform {
     }
 
     unsafe extern "C" fn cb_on_content_rect_changed(act: *mut ANativeActivity, rect: *const ARect) {
-        let _ = act;
         if !rect.is_null() {
             // SAFETY: rect is a valid framework-provided pointer.
             let rect = unsafe { &*rect };
@@ -626,13 +657,25 @@ mod platform {
                 rect.left, rect.top, rect.right, rect.bottom
             ));
         }
+        // Geometry changed: retry the insets poll (may have been null
+        // pre-layout) on this main-thread callback.
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                send_insets_query(act, state);
+            }
+        }
     }
 
     unsafe extern "C" fn cb_on_configuration_changed(act: *mut ANativeActivity) {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
-                state.send(Command::RedrawNeeded);
+                // Rotation/density change: refresh insets here (main
+                // thread) and let the event thread re-query density and
+                // resize with the new dpi + a redraw.
+                send_insets_query(act, state);
+                state.send(Command::ConfigChanged);
             }
         }
     }
@@ -857,6 +900,44 @@ mod platform {
         }
     }
 
+    /// Reads window insets (px) plus density on the MAIN thread and
+    /// converts to dp. `env`/`activity` must belong to the calling main
+    /// thread (`ANativeActivity.env` is main-thread only). `None` (root
+    /// insets not laid out yet, or density unavailable) is a no-op: the
+    /// caller retries at the next lifecycle/geometry callback.
+    ///
+    /// # Safety
+    /// `act` must be framework-provided on the main thread.
+    unsafe fn read_insets_dp(act: *mut ANativeActivity, activity: JObject) -> Option<Insets> {
+        // SAFETY: act/env validity is the framework main-thread contract.
+        unsafe {
+            if act.is_null() {
+                return None;
+            }
+            let env = (*act).env;
+            if env.is_null() {
+                return None;
+            }
+            let px = jni_helpers::get_window_insets(env, activity, (*act).sdk_version)?;
+            let density = jni_helpers::get_display_density(env, activity)?.clamp(0.5, 4.0);
+            crate::window_insets_to_dp(px, density)
+        }
+    }
+
+    /// Queries insets on the main thread and forwards them to the event
+    /// thread when available.
+    ///
+    /// # Safety
+    /// Same contract as [`read_insets_dp`].
+    unsafe fn send_insets_query(act: *mut ANativeActivity, state: &AppState) {
+        // SAFETY: see read_insets_dp.
+        unsafe {
+            if let Some(insets) = read_insets_dp(act, state.activity_global) {
+                state.send(Command::Insets(insets));
+            }
+        }
+    }
+
     fn drain_wake_pipe(read_fd: c_int) {
         if read_fd < 0 {
             return;
@@ -1058,6 +1139,19 @@ mod platform {
                         Command::RedrawNeeded => {
                             force_frame = true;
                         }
+                        Command::Insets(insets) => {
+                            app.set_insets(insets);
+                            force_frame = true;
+                        }
+                        Command::ConfigChanged => {
+                            force_frame = true;
+                            if let Some(active) = &renderer {
+                                if let Some((w, h)) = active.query_size() {
+                                    let dpi = query_density(vm, activity_global, w);
+                                    app.resize(w, h, dpi);
+                                }
+                            }
+                        }
                         Command::WindowDestroyed => {
                             // Keep the renderer (and its GL context, program,
                             // textures) across window destruction: only the
@@ -1230,6 +1324,23 @@ mod tests {
         );
         // Key-up never produces input.
         assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_UP, 30, 0), None);
+    }
+
+    #[test]
+    fn insets_px_convert_to_dp_by_density() {
+        let px = jni::WindowInsets {
+            left: 50,
+            top: 25,
+            right: -3,
+            bottom: 100,
+        };
+        let dp = window_insets_to_dp(px, 2.5).expect("valid density");
+        assert_eq!(dp.left, 20.0);
+        assert_eq!(dp.top, 10.0);
+        assert_eq!(dp.right, 0.0);
+        assert_eq!(dp.bottom, 40.0);
+        assert_eq!(window_insets_to_dp(px, 0.0), None);
+        assert_eq!(window_insets_to_dp(px, f32::NAN), None);
     }
 
     #[test]
