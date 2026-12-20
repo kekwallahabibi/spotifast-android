@@ -33,8 +33,8 @@ pub const PKCE_FILE: &str = "pkce_pending.bin";
 ///
 /// `streaming` is deliberately absent: it does not grant in-app playback, and
 /// `user-read-email` is absent because the Personal tier withholds the email.
-/// Playback-state scopes (`user-read/modify-playback-state`) wait for the P2
-/// remote-control work; every scope listed here has a P1 endpoint behind it.
+/// The playback-state scopes back the P2 remote control (`/me/player/*`):
+/// every scope listed here has an endpoint behind it.
 pub const DEFAULT_SCOPES: &[&str] = &[
     "user-read-private",
     "user-library-read",
@@ -44,6 +44,8 @@ pub const DEFAULT_SCOPES: &[&str] = &[
     "playlist-modify-private",
     "playlist-modify-public",
     "user-read-recently-played",
+    "user-read-playback-state",
+    "user-modify-playback-state",
 ];
 
 /// 64 characters of the RFC 7636 unreserved set (a uniform 64-symbol subset).
@@ -649,8 +651,8 @@ mod tests {
 
     #[test]
     fn default_scopes_cover_only_the_wired_endpoints() {
-        // Every scope has a P1 endpoint behind it; asking for more (streaming,
-        // playback state) would over-permission the login before it exists.
+        // Every scope has an endpoint behind it (P1 data reads plus P2 remote
+        // control); asking for more would over-permission the login.
         assert_eq!(
             DEFAULT_SCOPES,
             &[
@@ -662,16 +664,12 @@ mod tests {
                 "playlist-modify-private",
                 "playlist-modify-public",
                 "user-read-recently-played",
+                "user-read-playback-state",
+                "user-modify-playback-state",
             ]
         );
-        assert_eq!(DEFAULT_SCOPES.len(), 8);
-        for scope in [
-            "streaming",
-            "user-read-email",
-            "user-read-playback-state",
-            "user-modify-playback-state",
-            "user-top-read",
-        ] {
+        assert_eq!(DEFAULT_SCOPES.len(), 10);
+        for scope in ["streaming", "user-read-email", "user-top-read"] {
             assert!(
                 !DEFAULT_SCOPES.contains(&scope),
                 "{scope} must not be requested before its feature exists"

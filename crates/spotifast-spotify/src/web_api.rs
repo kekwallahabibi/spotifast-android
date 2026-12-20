@@ -13,7 +13,8 @@ use spotifast_net::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use spotifast_net::url::{percent_encode, Url};
 use spotifast_store::cache::TieredCache;
 use spotifast_store::model::{
-    Album, Artist, HomeFeed, Playlist, SearchResults, Track, UserProfile,
+    Album, Artist, HomeFeed, PlaybackDevice, Playlist, RemotePlaybackState, RepeatMode,
+    SearchResults, Track, UserProfile,
 };
 
 use crate::{unix_now, SpotifyError};
@@ -621,12 +622,13 @@ impl SpotifyWebApi {
         Ok(())
     }
 
-    /// Starts or resumes playback.
+    /// Starts or resumes playback, optionally on a specific device.
     pub fn player_play(
         &self,
         context_uri: Option<&str>,
         uris: Option<&[String]>,
         position_ms: Option<u32>,
+        device_id: Option<&str>,
     ) -> Result<(), SpotifyError> {
         let mut fields = Vec::new();
         if let Some(context) = context_uri {
@@ -644,31 +646,64 @@ impl SpotifyWebApi {
             fields.push(format!("\"position_ms\":{position}"));
         }
         let body = format!("{{{}}}", fields.join(","));
-        self.send(Method::Put, "/me/player/play", Some(body.as_bytes()))?;
+        let path = with_device("/me/player/play", device_id);
+        self.send(Method::Put, &path, Some(body.as_bytes()))?;
         Ok(())
     }
 
-    /// Pauses playback.
-    pub fn player_pause(&self) -> Result<(), SpotifyError> {
-        self.send(Method::Post, "/me/player/pause", None)?;
+    /// Pauses playback (`PUT /me/player/pause`).
+    pub fn player_pause(&self, device_id: Option<&str>) -> Result<(), SpotifyError> {
+        let path = with_device("/me/player/pause", device_id);
+        self.send(Method::Put, &path, None)?;
         Ok(())
     }
 
     /// Skips to the next track.
-    pub fn player_next(&self) -> Result<(), SpotifyError> {
-        self.send(Method::Post, "/me/player/next", None)?;
+    pub fn player_next(&self, device_id: Option<&str>) -> Result<(), SpotifyError> {
+        let path = with_device("/me/player/next", device_id);
+        self.send(Method::Post, &path, None)?;
         Ok(())
     }
 
     /// Skips to the previous track.
-    pub fn player_previous(&self) -> Result<(), SpotifyError> {
-        self.send(Method::Post, "/me/player/previous", None)?;
+    pub fn player_previous(&self, device_id: Option<&str>) -> Result<(), SpotifyError> {
+        let path = with_device("/me/player/previous", device_id);
+        self.send(Method::Post, &path, None)?;
         Ok(())
     }
 
     /// Seeks within the current track.
-    pub fn player_seek(&self, position_ms: u32) -> Result<(), SpotifyError> {
-        let path = format!("/me/player/seek?position_ms={position_ms}");
+    pub fn player_seek(
+        &self,
+        position_ms: u32,
+        device_id: Option<&str>,
+    ) -> Result<(), SpotifyError> {
+        let path = with_device(
+            &format!("/me/player/seek?position_ms={position_ms}"),
+            device_id,
+        );
+        self.send(Method::Put, &path, None)?;
+        Ok(())
+    }
+
+    /// Enables or disables shuffle on the active device.
+    pub fn player_set_shuffle(&self, enabled: bool) -> Result<(), SpotifyError> {
+        let path = format!("/me/player/shuffle?state={enabled}");
+        self.send(Method::Put, &path, None)?;
+        Ok(())
+    }
+
+    /// Sets the repeat mode of the active device.
+    pub fn player_set_repeat(&self, mode: RepeatMode) -> Result<(), SpotifyError> {
+        let path = format!("/me/player/repeat?state={}", mode.as_spotify_param());
+        self.send(Method::Put, &path, None)?;
+        Ok(())
+    }
+
+    /// Sets the volume of the active device (`0..=100`).
+    pub fn player_set_volume(&self, volume_percent: u8) -> Result<(), SpotifyError> {
+        let percent = volume_percent.min(100);
+        let path = format!("/me/player/volume?volume_percent={percent}");
         self.send(Method::Put, &path, None)?;
         Ok(())
     }
@@ -681,6 +716,57 @@ impl SpotifyWebApi {
         );
         self.send(Method::Put, "/me/player", Some(body.as_bytes()))?;
         Ok(())
+    }
+
+    /// Spotify Connect devices of the account (`GET /me/player/devices`).
+    ///
+    /// Never cached: the device list changes with every app launch or network
+    /// change, and a stale entry would target a device that no longer exists.
+    pub fn get_devices(&self) -> Result<Vec<PlaybackDevice>, SpotifyError> {
+        let response = self.send(Method::Get, "/me/player/devices", None)?;
+        let text = String::from_utf8_lossy(&response.body);
+        let value = json::parse(&text)?;
+        Ok(value
+            .get("devices")
+            .and_then(JsonValue::as_array)
+            .map(|devices| devices.iter().filter_map(parse_device).collect())
+            .unwrap_or_default())
+    }
+
+    /// Playback state of the active device (`GET /me/player`).
+    ///
+    /// `204 No Content` (nothing active) maps to `Ok(None)`. Never cached: the
+    /// position and track change with every remote command.
+    pub fn get_playback_state(&self) -> Result<Option<RemotePlaybackState>, SpotifyError> {
+        let response = self.send(Method::Get, "/me/player", None)?;
+        if response.body.is_empty() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&response.body);
+        let value = json::parse(&text)?;
+        Ok(Some(RemotePlaybackState {
+            device: value.get("device").and_then(parse_device),
+            track: value.get("item").and_then(parse_track),
+            is_playing: value
+                .get("is_playing")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            progress_ms: value
+                .get("progress_ms")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0)
+                .min(u64::from(u32::MAX)) as u32,
+            shuffle: value
+                .get("shuffle_state")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            repeat: RepeatMode::from_spotify_param(
+                value
+                    .get("repeat_state")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("off"),
+            ),
+        }))
     }
 
     /// Downloads artwork bytes, cache first (`art:{url}`, 24 h TTL).
@@ -749,6 +835,17 @@ impl SpotifyWebApi {
 
 fn clamp_limit(limit: usize) -> usize {
     limit.clamp(1, 50)
+}
+
+/// Appends a `device_id` query parameter when the caller targets a device.
+fn with_device(path: &str, device_id: Option<&str>) -> String {
+    match device_id.filter(|id| !id.is_empty()) {
+        Some(id) => {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            format!("{path}{separator}device_id={}", percent_encode(id))
+        }
+        None => path.to_string(),
+    }
 }
 
 /// A 2xx body that lacks the entity id is a malformed payload, not a network
@@ -878,6 +975,29 @@ fn first_artist_id(value: &JsonValue) -> String {
         .and_then(|list| list.first())
         .and_then(|artist| string_field(artist, "id"))
         .unwrap_or_default()
+}
+
+/// One Connect device; entries without an id cannot be targeted and are
+/// skipped rather than rendered as dead rows.
+fn parse_device(value: &JsonValue) -> Option<PlaybackDevice> {
+    let id = string_field(value, "id")?;
+    Some(PlaybackDevice {
+        id,
+        name: string_field(value, "name").unwrap_or_default(),
+        device_type: string_field(value, "type").unwrap_or_default(),
+        is_active: value
+            .get("is_active")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        is_restricted: value
+            .get("is_restricted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        volume_percent: value
+            .get("volume_percent")
+            .and_then(JsonValue::as_u64)
+            .map(|percent| percent.min(100) as u8),
+    })
 }
 
 fn parse_track(value: &JsonValue) -> Option<Track> {
@@ -1211,25 +1331,192 @@ mod tests {
         let dir = TempDir::new("webapi-player");
         let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
             .with_base_url(server.url("/v1"));
-        api.player_play(Some("spotify:playlist:1"), None, Some(1000))
+        api.player_play(Some("spotify:playlist:1"), None, Some(1000), None)
             .unwrap();
-        api.player_pause().unwrap();
-        api.player_next().unwrap();
-        api.player_previous().unwrap();
-        api.player_seek(500).unwrap();
+        api.player_pause(None).unwrap();
+        api.player_next(None).unwrap();
+        api.player_previous(None).unwrap();
+        api.player_seek(500, None).unwrap();
         api.player_transfer("device-9").unwrap();
 
         let recorded = requests.lock().unwrap();
         assert!(recorded[0].starts_with("PUT /v1/me/player/play"));
         assert!(recorded[0].contains(r#""context_uri":"spotify:playlist:1""#));
         assert!(recorded[0].contains(r#""position_ms":1000"#));
-        assert!(recorded[1].starts_with("POST /v1/me/player/pause"));
+        // Pause is a PUT on the Web API; a POST is rejected with 405.
+        assert!(recorded[1].starts_with("PUT /v1/me/player/pause"));
         assert!(recorded[2].starts_with("POST /v1/me/player/next"));
         assert!(recorded[3].starts_with("POST /v1/me/player/previous"));
         assert!(recorded[4].starts_with("PUT /v1/me/player/seek?position_ms=500"));
         assert!(recorded[5].starts_with("PUT /v1/me/player"));
         assert!(recorded[5].contains(r#""device_ids":["device-9"]"#));
         assert!(header_value(&recorded[0], "authorization").is_some());
+    }
+
+    #[test]
+    fn remote_player_commands_hit_the_expected_endpoints() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&requests);
+        let server = TestHttpServer::spawn(move |head| {
+            recorder.lock().unwrap().push(head.to_string());
+            (204, Vec::new(), Vec::new())
+        });
+        let dir = TempDir::new("webapi-remote-cmds");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        let uris = vec!["spotify:track:t1".to_string()];
+        api.player_play(None, Some(&uris), None, Some("dev-1"))
+            .unwrap();
+        api.player_pause(Some("dev-1")).unwrap();
+        api.player_next(Some("dev-1")).unwrap();
+        api.player_previous(None).unwrap();
+        api.player_seek(1_500, Some("dev-1")).unwrap();
+        api.player_set_shuffle(true).unwrap();
+        api.player_set_shuffle(false).unwrap();
+        api.player_set_repeat(RepeatMode::Context).unwrap();
+        // Out-of-range volume is clamped to the API's 0..=100.
+        api.player_set_volume(130).unwrap();
+        api.player_transfer("dev-2").unwrap();
+
+        let recorded = requests.lock().unwrap();
+        assert!(
+            recorded[0].starts_with("PUT /v1/me/player/play?device_id=dev-1"),
+            "{}",
+            recorded[0]
+        );
+        assert!(
+            recorded[0].contains(r#""uris":["spotify:track:t1"]"#),
+            "{}",
+            recorded[0]
+        );
+        assert!(recorded[1].starts_with("PUT /v1/me/player/pause?device_id=dev-1"));
+        assert!(recorded[2].starts_with("POST /v1/me/player/next?device_id=dev-1"));
+        assert!(recorded[3].starts_with("POST /v1/me/player/previous"));
+        assert!(
+            recorded[4].starts_with("PUT /v1/me/player/seek?position_ms=1500&device_id=dev-1"),
+            "{}",
+            recorded[4]
+        );
+        assert!(recorded[5].starts_with("PUT /v1/me/player/shuffle?state=true"));
+        assert!(recorded[6].starts_with("PUT /v1/me/player/shuffle?state=false"));
+        assert!(recorded[7].starts_with("PUT /v1/me/player/repeat?state=context"));
+        assert!(recorded[8].starts_with("PUT /v1/me/player/volume?volume_percent=100"));
+        assert!(recorded[9].starts_with("PUT /v1/me/player"));
+        assert!(recorded[9].contains(r#""device_ids":["dev-2"]"#));
+    }
+
+    #[test]
+    fn devices_and_playback_state_parse_fresh_and_are_never_cached() {
+        let server = TestHttpServer::spawn(move |head| {
+            let path = request_path(head);
+            if path == "/v1/me/player/devices" {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"devices":[{"id":"d1","name":"Kitchen","type":"Speaker","is_active":false,"is_restricted":false,"volume_percent":40},{"id":"d2","name":"Phone","type":"Smartphone","is_active":true,"is_restricted":true,"volume_percent":null},{"name":"No id"}]}"#.to_vec(),
+                )
+            } else if path == "/v1/me/player" {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"device":{"id":"d2","name":"Phone","type":"Smartphone","is_active":true,"is_restricted":false,"volume_percent":55},"item":{"id":"t1","uri":"spotify:track:t1","name":"Song","artists":[{"id":"ar1","name":"Artist"}],"album":{"id":"al1","name":"Album"},"duration_ms":180000},"is_playing":true,"progress_ms":42000,"shuffle_state":true,"repeat_state":"track"}"#.to_vec(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+        let dir = TempDir::new("webapi-remote-state");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+
+        let devices = api.get_devices().unwrap();
+        // A device without an id cannot be targeted: it is skipped.
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].name, "Kitchen");
+        assert_eq!(devices[0].volume_percent, Some(40));
+        assert!(!devices[0].is_active);
+        assert!(devices[1].is_active);
+        assert!(devices[1].is_restricted);
+        assert_eq!(devices[1].volume_percent, None);
+
+        let state = api.get_playback_state().unwrap().expect("active device");
+        assert_eq!(state.device.as_ref().unwrap().id, "d2");
+        assert_eq!(state.track.as_ref().unwrap().title, "Song");
+        assert_eq!(state.track.as_ref().unwrap().artist, "Artist");
+        assert!(state.is_playing);
+        assert_eq!(state.progress_ms, 42_000);
+        assert!(state.shuffle);
+        assert_eq!(state.repeat, RepeatMode::Track);
+
+        // Neither response is cached: each call hits the network again.
+        api.get_devices().unwrap();
+        api.get_playback_state().unwrap();
+        assert_eq!(server.requests(), 4);
+    }
+
+    #[test]
+    fn playback_state_204_or_empty_body_means_no_active_device() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        let server =
+            TestHttpServer::spawn(move |_head| match counter.fetch_add(1, Ordering::Relaxed) {
+                0 => (204, Vec::new(), Vec::new()),
+                _ => (200, Vec::new(), Vec::new()),
+            });
+        let dir = TempDir::new("webapi-remote-204");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        assert_eq!(api.get_playback_state().unwrap(), None);
+        assert_eq!(api.get_playback_state().unwrap(), None);
+    }
+
+    #[test]
+    fn remote_404_maps_to_api_error_and_429_arms_the_shared_cooldown() {
+        let server = TestHttpServer::spawn(move |_head| {
+            (
+                404,
+                Vec::new(),
+                br#"{"error":{"status":404,"message":"NO_ACTIVE_DEVICE"}}"#.to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-remote-404");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+        assert_eq!(
+            api.player_pause(None).unwrap_err(),
+            SpotifyError::Api {
+                status: 404,
+                message: "NO_ACTIVE_DEVICE".into()
+            }
+        );
+
+        let server = TestHttpServer::spawn(move |_head| {
+            (
+                429,
+                vec![("Retry-After".to_string(), "30".to_string())],
+                br#"{"error":{"status":429}}"#.to_vec(),
+            )
+        });
+        let dir = TempDir::new("webapi-remote-429");
+        let limiter: RateLimitUntil = Arc::new(Mutex::new(RateLimitState::default()));
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"))
+            .with_rate_limiter(Arc::clone(&limiter));
+        assert_eq!(
+            api.get_devices().unwrap_err(),
+            SpotifyError::RateLimited {
+                retry_after_secs: Some(30),
+                quota_exceeded: false
+            }
+        );
+        // The next remote call is refused by the shared cooldown, no network.
+        assert!(matches!(
+            api.get_playback_state().unwrap_err(),
+            SpotifyError::RateLimited { .. }
+        ));
+        assert_eq!(server.requests(), 1);
     }
 
     #[test]

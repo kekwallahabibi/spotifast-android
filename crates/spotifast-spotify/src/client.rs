@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use spotifast_net::http::HttpClient;
 use spotifast_store::cache::TieredCache;
 use spotifast_store::model::{
-    Album, AppSettings, Artist, HomeFeed, Playlist, TlvCodec, Track, UserProfile,
+    Album, AppSettings, Artist, HomeFeed, PlaybackDevice, Playlist, RemotePlaybackState,
+    RepeatMode, TlvCodec, Track, UserProfile,
 };
 use spotifast_store::secure_file::{self, SettingsStore};
 use spotifast_store::StoreError;
@@ -771,6 +772,68 @@ impl SpotifyClient {
         let artist = api.get_artist(artist_id)?;
         let albums = api.get_artist_albums(artist_id, 20)?;
         Ok((artist, albums))
+    }
+
+    // -- Spotify Connect remote control (P2) -------------------------------
+    //
+    // Every method goes through `web_api()`, so it inherits the token
+    // snapshot binding (R-AUTH-14), the serialized refresh (R-AUTH-5) and the
+    // shared 429 cooldown. Nothing here plays audio in the app: the Web API
+    // only controls an already-active device (Rule 1).
+
+    /// Connect devices of the account (never cached).
+    pub fn fetch_devices_live(&self) -> Result<Vec<PlaybackDevice>, SpotifyError> {
+        self.web_api()?.get_devices()
+    }
+
+    /// Playback state of the active device; `Ok(None)` when nothing is active.
+    pub fn fetch_playback_state_live(&self) -> Result<Option<RemotePlaybackState>, SpotifyError> {
+        self.web_api()?.get_playback_state()
+    }
+
+    /// Starts or resumes remote playback of `uris` on the active device.
+    pub fn remote_play_live(&self, uris: Option<&[String]>) -> Result<(), SpotifyError> {
+        self.web_api()?.player_play(None, uris, None, None)
+    }
+
+    /// Pauses remote playback on the active device.
+    pub fn remote_pause_live(&self) -> Result<(), SpotifyError> {
+        self.web_api()?.player_pause(None)
+    }
+
+    /// Skips to the next track on the active device.
+    pub fn remote_next_live(&self) -> Result<(), SpotifyError> {
+        self.web_api()?.player_next(None)
+    }
+
+    /// Skips to the previous track on the active device.
+    pub fn remote_previous_live(&self) -> Result<(), SpotifyError> {
+        self.web_api()?.player_previous(None)
+    }
+
+    /// Seeks the active device to `position_ms`.
+    pub fn remote_seek_live(&self, position_ms: u32) -> Result<(), SpotifyError> {
+        self.web_api()?.player_seek(position_ms, None)
+    }
+
+    /// Enables or disables shuffle on the active device.
+    pub fn remote_set_shuffle_live(&self, enabled: bool) -> Result<(), SpotifyError> {
+        self.web_api()?.player_set_shuffle(enabled)
+    }
+
+    /// Sets the repeat mode of the active device.
+    pub fn remote_set_repeat_live(&self, mode: RepeatMode) -> Result<(), SpotifyError> {
+        self.web_api()?.player_set_repeat(mode)
+    }
+
+    /// Sets the volume of the active device (`0..=100`).
+    pub fn remote_set_volume_live(&self, volume_percent: u8) -> Result<(), SpotifyError> {
+        self.web_api()?.player_set_volume(volume_percent)
+    }
+
+    /// Transfers playback to `device_id`.
+    pub fn remote_transfer_live(&self, device_id: &str) -> Result<(), SpotifyError> {
+        self.web_api()?.player_transfer(device_id)
     }
 
     /// Saves or removes a liked track; returns the new liked state.
@@ -1777,6 +1840,84 @@ mod tests {
         assert_eq!(home.quick_picks.len(), 0);
         assert_eq!(home.made_for_you.len(), 1);
         assert_eq!(home.new_releases[0].id, "al1");
+    }
+
+    #[test]
+    fn remote_control_facade_hits_player_endpoints() {
+        use crate::test_support::TestHttpServer;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&requests);
+        let server = TestHttpServer::spawn(move |head| {
+            let request_line = head.lines().next().unwrap_or("").to_string();
+            recorder.lock().unwrap().push(head.to_string());
+            if request_line.starts_with("GET /v1/me/player/devices") {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"devices":[{"id":"d1","name":"Phone","type":"Smartphone","is_active":true,"is_restricted":false,"volume_percent":50}]}"#
+                        .to_vec(),
+                )
+            } else if request_line.starts_with("GET /v1/me/player") {
+                (
+                    200,
+                    Vec::new(),
+                    br#"{"device":{"id":"d1","name":"Phone","type":"Smartphone","is_active":true},"item":{"id":"t1","name":"Song","artists":[{"name":"A"}]},"is_playing":true,"progress_ms":1000,"shuffle_state":false,"repeat_state":"off"}"#
+                        .to_vec(),
+                )
+            } else if request_line.starts_with("PUT /v1/me/player")
+                || request_line.starts_with("POST /v1/me/player")
+            {
+                (204, Vec::new(), Vec::new())
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+        let dir = TempDir::new("client-remote");
+        let client = SpotifyClient::new(dir.path().to_path_buf(), AppSettings::default())
+            .with_endpoints(server.url("/api/token"), server.url("/v1"));
+        client.restore_tokens(never_expiring_tokens("AT"));
+
+        assert_eq!(client.fetch_devices_live().unwrap()[0].name, "Phone");
+        let state = client
+            .fetch_playback_state_live()
+            .unwrap()
+            .expect("active device");
+        assert_eq!(state.track.unwrap().title, "Song");
+        let uris = vec!["spotify:track:t1".to_string()];
+        client.remote_play_live(Some(&uris)).unwrap();
+        client.remote_pause_live().unwrap();
+        client.remote_next_live().unwrap();
+        client.remote_previous_live().unwrap();
+        client.remote_seek_live(5_000).unwrap();
+        client.remote_set_shuffle_live(true).unwrap();
+        client.remote_set_repeat_live(RepeatMode::Track).unwrap();
+        client.remote_set_volume_live(30).unwrap();
+        client.remote_transfer_live("d1").unwrap();
+
+        let recorded = requests.lock().unwrap();
+        let expected = [
+            "GET /v1/me/player/devices",
+            "GET /v1/me/player",
+            "PUT /v1/me/player/play",
+            "PUT /v1/me/player/pause",
+            "POST /v1/me/player/next",
+            "POST /v1/me/player/previous",
+            "PUT /v1/me/player/seek?position_ms=5000",
+            "PUT /v1/me/player/shuffle?state=true",
+            "PUT /v1/me/player/repeat?state=track",
+            "PUT /v1/me/player/volume?volume_percent=30",
+            "PUT /v1/me/player",
+        ];
+        assert_eq!(recorded.len(), expected.len());
+        for (line, prefix) in recorded.iter().zip(expected) {
+            assert!(
+                line.starts_with(prefix),
+                "{line} does not start with {prefix}"
+            );
+        }
+        assert!(recorded[2].contains(r#""uris":["spotify:track:t1"]"#));
+        assert!(recorded[10].contains(r#""device_ids":["d1"]"#));
     }
 
     #[test]
