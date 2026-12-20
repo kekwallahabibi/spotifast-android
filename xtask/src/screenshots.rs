@@ -55,6 +55,9 @@ struct Case {
 
 pub fn run() -> Result<(), String> {
     let out_dir = crate::repo_root().join("target").join("screenshots");
+    // Remove the previous set: renamed/deleted cases would otherwise leave
+    // stale PNGs beside the current ones.
+    let _ = fs::remove_dir_all(&out_dir);
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     let cache_dir = crate::repo_root()
