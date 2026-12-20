@@ -65,11 +65,11 @@ pub struct PlaybackDevice {
 
 impl PlaybackDevice {
     /// Short label for the mini player and Now Playing header.
-    pub fn label(&self) -> String {
+    pub fn label(&self) -> &str {
         if self.name.is_empty() {
-            self.device_type.clone()
+            &self.device_type
         } else {
-            self.name.clone()
+            &self.name
         }
     }
 }

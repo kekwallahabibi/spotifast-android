@@ -5126,7 +5126,7 @@ impl SpotifastApp {
             self.text_max_bold(
                 row.x + 12.0,
                 row.y + 8.0,
-                &name,
+                name,
                 1.2,
                 COLOR_TEXT,
                 row.w - 110.0,
