@@ -202,7 +202,7 @@ mod platform {
     use spotifast_ui::app::{InputEvent, PlatformAction, SpotifastApp};
 
     use crate::aaudio_sink::AAudioSink;
-    use crate::egl_gles3::EglGlesRenderer;
+    use crate::egl_gles3::{EglGlesRenderer, FrameOutcome};
     use crate::ffi::*;
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
@@ -233,6 +233,9 @@ mod platform {
         DeepLink(String),
     }
 
+    /// Window handle shared with the event thread. `window` holds the one
+    /// `ANativeWindow` reference the event thread acquired for the current
+    /// surface; only the event thread writes and releases it.
     struct SharedInner {
         window: usize,
     }
@@ -247,7 +250,6 @@ mod platform {
         wake_read: c_int,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
-        shared: Arc<Mutex<SharedInner>>,
         input_queue: *mut AInputQueue,
     }
 
@@ -383,7 +385,6 @@ mod platform {
                 wake_read: fds[0],
                 cmd_tx: tx,
                 thread: None,
-                shared: Arc::clone(&shared),
                 input_queue: std::ptr::null_mut(),
             });
 
@@ -528,12 +529,11 @@ mod platform {
         act: *mut ANativeActivity,
         window: *mut ANativeWindow,
     ) {
-        // SAFETY: act/window are framework-provided.
+        // SAFETY: act/window are framework-provided. The window reference is
+        // acquired by the event thread when it binds the surface, so the
+        // callback only forwards the pointer.
         unsafe {
             if let Some(state) = state_from(act) {
-                if let Ok(mut inner) = state.shared.lock() {
-                    inner.window = window as usize;
-                }
                 state.send(Command::WindowCreated(window as usize));
             }
         }
@@ -871,6 +871,30 @@ mod platform {
         }
     }
 
+    /// Makes `shared.window` hold exactly one acquired reference to `window`,
+    /// releasing the previous one first. The event thread is the only writer:
+    /// framework callbacks only forward the pointer.
+    fn track_shared_window(shared: &Arc<Mutex<SharedInner>>, window: usize) {
+        if window == 0 {
+            return;
+        }
+        let previous = match shared.lock() {
+            Ok(mut inner) => std::mem::replace(&mut inner.window, window),
+            Err(_) => return,
+        };
+        if previous == window {
+            return;
+        }
+        // SAFETY: both pointers came from framework window callbacks; the
+        // previous reference (if any) was acquired by this thread.
+        unsafe {
+            ANativeWindow_acquire(window as *mut ANativeWindow);
+            if previous != 0 {
+                ANativeWindow_release(previous as *mut ANativeWindow);
+            }
+        }
+    }
+
     fn release_shared_window(shared: &Arc<Mutex<SharedInner>>) {
         let window = match shared.lock() {
             Ok(mut inner) => {
@@ -886,6 +910,70 @@ mod platform {
                 ANativeWindow_release(window as *mut ANativeWindow);
             }
         }
+    }
+
+    /// Binds the renderer to `window`: keeps exactly one `ANativeWindow`
+    /// reference in `shared`, creates the EGL surface when it is missing
+    /// (reusing the kept context, program and textures), and rebuilds the
+    /// renderer with a texture reseed when EGL cannot recover.
+    /// `replace_surface` forces the surface onto the new window even when one
+    /// is already live (duplicate `WindowCreated`); a plain resize keeps it.
+    fn bind_window(
+        shared: &Arc<Mutex<SharedInner>>,
+        renderer: &mut Option<EglGlesRenderer>,
+        app: &mut SpotifastApp,
+        window: usize,
+        replace_surface: bool,
+    ) {
+        let win = window as *mut ANativeWindow;
+        if win.is_null() {
+            return;
+        }
+        track_shared_window(shared, window);
+
+        if renderer.is_none() {
+            // SAFETY: win is a framework window kept alive by the reference
+            // just tracked in `shared`.
+            match unsafe { EglGlesRenderer::new(win) } {
+                Ok(fresh) => {
+                    *renderer = Some(fresh);
+                    app.reseed_gpu_textures();
+                }
+                Err(e) => log_error(&format!("EGL renderer creation failed: {e}")),
+            }
+            return;
+        }
+
+        let recreate_failed = match renderer.as_mut() {
+            Some(active) if !active.has_surface() || replace_surface => {
+                // SAFETY: the event thread owns the renderer's GL context and
+                // the window reference tracked above.
+                match unsafe { active.recreate_surface(win) } {
+                    Ok(()) => false,
+                    Err(e) => {
+                        log_error(&format!("EGL surface recreation failed: {e}"));
+                        true
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !recreate_failed {
+            return;
+        }
+        if let Some(mut old) = renderer.take() {
+            // SAFETY: the event thread owns the renderer's GL context.
+            unsafe { old.teardown() };
+        }
+        // SAFETY: see the creation above.
+        match unsafe { EglGlesRenderer::new(win) } {
+            Ok(fresh) => *renderer = Some(fresh),
+            Err(e) => {
+                log_error(&format!("EGL renderer rebuild failed: {e}"));
+                release_shared_window(shared);
+            }
+        }
+        app.reseed_gpu_textures();
     }
 
     /// Dedicated event/render thread body: owns the `SpotifastApp`, the
@@ -931,6 +1019,7 @@ mod platform {
             let mut paused = false;
             let mut destroyed = false;
             let mut force_frame = false;
+            let mut context_lost = false;
             let mut last_tick = Instant::now();
             let mut deep_links = DeepLinkDedup::default();
 
@@ -946,26 +1035,19 @@ mod platform {
                 }
                 for command in commands {
                     match command {
-                        Command::WindowCreated(window) | Command::WindowResized(window) => {
+                        Command::WindowCreated(window) => {
                             force_frame = true;
-                            let win = window as *mut ANativeWindow;
-                            if renderer.is_none() && !win.is_null() {
-                                ANativeWindow_acquire(win);
-                                match EglGlesRenderer::new(win) {
-                                    Ok(new_renderer) => renderer = Some(new_renderer),
-                                    Err(e) => {
-                                        log_error(&format!("EGL renderer creation failed: {e}"));
-                                        ANativeWindow_release(win);
-                                        // Balance the acquire above so the
-                                        // shared-window release stays exactly-once.
-                                        if let Ok(mut inner) = shared.lock() {
-                                            if inner.window == window {
-                                                inner.window = 0;
-                                            }
-                                        }
-                                    }
+                            bind_window(&shared, &mut renderer, &mut app, window, true);
+                            if let Some(active) = &renderer {
+                                if let Some((w, h)) = active.query_size() {
+                                    let dpi = query_density(vm, activity_global, w);
+                                    app.resize(w, h, dpi);
                                 }
                             }
+                        }
+                        Command::WindowResized(window) => {
+                            force_frame = true;
+                            bind_window(&shared, &mut renderer, &mut app, window, false);
                             if let Some(active) = &renderer {
                                 if let Some((w, h)) = active.query_size() {
                                     let dpi = query_density(vm, activity_global, w);
@@ -977,8 +1059,11 @@ mod platform {
                             force_frame = true;
                         }
                         Command::WindowDestroyed => {
-                            if let Some(mut active) = renderer.take() {
-                                active.teardown();
+                            // Keep the renderer (and its GL context, program,
+                            // textures) across window destruction: only the
+                            // surface belongs to the window.
+                            if let Some(active) = &mut renderer {
+                                active.destroy_surface();
                             }
                             release_shared_window(&shared);
                         }
@@ -1022,18 +1107,50 @@ mod platform {
 
                 if !destroyed && !paused {
                     if let Some(active) = &mut renderer {
-                        let uploads = app.take_pending_texture_uploads();
-                        let has_uploads = !uploads.is_empty();
-                        if has_uploads {
-                            active.upload_textures(&uploads);
+                        // GL calls need a current surface: keep the app-side
+                        // uploads pending until a window surface is bound again.
+                        let has_surface = active.has_surface();
+                        let mut has_uploads = false;
+                        if has_surface {
+                            let uploads = app.take_pending_texture_uploads();
+                            has_uploads = !uploads.is_empty();
+                            if has_uploads {
+                                active.upload_textures(&uploads);
+                            }
                         }
                         let dt = last_tick.elapsed().as_secs_f32();
                         let (draw_list, needs_redraw) = app.tick_and_build_frame(dt);
-                        if needs_redraw || has_uploads || force_frame {
-                            active.render_frame(draw_list);
+                        if has_surface && (needs_redraw || has_uploads || force_frame) {
+                            match active.render_frame(draw_list) {
+                                // Only a presented frame satisfies the request:
+                                // keep force_frame when nothing was drawn.
+                                FrameOutcome::Drawn => force_frame = false,
+                                FrameOutcome::Skipped => {}
+                                FrameOutcome::ContextLost => context_lost = true,
+                            }
                         }
-                        force_frame = false;
                     }
+                }
+                if context_lost {
+                    context_lost = false;
+                    log_error("EGL context lost; rebuilding renderer");
+                    if let Some(mut old) = renderer.take() {
+                        old.teardown();
+                    }
+                    let window = shared.lock().map(|inner| inner.window).unwrap_or(0);
+                    if window != 0 {
+                        match EglGlesRenderer::new(window as *mut ANativeWindow) {
+                            Ok(fresh) => {
+                                renderer = Some(fresh);
+                                force_frame = true;
+                            }
+                            Err(e) => {
+                                log_error(&format!("EGL renderer rebuild failed: {e}"));
+                                release_shared_window(&shared);
+                            }
+                        }
+                    }
+                    app.reseed_gpu_textures();
                 }
                 last_tick = Instant::now();
 

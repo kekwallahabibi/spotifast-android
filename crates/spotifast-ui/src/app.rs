@@ -505,6 +505,24 @@ impl TextureRegistry {
         self.failed.clear();
     }
 
+    /// Re-seeds GPU state after the renderer lost its GL objects (window
+    /// recreate, context loss): queues the glyph atlas again and forgets every
+    /// cached artwork id so demo art regenerates and live art re-fetches.
+    /// Pending artwork uploads are dropped too: their ids are being forgotten,
+    /// so uploading them would orphan textures nothing can evict later.
+    fn reseed_all(&mut self) {
+        self.demo_by_seed.clear();
+        self.live_by_url.clear();
+        self.live_order.clear();
+        self.in_flight.clear();
+        self.failed.clear();
+        self.free_ids.clear();
+        self.next_id = 2;
+        self.pending.clear();
+        self.pending
+            .push((font::ATLAS_TEXTURE_ID, font::atlas_image().clone()));
+    }
+
     fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
         std::mem::take(&mut self.pending)
     }
@@ -1219,6 +1237,13 @@ impl SpotifastApp {
     /// album art with ids >= 2).
     pub fn take_pending_texture_uploads(&mut self) -> Vec<(u32, RgbaImage)> {
         self.textures.take_pending()
+    }
+
+    /// Re-queues GPU textures after the renderer was rebuilt: the glyph atlas
+    /// is uploaded again and artwork ids are forgotten so they regenerate or
+    /// re-fetch on the next layout.
+    pub fn reseed_gpu_textures(&mut self) {
+        self.textures.reseed_all();
     }
 
     /// Switches the active screen (used by tests and screenshot tooling).
@@ -5993,6 +6018,34 @@ mod tests {
         let uploads = app.take_pending_texture_uploads();
         assert!(!uploads.is_empty());
         assert!(uploads.iter().all(|(id, img)| *id >= 2 && img.width == 96));
+    }
+
+    #[test]
+    fn reseed_all_requeues_atlas_for_an_empty_renderer() {
+        let mut registry = TextureRegistry::new();
+        let _ = registry.demo_texture(42);
+        registry.insert_artwork("https://example.com/cover.jpg", RgbaImage::new(2, 2));
+        assert!(!registry.take_pending().is_empty());
+        assert!(registry.take_pending().is_empty());
+
+        registry.reseed_all();
+
+        assert!(registry.demo_by_seed.is_empty());
+        assert!(registry.live_by_url.is_empty());
+        assert!(registry.live_order.is_empty());
+        assert!(registry.in_flight.is_empty());
+        assert!(registry.failed.is_empty());
+        assert!(registry.free_ids.is_empty());
+        let pending = registry.take_pending();
+        assert!(
+            pending.iter().any(|(id, _)| *id == font::ATLAS_TEXTURE_ID),
+            "fresh renderer must receive the glyph atlas again"
+        );
+        // Cleared on reseed, so the same URLs are requestable again and
+        // demo art regenerates with a fresh upload queued.
+        assert!(registry.wants_artwork("https://example.com/cover.jpg"));
+        let demo_id = registry.demo_texture(42);
+        assert!(registry.take_pending().iter().any(|(id, _)| *id == demo_id));
     }
 
     #[test]
