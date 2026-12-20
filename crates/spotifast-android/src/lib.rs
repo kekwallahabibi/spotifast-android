@@ -729,6 +729,7 @@ mod platform {
     /// attached once per batch and detached afterwards.
     fn dispatch_actions(
         actions: &[PlatformAction],
+        app: &mut SpotifastApp,
         act: *mut ANativeActivity,
         vm: *mut JavaVm,
         activity_global: JObject,
@@ -754,6 +755,9 @@ mod platform {
                             unsafe { jni_helpers::open_browser(env_ptr, activity_global, url) };
                         if !ok {
                             log_error("open_browser (ACTION_VIEW) failed");
+                            // Tell the UI so a pending login is not left
+                            // waiting for a browser that never opened.
+                            let _ = app.handle_input(InputEvent::BrowserOpenFailed);
                         }
                     }
                 }
@@ -1004,7 +1008,7 @@ mod platform {
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(&actions, act, vm, activity_global);
+                    dispatch_actions(&actions, &mut app, act, vm, activity_global);
                 }
 
                 if !destroyed && !paused {

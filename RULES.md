@@ -14,7 +14,7 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 - **R-AUTH-6 One authoritative login predicate.** `is_logged_in()` (derived from held tokens) is the source of truth. A boolean mirror may exist for UI, but no consumer may branch on it for security or data decisions.
 - **R-AUTH-7 Account-scoped data dies with the account.** Logout and invalid-grant cleanup clear the tiered cache, profile, username, country code and any device/session state; cached responses of account A must never be served to account B. The cache retires its key namespace on clear, so a failed unlink still cannot resurrect old entries.
 - **R-AUTH-8 A cache never fails a login.** A corrupt cached profile is discarded, not propagated as a restore error; tokens and cached metadata must not end up in contradictory states.
-- **R-AUTH-9 Compare before committing a shared grant.** Several activity instances share the persisted tokens: before writing a refresh result or destroying a grant, re-check that memory and disk still hold the grant you started from; otherwise discard the result.
+- **R-AUTH-9 Compare before committing a shared grant.** Several activity instances share the persisted tokens: before writing a refresh result, committing a login exchange, or destroying a grant, re-check that memory and disk still hold the grant you started from; otherwise discard the result.
 - **R-AUTH-10 Identity follows the grant.** A new grant clears the previous profile, username, device session and cache; a cached profile is never paired with a different account's token. Retiring the old profile is part of the grant transition: if it fails, the transition fails.
 - **R-AUTH-11 No detached work outlives the session.** Web API refreshes run blocking on the caller's path; a spawned thread holding an old token and the shared cache is forbidden.
 - **R-AUTH-12 Disk is the shared truth between instances.** Every instance re-reads the persisted grant (and cache namespace) on resume; a retired sign-out marker is superseded only by a newer grant.
@@ -51,9 +51,9 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 Findings that are valid but out of P0 scope, tracked for P1:
 
-- Cross-activity refresh serialization and fully account-namespaced sessions: compare-before-commit plus resume reconciliation cover the practical races; a process-wide lock arrives with the P1 worker (see R-AUTH-9).
-- A profile retry button after a grant-only login: the grant stays usable and the next authenticated call refills the profile.
-- Browser-dispatch failure feedback: the platform logs it, resume resolves the pending state, and tapping the account row retries.
+- Cross-activity refresh serialization: compare-before-commit plus a pre-save sign-out check narrow the window, but a logout can still complete between the check and the save and recreate the token file; resume reconciliation does not prevent that race. A process-wide lock arrives with the P1 worker (see R-AUTH-9).
+- Profile recovery after a grant-only login: `/me` is fetched only while handling the callback, and a later authenticated call does not retry it. The account stays connected without a profile (warning shown) until the next login; a retry path is P1.
 - Moving OAuth and Web API calls off the event loop: needs the P1 worker thread (see R-UI-4).
 - Fsyncing every ancestor directory created by `create_dir_all`: the app data directory exists before any credential is written; the immediate parent sync covers the rename.
-- Failing closed when the cache namespace file itself cannot be rewritten (read-only cache dir): deletion of the credential files has priority and the in-memory namespace already rotates; the residual risk is a restart after a doubly failed purge.
+- Failing closed when the cache namespace file cannot be rewritten (read-only cache dir): credential deletion has priority and the in-memory namespace rotates, but if both the namespace write and the L2 unlink fail, the next resume or restart can reload the old namespace and read surviving entries. Requires a doubly failed purge on a read-only cache directory.
+- Binding the Client ID to the pending attempt and the grant: a mismatched ID makes the exchange or refresh fail with `invalid_client` (no wrong-account access), and the shared settings file is the P0 configuration model. A per-attempt ID is P1.

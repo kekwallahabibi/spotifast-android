@@ -118,6 +118,8 @@ pub enum InputEvent {
     BackKey,
     /// OAuth redirect URI delivered by an Android intent.
     DeepLink(String),
+    /// The platform could not open the browser for an OAuth login.
+    BrowserOpenFailed,
 }
 
 /// Login state of the Spotify account backing the UI.
@@ -421,6 +423,9 @@ pub struct SpotifastApp {
     client_id_focused: bool,
     account_status: AccountStatus,
     settings_error: Option<String>,
+    /// Warning about the account session itself (profile or disk check),
+    /// kept apart from settings-save errors so a successful check clears it.
+    session_warning: Option<String>,
     /// Set after a demo/account mode change: the content lists are reloaded
     /// when a screen that shows them is next opened.
     content_stale: bool,
@@ -508,6 +513,7 @@ impl SpotifastApp {
             client_id_focused: false,
             account_status,
             settings_error,
+            session_warning: None,
             content_stale: false,
             audio,
             spotify,
@@ -653,6 +659,15 @@ impl SpotifastApp {
                     self.dirty = true;
                 }
             }
+            InputEvent::BrowserOpenFailed => {
+                if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                    self.spotify.cancel_pending_login();
+                    self.account_status = AccountStatus::AuthError(
+                        "Could not open the browser. Check that one is installed.".to_string(),
+                    );
+                    self.dirty = true;
+                }
+            }
         }
         actions
     }
@@ -781,6 +796,7 @@ impl SpotifastApp {
             Ok(profile) => {
                 self.account_status = AccountStatus::LoggedIn(profile.clone());
                 self.settings_error = None;
+                self.session_warning = None;
                 self.dirty = true;
                 Ok(profile)
             }
@@ -791,7 +807,7 @@ impl SpotifastApp {
                     // Never claim the login failed while the token is live.
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
-                    self.settings_error =
+                    self.session_warning =
                         Some(format!("{message} Profile unavailable, retry later."));
                 } else {
                     self.account_status = AccountStatus::AuthError(message.clone());
@@ -859,6 +875,7 @@ impl SpotifastApp {
         // logged in or out while this one was stopped.
         match self.spotify.reconcile_persisted_session() {
             Ok(()) => {
+                self.session_warning = None;
                 if self.spotify.is_logged_in() {
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
@@ -878,7 +895,7 @@ impl SpotifastApp {
                     // failed. Report a warning, never a login error.
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
-                    self.settings_error =
+                    self.session_warning =
                         Some(format!("Could not verify the saved session: {err}"));
                 } else {
                     self.account_status = AccountStatus::AuthError(format!(
@@ -2318,8 +2335,9 @@ impl SpotifastApp {
             )),
             AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
             AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => self
-                .settings_error
+                .session_warning
                 .clone()
+                .or_else(|| self.settings_error.clone())
                 .map(|message| (message, COLOR_ERROR)),
         }
     }
@@ -2841,6 +2859,11 @@ mod tests {
         assert!(app.spotify.is_logged_in());
         assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
 
+        // A successful check clears the session warning again.
+        app.session_warning = Some("stale".to_string());
+        app.on_resume();
+        assert!(app.session_warning.is_none());
+
         // A resume with no persisted session changes nothing.
         let empty = TestDir::new("resume-empty");
         let mut app = SpotifastApp::new(empty.path());
@@ -2853,6 +2876,20 @@ mod tests {
         app.account_status = AccountStatus::AuthInProgress;
         app.on_resume();
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+    }
+
+    #[test]
+    fn browser_open_failure_resolves_a_pending_login() {
+        let (_dir, mut app) = test_app();
+        app.spotify.settings.client_id = "client-abc".into();
+        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        app.account_status = AccountStatus::AuthInProgress;
+
+        app.handle_input(InputEvent::BrowserOpenFailed);
+
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        // The dead attempt is not left on disk for a later callback.
+        assert!(app.spotify.pending_pkce().is_none());
     }
 
     #[test]

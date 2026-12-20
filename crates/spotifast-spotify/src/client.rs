@@ -244,7 +244,11 @@ impl SpotifyClient {
                     self.clear_account_state();
                     *self.lock(&self.tokens) = Some(disk);
                     self.logged_in = true;
-                    self.reload_profile();
+                    self.reload_profile()?;
+                } else if self.profile().is_none() {
+                    // Same grant but the profile was never loaded or failed:
+                    // retry the cached read instead of staying empty.
+                    self.reload_profile()?;
                 }
             }
             None => {
@@ -267,18 +271,22 @@ impl SpotifyClient {
         self.cache.clear();
     }
 
-    /// Replaces the cached profile from disk, ignoring a missing or corrupt one.
-    fn reload_profile(&self) {
+    /// Replaces the cached profile from disk.
+    ///
+    /// A missing or corrupt cache is not an error (the profile is optional);
+    /// real I/O failures are returned so the UI can warn.
+    fn reload_profile(&self) -> Result<(), SpotifyError> {
         let profile = match load_profile(&self.data_dir) {
             Ok(profile) => profile,
             Err(StoreError::Corrupt(_)) => {
                 let _ = delete_profile(&self.data_dir);
                 None
             }
-            Err(_) => None,
+            Err(other) => return Err(other.into()),
         };
         *self.lock(&self.profile) = profile.clone();
         *self.lock(&self.username) = profile.map(|profile| profile.id);
+        Ok(())
     }
 
     /// Drops the session, the cached data and every persisted credential.
@@ -291,6 +299,12 @@ impl SpotifyClient {
         self.clear_account_state();
         *self.lock(&self.pkce) = None;
         finish_logout(&self.data_dir)
+    }
+
+    /// Drops a pending PKCE attempt from memory and disk.
+    pub fn cancel_pending_login(&self) {
+        *self.lock(&self.pkce) = None;
+        let _ = secure_file::remove_if_exists(&self.data_dir.join(auth::PKCE_FILE));
     }
 
     /// Handles the OAuth redirect end to end against the production endpoints.
@@ -331,16 +345,30 @@ impl SpotifyClient {
         // 2. Claim exactly once, then confirm the claim is the validated one.
         let persisted = auth::take_pending_pkce(&self.data_dir)?;
         let local = self.lock(&self.pkce).take();
-        let pkce = persisted
-            .or(local)
-            .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
+        // Never fall back to an older in-memory verifier when the persisted
+        // (newest) attempt was expected but lost the claim.
+        let pkce = match persisted_peek {
+            Some(_) => persisted,
+            None => local,
+        }
+        .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
         if pkce.state != newest.state {
             return Err(SpotifyError::Auth(
                 "pending login changed while completing it".into(),
             ));
         }
 
+        // 3. The grant must not change while the code is redeemed: a logout
+        //    or another login in a second activity wins over this callback.
+        let grant_before = auth::load_tokens(&self.data_dir)?;
         let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
+        let grant_after = auth::load_tokens(&self.data_dir)?;
+        if !same_optional_grant(grant_before.as_ref(), grant_after.as_ref()) {
+            return Err(SpotifyError::Auth(
+                "session changed during login; the new grant was discarded".into(),
+            ));
+        }
+
         // Retire the previous identity before the new grant becomes durable:
         // a stale profile must never be restored next to another account.
         delete_profile(&self.data_dir)?;
@@ -350,9 +378,9 @@ impl SpotifyClient {
         self.clear_account_state();
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
-        // Best effort: a leftover marker is superseded by the newer grant.
-        let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
         saved?;
+        // Only a durably saved grant may retire the sign-out marker.
+        let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
 
         let profile = self.web_api_at(token_url, api_base)?.get_current_user()?;
         save_profile(&self.data_dir, &profile)?;
@@ -425,6 +453,10 @@ impl SpotifyClient {
                 if !memory_current || !disk_current {
                     return Err(SpotifyError::InvalidGrant(message));
                 }
+                if logout_pending(&self.data_dir) {
+                    // A sign-out won the race: never recreate its token file.
+                    return Ok(false);
+                }
                 *self.lock(&self.tokens) = None;
                 *self.lock(&self.profile) = None;
                 *self.lock(&self.ap_session) = None;
@@ -434,12 +466,10 @@ impl SpotifyClient {
                 self.cache.clear();
                 // `logged_in` is a `&mut self` mirror and cannot be updated
                 // here; every consumer uses `is_logged_in()`.
-                let cleanup = delete_credentials(&self.data_dir);
+                let cleanup = finish_logout(&self.data_dir);
                 Err(match cleanup {
                     Ok(()) => SpotifyError::InvalidGrant(message),
-                    Err(err) => SpotifyError::InvalidGrant(format!(
-                        "{message} (credential cleanup failed: {err})"
-                    )),
+                    Err(err) => SpotifyError::InvalidGrant(format!("{message} ({err})")),
                 })
             }
             Err(other) => Err(other),
@@ -672,6 +702,15 @@ fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
 /// Two token records belong to the same grant.
 fn same_grant(a: &AuthTokens, b: &AuthTokens) -> bool {
     a.access_token == b.access_token && a.refresh_token == b.refresh_token
+}
+
+/// [`same_grant`] for optional records (absent equals absent).
+fn same_optional_grant(a: Option<&AuthTokens>, b: Option<&AuthTokens>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same_grant(a, b),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
