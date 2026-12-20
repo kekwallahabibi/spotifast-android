@@ -561,6 +561,16 @@ pub fn save_pending_pkce(data_dir: &Path, pkce: &PkceChallenge) -> Result<(), Sp
     Ok(())
 }
 
+/// Reads the pending PKCE challenge without consuming it.
+///
+/// Used to validate the callback `state` before the one-shot claim.
+pub fn load_pending_pkce(data_dir: &Path) -> Result<Option<PkceChallenge>, SpotifyError> {
+    let Some(bytes) = secure_file::read_optional(&credential_path(data_dir, PKCE_FILE))? else {
+        return Ok(None);
+    };
+    PkceChallenge::decode(decode_credential(&bytes, PKCE_MAGIC)?).map(Some)
+}
+
 /// Loads and unconditionally consumes the pending PKCE challenge.
 ///
 /// The claim is atomic ([`secure_file::take_atomic`]): two concurrent activity
@@ -946,6 +956,8 @@ mod tests {
 
         let pkce = PkceChallenge::from_verifier("verifier".into(), "state".into());
         save_pending_pkce(dir.path(), &pkce).unwrap();
+        // Peeking does not consume the one-shot verifier.
+        assert_eq!(load_pending_pkce(dir.path()).unwrap(), Some(pkce.clone()));
         assert_eq!(take_pending_pkce(dir.path()).unwrap(), Some(pkce));
         // Consumed exactly once.
         assert_eq!(take_pending_pkce(dir.path()).unwrap(), None);

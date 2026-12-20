@@ -27,6 +27,11 @@ const HOME_FEED_CACHE_KEY: &str = "spotify:home_feed";
 const HOME_FEED_TTL_SECS: u64 = 300;
 /// File name of the cached [`UserProfile`] inside the data directory.
 const PROFILE_FILE: &str = "profile.bin";
+/// Marker written when a logout could not delete its credential files.
+///
+/// It is the durable sign-out decision: a restart must not resurrect the
+/// grant the user signed out of.
+const LOGOUT_MARKER: &str = "logout_pending.marker";
 
 /// Unified Spotify client: instant cached reads, background refresh, live
 /// search and audio source resolution.
@@ -81,9 +86,14 @@ impl SpotifyClient {
         }
     }
 
-    /// Home feed: live Web API when logged in, else cached TLV, else demo.
+    /// Home feed: demo content only in demo mode, else live or cached Web
+    /// API data. Real account data is never returned as demo content and
+    /// demo data is never cached as account data.
     pub fn load_home_feed(&self) -> HomeFeed {
-        if self.is_logged_in() && !self.settings.demo_mode {
+        if self.settings.demo_mode {
+            return build_demo_home();
+        }
+        if self.is_logged_in() {
             if let Ok(api) = self.web_api() {
                 if let Ok(feed) = api.get_home_feed() {
                     self.cache.insert(
@@ -95,30 +105,29 @@ impl SpotifyClient {
                 }
             }
         }
+        // Offline account data only: the cache is cleared on logout.
         if let Some(bytes) = self.cache.get(HOME_FEED_CACHE_KEY) {
             if let Ok(feed) = HomeFeed::from_bytes(&bytes) {
                 return feed;
             }
         }
-        let demo = build_demo_home();
-        self.cache.insert(
-            HOME_FEED_CACHE_KEY.into(),
-            demo.to_bytes(),
-            HOME_FEED_TTL_SECS,
-        );
-        demo
+        HomeFeed::default()
     }
 
-    /// User playlists: live Web API when logged in, else demo playlists.
+    /// User playlists: demo content only in demo mode, else live Web API
+    /// data, else nothing (never demo playlists posing as the library).
     pub fn load_playlists(&self) -> Vec<Playlist> {
-        if self.is_logged_in() && !self.settings.demo_mode {
+        if self.settings.demo_mode {
+            return build_demo_playlists();
+        }
+        if self.is_logged_in() {
             if let Ok(api) = self.web_api() {
                 if let Ok(playlists) = api.get_user_playlists(50, 0) {
                     return playlists;
                 }
             }
         }
-        build_demo_playlists()
+        Vec::new()
     }
 
     /// Overall cache hit ratio in percent.
@@ -135,6 +144,8 @@ impl SpotifyClient {
             ));
         }
         let pkce = PkceChallenge::generate()?;
+        // A new login supersedes any remembered sign-out.
+        let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
         auth::save_pending_pkce(&self.data_dir, &pkce)?;
         let url = authorize_url(&self.oauth_config(), &pkce);
         *self.lock(&self.pkce) = Some(pkce);
@@ -177,6 +188,14 @@ impl SpotifyClient {
     ///
     /// Returns whether tokens were found; a missing file is not an error.
     pub fn restore_persisted_session(&mut self) -> Result<bool, SpotifyError> {
+        if logout_pending(&self.data_dir) {
+            // The user signed out but deletion failed: retry the cleanup and
+            // never restore the grant in the meantime.
+            if delete_credentials(&self.data_dir).is_ok() {
+                let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
+            }
+            return Ok(false);
+        }
         let Some(tokens) = auth::load_tokens(&self.data_dir)? else {
             return Ok(false);
         };
@@ -205,22 +224,73 @@ impl SpotifyClient {
         *self.lock(&self.tokens) = Some(tokens);
     }
 
-    /// Drops the session, the cached data and every persisted credential.
+    /// Re-synchronizes this client with the persisted session.
     ///
-    /// In-memory state is cleared first; a failure to delete the persisted
-    /// credential files is returned so the caller can surface it instead of
-    /// silently leaving stale secrets on disk.
-    pub fn logout(&mut self) -> Result<(), SpotifyError> {
+    /// Several activities can each own a `SpotifyClient` over the same data
+    /// directory, so the files on disk are the shared source of truth: a
+    /// grant written by a callback activity is adopted here, and a logout in
+    /// another activity clears this one instead of leaving a stale token.
+    pub fn reconcile_persisted_session(&mut self) -> Result<(), SpotifyError> {
+        if logout_pending(&self.data_dir) {
+            self.clear_account_state();
+            return Ok(());
+        }
+        match auth::load_tokens(&self.data_dir)? {
+            Some(disk) => {
+                let same = self
+                    .tokens()
+                    .as_ref()
+                    .is_some_and(|memory| same_grant(memory, &disk));
+                if !same {
+                    *self.lock(&self.tokens) = Some(disk);
+                    self.logged_in = true;
+                    self.reload_profile();
+                }
+            }
+            None => {
+                if self.is_logged_in() {
+                    self.clear_account_state();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the in-memory account state (the persisted files stay).
+    fn clear_account_state(&mut self) {
         self.logged_in = false;
         *self.lock(&self.tokens) = None;
-        *self.lock(&self.pkce) = None;
         *self.lock(&self.profile) = None;
         *self.lock(&self.username) = None;
         *self.lock(&self.country_code) = None;
         *self.lock(&self.ap_session) = None;
-        // Cached responses belong to the account that just logged out.
         self.cache.clear();
-        delete_credentials(&self.data_dir)
+    }
+
+    /// Replaces the cached profile from disk, ignoring a missing or corrupt one.
+    fn reload_profile(&self) {
+        let profile = match load_profile(&self.data_dir) {
+            Ok(profile) => profile,
+            Err(StoreError::Corrupt(_)) => {
+                let _ = delete_profile(&self.data_dir);
+                None
+            }
+            Err(_) => None,
+        };
+        *self.lock(&self.profile) = profile.clone();
+        *self.lock(&self.username) = profile.map(|profile| profile.id);
+    }
+
+    /// Drops the session, the cached data and every persisted credential.
+    ///
+    /// In-memory state is cleared first; a failure to delete the persisted
+    /// credential files is returned so the caller can surface it instead of
+    /// silently leaving stale secrets on disk. The failure is also recorded
+    /// durably so a restart does not log the user back in.
+    pub fn logout(&mut self) -> Result<(), SpotifyError> {
+        self.clear_account_state();
+        *self.lock(&self.pkce) = None;
+        finish_logout(&self.data_dir)
     }
 
     /// Handles the OAuth redirect end to end against the production endpoints.
@@ -234,32 +304,50 @@ impl SpotifyClient {
 
     /// [`SpotifyClient::handle_oauth_redirect`] against explicit endpoints.
     ///
-    /// Consumes the one-shot PKCE verifier, verifies the redirect URI and
-    /// state, exchanges the code, persists the tokens (`0o600`), fetches
-    /// `/v1/me` and caches the profile. When the profile fetch fails the
-    /// tokens stay saved so the caller can retry without a new code.
+    /// Validates the redirect (URI and `state`) before claiming the one-shot
+    /// PKCE verifier, exchanges the code, persists the tokens (`0o600`),
+    /// drops the previous account's identity and cache, then fetches
+    /// `/v1/me`. When the profile fetch fails the tokens stay saved so the
+    /// caller can retry without a new code; no other account's profile can
+    /// survive the new grant.
     pub fn handle_oauth_redirect_at(
         &mut self,
         token_url: &str,
         api_base: &str,
         uri: &str,
     ) -> Result<UserProfile, SpotifyError> {
-        // The verifier is one-shot: the persisted copy is consumed before the
-        // redirect is inspected, so a replay can never redeem it twice.
+        let config = self.oauth_config();
+        // 1. Validate against the pending attempt before consuming it: a
+        //    spoofed or stale callback must not burn the genuine login.
+        let peeked = match self.lock(&self.pkce).clone() {
+            Some(pkce) => pkce,
+            None => auth::load_pending_pkce(&self.data_dir)?
+                .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?,
+        };
+        let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &peeked.state)?;
+
+        // 2. Claim exactly once; a concurrent attempt may have replaced it.
         let persisted = auth::take_pending_pkce(&self.data_dir)?;
         let pkce = self
             .lock(&self.pkce)
             .take()
             .or(persisted)
             .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
-
-        let config = self.oauth_config();
-        let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &pkce.state)?;
+        if pkce.state != peeked.state {
+            return Err(SpotifyError::Auth(
+                "pending login changed while completing it".into(),
+            ));
+        }
 
         let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
         auth::save_tokens(&self.data_dir, &tokens)?;
+        // The new grant never inherits the previous account's identity,
+        // device session or cached responses.
+        self.clear_account_state();
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
+        let _ = secure_file::remove_if_exists(&logout_marker_path(&self.data_dir));
+        let _ = delete_profile(&self.data_dir);
 
         let profile = self.web_api_at(token_url, api_base)?.get_current_user()?;
         save_profile(&self.data_dir, &profile)?;
@@ -279,8 +367,8 @@ impl SpotifyClient {
     /// refresh token is dead: the session and every credential are discarded
     /// and the error is returned once, never retried.
     pub fn refresh_if_needed_at(&self, token_url: &str) -> Result<bool, SpotifyError> {
-        // One refresh at a time: a concurrent `InvalidGrant` cleanup must never
-        // erase tokens another caller just rotated in.
+        // One refresh at a time per client: a concurrent `InvalidGrant`
+        // cleanup must never erase tokens another caller just rotated in.
         let _refresh_guard = self.lock(&self.refresh_lock);
         let current = self.lock(&self.tokens).clone();
         let Some(tokens) = current else {
@@ -295,11 +383,43 @@ impl SpotifyClient {
         let config = self.oauth_config();
         match auth::refresh_token_at(&self.http, token_url, &config, &refresh) {
             Ok(refreshed) => {
-                auth::save_tokens(&self.data_dir, &refreshed)?;
+                // Several activities can share the persisted grant: if any of
+                // them already moved on, this result is stale and must not be
+                // written back.
+                let memory_current = self
+                    .tokens()
+                    .as_ref()
+                    .is_some_and(|memory| same_grant(memory, &tokens));
+                let disk_current = match auth::load_tokens(&self.data_dir) {
+                    Ok(Some(disk)) => same_grant(&disk, &tokens),
+                    Ok(None) => false,
+                    // Unreadable disk: keep the result in memory only.
+                    Err(_) => true,
+                };
+                if !memory_current || !disk_current {
+                    return Ok(false);
+                }
+                // The rotated grant is kept in memory even when persisting
+                // fails: the refresh token may already be invalidated.
+                let saved = auth::save_tokens(&self.data_dir, &refreshed);
                 *self.lock(&self.tokens) = Some(refreshed);
+                saved?;
                 Ok(true)
             }
             Err(SpotifyError::InvalidGrant(message)) => {
+                // Only a grant that is still the current one may be destroyed.
+                let memory_current = self
+                    .tokens()
+                    .as_ref()
+                    .is_some_and(|memory| same_grant(memory, &tokens));
+                let disk_current = match auth::load_tokens(&self.data_dir) {
+                    Ok(Some(disk)) => same_grant(&disk, &tokens),
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                if !memory_current || !disk_current {
+                    return Err(SpotifyError::InvalidGrant(message));
+                }
                 *self.lock(&self.tokens) = None;
                 *self.lock(&self.profile) = None;
                 *self.lock(&self.ap_session) = None;
@@ -480,6 +600,42 @@ fn delete_credentials(data_dir: &Path) -> Result<(), SpotifyError> {
     profile
 }
 
+/// True when a previous logout could not remove its credential files.
+fn logout_pending(data_dir: &Path) -> bool {
+    logout_marker_path(data_dir).exists()
+}
+
+fn logout_marker_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(LOGOUT_MARKER)
+}
+
+/// Deletes every credential, recording a durable sign-out on failure.
+fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
+    match delete_credentials(data_dir) {
+        Ok(()) => {
+            let _ = secure_file::remove_if_exists(&logout_marker_path(data_dir));
+            Ok(())
+        }
+        Err(err) => {
+            // The marker keeps a restart from restoring what the user just
+            // signed out of, even though deletion failed.
+            match secure_file::write_atomic_private(&logout_marker_path(data_dir), b"1") {
+                Ok(()) => Err(SpotifyError::Auth(format!(
+                    "credentials could not be deleted ({err}); sign-out is remembered, retry later"
+                ))),
+                Err(marker_err) => Err(SpotifyError::Auth(format!(
+                    "credentials could not be deleted ({err}) or recorded ({marker_err})"
+                ))),
+            }
+        }
+    }
+}
+
+/// Two token records belong to the same grant.
+fn same_grant(a: &AuthTokens, b: &AuthTokens) -> bool {
+    a.access_token == b.access_token && a.refresh_token == b.refresh_token
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,12 +700,16 @@ mod tests {
     #[test]
     fn load_home_feed_prefers_cached_tlv() {
         let dir = TempDir::new("client-cached-feed");
-        let client = client(&dir);
+        let mut client = client(&dir);
         let mut feed = build_demo_home();
         feed.greeting = "Cached greeting".into();
         client
             .cache
             .insert(HOME_FEED_CACHE_KEY.into(), feed.to_bytes(), 60);
+        // Demo mode never serves account data from the cache...
+        assert_eq!(client.load_home_feed().greeting, build_demo_home().greeting);
+        // ...but outside demo mode the cached account data is used.
+        client.settings.demo_mode = false;
         assert_eq!(client.load_home_feed().greeting, "Cached greeting");
     }
 
@@ -630,6 +790,8 @@ mod tests {
             token_type: "Bearer".into(),
             scope: String::new(),
         });
+        // The persisted grant is the shared source of truth for the refresh.
+        auth::save_tokens(dir.path(), &client.tokens().unwrap()).unwrap();
         assert!(client.refresh_if_needed_at(&token_url).unwrap());
         assert_eq!(client.tokens().unwrap().access_token, "NEW");
         // Not expired any more -> no second refresh.
@@ -853,19 +1015,30 @@ mod tests {
             scope: String::new(),
         });
         assert!(third.refresh_if_needed_at(&token_url).unwrap());
+        // A refresh response without a refresh token keeps the old one, in
+        // memory and on disk.
+        assert_eq!(
+            third.tokens().unwrap().refresh_token.as_deref(),
+            Some("RT1")
+        );
         assert_eq!(
             auth::load_tokens(&data_dir).unwrap().unwrap().access_token,
             "AT2"
         );
+        assert_eq!(
+            auth::load_tokens(&data_dir)
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("RT1")
+        );
 
-        // 6. Dead refresh token -> InvalidGrant once, credentials discarded.
-        third.restore_tokens(AuthTokens {
-            access_token: "AT2".into(),
-            refresh_token: Some("RT1".into()),
-            expires_at_unix: 1,
-            token_type: "Bearer".into(),
-            scope: String::new(),
-        });
+        // 6. Expire the rotated grant (keeping its refresh token) -> dead
+        //    refresh token -> InvalidGrant once, credentials discarded.
+        let mut expired = third.tokens().unwrap();
+        expired.expires_at_unix = 1;
+        third.restore_tokens(expired);
         third
             .cache
             .insert("webapi:fresh:/me".into(), b"revoked".to_vec(), 3600);

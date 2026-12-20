@@ -55,6 +55,15 @@ fn write_and_rename(temp_path: &Path, path: &Path, data: &[u8]) -> Result<(), St
     file.sync_all()?;
     drop(file);
     fs::rename(temp_path, path)?;
+    #[cfg(unix)]
+    {
+        // The rename is only durable once the directory entry is synced.
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
