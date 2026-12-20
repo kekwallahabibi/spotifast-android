@@ -107,6 +107,15 @@ impl SpotifyWebApi {
         self
     }
 
+    /// Sets the cooldown epoch captured with the account snapshot.
+    ///
+    /// A caller that reads the bearer after the epoch passes it here, so a
+    /// logout in between cannot give an old-account handle the new epoch.
+    pub fn with_rate_limit_epoch(mut self, epoch: u64) -> Self {
+        self.rate_limit_epoch = epoch;
+        self
+    }
+
     /// Overrides the namespace captured at construction.
     ///
     /// For a caller that must snapshot the namespace *before* reading the

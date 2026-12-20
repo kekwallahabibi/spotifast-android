@@ -199,9 +199,10 @@ impl SpotifyClient {
 
     /// Stable fingerprint of the held grant, for change detection.
     ///
-    /// FNV-1a over the refresh token (or access token): it reveals nothing
-    /// about the secret but changes whenever the grant does, even when two
-    /// accounts both have no profile yet.
+    /// FNV-1a over the refresh token (or access token). It is a non-secret,
+    /// in-memory comparison value only: never logged, rendered or persisted.
+    /// (FNV is not a cryptographic hash; it is used because it only has to
+    /// distinguish grants within one process.)
     pub fn grant_fingerprint(&self) -> Option<u64> {
         self.tokens().map(|tokens| {
             let source = tokens
@@ -626,31 +627,37 @@ impl SpotifyClient {
 
     /// Builds the API client from the current token without refreshing.
     fn web_api_with_base(&self, api_base: &str) -> Result<SpotifyWebApi, SpotifyError> {
-        // Namespace first, bearer second: a logout between the two reads then
-        // leaves no token (an error) instead of pairing an old bearer with the
-        // new namespace (R-AUTH-14).
-        let namespace = self.cache.namespace();
+        // Namespace and cooldown epoch first, bearer second: a logout between
+        // the reads then leaves no token (an error) instead of pairing an old
+        // bearer with the successor's namespace or epoch (R-AUTH-14).
+        let (namespace, epoch) = {
+            let namespace = self.cache.namespace();
+            let epoch = self.lock(&self.rate_limit_until).epoch;
+            (namespace, epoch)
+        };
         let token = self
             .lock(&self.tokens)
             .as_ref()
             .map(|tokens| tokens.access_token.clone())
             .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
-        self.web_api_with_token(api_base, &token, namespace)
+        self.web_api_with_token(api_base, &token, namespace, epoch)
     }
 
     /// Builds an API client around one explicit bearer token and the account
-    /// namespace captured before that token was read.
+    /// snapshot (namespace, cooldown epoch) captured before that token was read.
     fn web_api_with_token(
         &self,
         api_base: &str,
         token: &str,
         namespace: String,
+        epoch: u64,
     ) -> Result<SpotifyWebApi, SpotifyError> {
         Ok(
             SpotifyWebApi::new(self.http.clone(), Arc::clone(&self.cache), token)
                 .with_namespace(namespace)
                 .with_base_url(api_base)
                 .with_rate_limiter(Arc::clone(&self.rate_limit_until))
+                .with_rate_limit_epoch(epoch)
                 // A detached background refresh would outlive a logout and
                 // write the old account's data into the shared cache.
                 .with_refresh_mode(RefreshMode::Blocking),
@@ -786,13 +793,18 @@ impl SpotifyClient {
         self.refresh_if_needed()?;
         // One snapshot binds the bearer to the grant it is validated against:
         // reading the grant afterwards could describe a later account. The
-        // namespace is read first so a logout between the reads leaves no
-        // token instead of an old bearer with the new namespace.
-        let namespace = self.cache.namespace();
+        // namespace and cooldown epoch are read first so a logout between the
+        // reads leaves no token instead of an old bearer with new session state.
+        let (namespace, epoch) = {
+            let namespace = self.cache.namespace();
+            let epoch = self.lock(&self.rate_limit_until).epoch;
+            (namespace, epoch)
+        };
         let grant_before = self
             .tokens()
             .ok_or_else(|| SpotifyError::Auth("not logged in".into()))?;
-        let api = self.web_api_with_token(&self.api_base, &grant_before.access_token, namespace)?;
+        let api =
+            self.web_api_with_token(&self.api_base, &grant_before.access_token, namespace, epoch)?;
         let profile = api.get_current_user()?;
         // The commit is serialized with logout/account clearing: the checks
         // and the write below cannot be split by a sign-out in between.
