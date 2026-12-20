@@ -41,6 +41,8 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub album_id: String,
+    /// Spotify id of the first artist, so a track row can open the artist page.
+    pub artist_id: String,
     pub duration_ms: u32,
     pub artwork_url: Option<String>,
     pub liked: bool,
@@ -175,6 +177,8 @@ impl TlvPayload for Track {
         w.field_bool(10, self.liked);
         w.field_bool(11, self.explicit);
         w.field_varint(12, u64::from(self.track_number));
+        // Field 13 is late: older payloads simply omit it and decode to "".
+        w.field_str(13, &self.artist_id);
     }
 
     fn read_payload(r: &mut TlvReader<'_>) -> Result<Self, StoreError> {
@@ -193,6 +197,7 @@ impl TlvPayload for Track {
                 10 => out.liked = payload_bool(payload)?,
                 11 => out.explicit = payload_bool(payload)?,
                 12 => out.track_number = payload_u16(payload)?,
+                13 => out.artist_id = payload_str(payload)?,
                 _ => {} // unknown fields are skipped for forward compatibility
             }
         }
@@ -502,6 +507,7 @@ mod tests {
             artist: format!("Artist {}", index % 7),
             album: format!("Album {}", index % 3),
             album_id: format!("album-{}", index % 3),
+            artist_id: format!("artist-{}", index % 7),
             duration_ms: 60_000 + index * 1_337,
             artwork_url: Some(format!("https://cdn.example/art/{index}.jpg")),
             liked: index.is_multiple_of(5),
@@ -529,6 +535,7 @@ mod tests {
             artist: "Artísta".to_string(),
             album: String::new(),
             album_id: String::new(),
+            artist_id: "artist-ä-1".to_string(),
             duration_ms: u32::MAX,
             artwork_url: None,
             liked: true,
@@ -608,6 +615,32 @@ mod tests {
         let track = sample_track(3);
         let bytes = tlv::encode_message(LegacyTrack::TYPE_TAG, &LegacyTrack(track.clone()));
         assert_eq!(<Track as TlvCodec>::from_bytes(&bytes).unwrap(), track);
+    }
+
+    #[test]
+    fn legacy_track_without_artist_id_decodes_to_empty() {
+        // A payload from before field 13 existed must stay readable.
+        struct OldTrack;
+
+        impl TlvPayload for OldTrack {
+            const TYPE_TAG: u8 = <Track as TlvPayload>::TYPE_TAG;
+
+            fn write_payload(&self, w: &mut TlvWriter) {
+                w.field_str(1, "t1");
+                w.field_str(3, "Old Title");
+                w.field_str(6, "album-1");
+            }
+
+            fn read_payload(_: &mut TlvReader<'_>) -> Result<Self, StoreError> {
+                unreachable!("only used for encoding in this test")
+            }
+        }
+
+        let bytes = tlv::encode_message(OldTrack::TYPE_TAG, &OldTrack);
+        let track = <Track as TlvCodec>::from_bytes(&bytes).expect("old payload decodes");
+        assert_eq!(track.id, "t1");
+        assert_eq!(track.album_id, "album-1");
+        assert_eq!(track.artist_id, "");
     }
 
     #[test]

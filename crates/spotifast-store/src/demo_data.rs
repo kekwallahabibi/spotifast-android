@@ -158,6 +158,13 @@ fn generated_track(rng: &mut Rng, index: usize) -> Track {
         artist: artist.to_string(),
         album: album.to_string(),
         album_id: format!("alb{:04}", index % ALBUMS.len()),
+        artist_id: format!(
+            "demo-artist-{:02}",
+            ARTISTS
+                .iter()
+                .position(|candidate| *candidate == artist)
+                .unwrap_or(0)
+        ),
         duration_ms: 48_000 + rng.below(240_000),
         artwork_url: None,
         liked: index.is_multiple_of(3),

@@ -85,9 +85,36 @@ impl TieredCache {
     /// Writes through both tiers. Disk errors are ignored (best-effort cache);
     /// use [`TieredCache::try_insert`] when the caller must observe them.
     pub fn insert(&self, key: String, value: Vec<u8>, ttl_secs: u64) {
-        let key = self.scoped(&key);
+        let namespace = self.namespace();
+        let _ = self.insert_if_namespace(&namespace, key, value, ttl_secs);
+    }
+
+    /// Current namespace prefix. [`TieredCache::clear`] rotates it.
+    pub fn namespace(&self) -> String {
+        self.namespace_guard().clone()
+    }
+
+    /// Writes `key` only while the namespace is still `expected_ns`.
+    ///
+    /// A network response captures the namespace before its request and
+    /// writes through this afterwards: when a logout or account switch
+    /// rotated the namespace in between, the write is dropped and `false` is
+    /// returned instead of storing account A's data under account B (R-AUTH-7).
+    pub fn insert_if_namespace(
+        &self,
+        expected_ns: &str,
+        key: String,
+        value: Vec<u8>,
+        ttl_secs: u64,
+    ) -> bool {
+        let namespace = self.namespace_guard();
+        if namespace.as_str() != expected_ns {
+            return false;
+        }
+        let key = format!("{namespace}:{key}");
         let _ = self.l2.put(&key, &value);
         self.l1.insert(key, value, ttl_secs);
+        true
     }
 
     /// Like [`TieredCache::insert`] but propagates L2 write errors.
@@ -130,7 +157,7 @@ impl TieredCache {
     pub fn clear(&self) {
         self.l1.clear();
         self.l2.clear();
-        let mut namespace = self.namespace();
+        let mut namespace = self.namespace_guard();
         *namespace = fresh_namespace();
         persist_namespace(self.l2.dir(), namespace.as_str());
     }
@@ -139,7 +166,7 @@ impl TieredCache {
     /// retired it (for example a logout in a second activity).
     pub fn refresh_namespace(&self) {
         let persisted = load_namespace(self.l2.dir());
-        let mut namespace = self.namespace();
+        let mut namespace = self.namespace_guard();
         if *namespace != persisted {
             *namespace = persisted;
             self.l1.clear();
@@ -149,12 +176,22 @@ impl TieredCache {
         }
     }
 
-    /// Key with the current namespace prefix.
-    fn scoped(&self, key: &str) -> String {
-        format!("{}:{key}", *self.namespace())
+    /// Removes every entry whose (unscoped) key starts with `prefix`.
+    ///
+    /// Both tiers are purged under the current namespace, so a later read of
+    /// any matching key misses and refetches instead of serving stale data.
+    pub fn invalidate_prefix(&self, prefix: &str) {
+        let scoped = format!("{}:{prefix}", *self.namespace_guard());
+        self.l1.invalidate_prefix(&scoped);
+        self.l2.invalidate_prefix(&scoped);
     }
 
-    fn namespace(&self) -> MutexGuard<'_, String> {
+    /// Key with the current namespace prefix.
+    fn scoped(&self, key: &str) -> String {
+        format!("{}:{key}", *self.namespace_guard())
+    }
+
+    fn namespace_guard(&self) -> MutexGuard<'_, String> {
         self.namespace
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -321,6 +358,71 @@ mod tests {
             .try_insert("ok".to_string(), vec![7], 60)
             .expect("healthy cache dir");
         assert_eq!(cache.get("ok"), Some(vec![7]));
+    }
+
+    #[test]
+    fn invalidate_prefix_removes_matching_entries_from_both_tiers() {
+        let dir = TempDir::new("invalidate");
+        let cache = tiered(&dir);
+        cache.insert("webapi:fresh:/me/tracks?limit=10".to_string(), vec![1], 60);
+        cache.insert("webapi:stale:/me/tracks?limit=10".to_string(), vec![2], 60);
+        cache.insert(
+            "webapi:fresh:/me/playlists?limit=10".to_string(),
+            vec![3],
+            60,
+        );
+
+        cache.invalidate_prefix("webapi:fresh:/me/tracks");
+
+        assert_eq!(cache.get("webapi:fresh:/me/tracks?limit=10"), None);
+        assert_eq!(cache.get("webapi:stale:/me/tracks?limit=10"), Some(vec![2]));
+        assert_eq!(
+            cache.get("webapi:fresh:/me/playlists?limit=10"),
+            Some(vec![3])
+        );
+        // The disk tier no longer holds the invalidated key either.
+        assert_eq!(
+            cache
+                .l2()
+                .get(&cache.scoped("webapi:fresh:/me/tracks?limit=10")),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_from_a_retired_namespace_is_dropped() {
+        let dir = TempDir::new("ns-pinned");
+        let cache = tiered(&dir);
+        let old_namespace = cache.namespace();
+        cache.clear();
+        assert_ne!(cache.namespace(), old_namespace);
+
+        // An in-flight response that started before the rotation must not
+        // land in the new account's cache.
+        assert!(!cache.insert_if_namespace(
+            &old_namespace,
+            "webapi:fresh:/me/tracks?limit=10".to_string(),
+            vec![1, 2, 3],
+            60,
+        ));
+        assert_eq!(cache.get("webapi:fresh:/me/tracks?limit=10"), None);
+        assert_eq!(
+            cache
+                .l2()
+                .get(&format!("{old_namespace}:webapi:fresh:/me/tracks?limit=10")),
+            None,
+            "the retired write must not reach L2 at all"
+        );
+
+        // A write pinned to the current namespace still lands.
+        let current = cache.namespace();
+        assert!(cache.insert_if_namespace(
+            &current,
+            "webapi:fresh:/me/tracks?limit=10".to_string(),
+            vec![9],
+            60,
+        ));
+        assert_eq!(cache.get("webapi:fresh:/me/tracks?limit=10"), Some(vec![9]));
     }
 
     #[test]

@@ -269,6 +269,31 @@ impl L2DiskCache {
         }
     }
 
+    /// Removes every cached file whose key starts with `prefix`.
+    ///
+    /// Keys are hashed into file names, so the prefix match reads the stored
+    /// keys back; invalidation is rare and the index is small.
+    pub fn invalidate_prefix(&self, prefix: &str) {
+        let mut state = self.lock();
+        let victims: Vec<PathBuf> = state
+            .entries
+            .keys()
+            .filter(|path| {
+                fs::read(path)
+                    .ok()
+                    .and_then(|bytes| entry_key(&bytes).map(str::to_string))
+                    .is_some_and(|key| key.starts_with(prefix))
+            })
+            .cloned()
+            .collect();
+        for path in victims {
+            if let Some(meta) = state.entries.remove(&path) {
+                state.used_bytes = state.used_bytes.saturating_sub(meta.size);
+            }
+            let _ = fs::remove_file(&path);
+        }
+    }
+
     /// Removes every cached file and resets counters.
     pub fn clear(&self) {
         let mut state = self.lock();
@@ -353,6 +378,19 @@ fn encode_entry(key: &str, data: &[u8]) -> Result<Vec<u8>, StoreError> {
     let crc = spotifast_crypto::crc32::crc32_ieee(&out[4..]);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
+}
+
+/// Reads back the key stored in an entry file, without verifying its payload.
+fn entry_key(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() < HEADER_FIXED || bytes[..4] != MAGIC || bytes[4] != VERSION {
+        return None;
+    }
+    let key_len = usize::from(u16::from_le_bytes([bytes[5], bytes[6]]));
+    let key_end = 7 + key_len;
+    if bytes.len() < key_end + 4 + 4 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[7..key_end]).ok()
 }
 
 fn decode_entry(expected_key: &str, bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
