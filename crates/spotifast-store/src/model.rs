@@ -177,7 +177,6 @@ pub struct HomeFeed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub client_id: String,
-    pub demo_mode: bool,
     pub show_perf_hud: bool,
     pub disk_cache_mb: u32,
 }
@@ -186,7 +185,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             client_id: String::new(),
-            demo_mode: true,
             show_perf_hud: false,
             disk_cache_mb: 256,
         }
@@ -440,7 +438,8 @@ impl TlvPayload for AppSettings {
 
     fn write_payload(&self, w: &mut TlvWriter) {
         w.field_str(1, &self.client_id);
-        w.field_bool(3, self.demo_mode);
+        // Field 3 is retired (a legacy boolean). Keep it unassigned: old
+        // settings files still carry it and the decoder skips unknown tags.
         w.field_bool(4, self.show_perf_hud);
         w.field_varint(5, u64::from(self.disk_cache_mb));
     }
@@ -451,7 +450,6 @@ impl TlvPayload for AppSettings {
             let (tag, payload) = r.field_payload()?;
             match tag {
                 1 => out.client_id = payload_str(payload)?,
-                3 => out.demo_mode = payload_bool(payload)?,
                 4 => out.show_perf_hud = payload_bool(payload)?,
                 5 => out.disk_cache_mb = payload_u32(payload)?,
                 _ => {}
@@ -555,7 +553,7 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo_data::{build_demo_home, build_demo_playlists, build_stress_liked_tracks};
+    use crate::bench_fixtures::build_stress_liked_tracks;
 
     fn sample_track(index: u32) -> Track {
         Track {
@@ -571,6 +569,38 @@ mod tests {
             liked: index.is_multiple_of(5),
             explicit: index.is_multiple_of(11),
             track_number: (index % 20) as u16,
+        }
+    }
+
+    fn sample_playlist(index: u32) -> Playlist {
+        let tracks: Vec<Track> = (0..3).map(sample_track).collect();
+        Playlist {
+            id: format!("playlist-{index}"),
+            name: format!("Playlist {index}"),
+            description: format!("Description {index}"),
+            owner: "Spotifast".to_string(),
+            track_count: tracks.len() as u32,
+            artwork_url: Some(format!("https://cdn.example/playlist/{index}.jpg")),
+            accent_color: 0xFF00_0000 | index.wrapping_mul(0x0011_2233),
+            tracks,
+        }
+    }
+
+    fn sample_home_feed() -> HomeFeed {
+        HomeFeed {
+            greeting: "Good evening".to_string(),
+            quick_picks: vec![sample_playlist(0), sample_playlist(1)],
+            recently_played: (0..4).map(sample_track).collect(),
+            new_releases: vec![Album {
+                id: "album-0".to_string(),
+                name: "Album 0".to_string(),
+                artist: "Artist 0".to_string(),
+                year: 2024,
+                artwork_url: Some("https://cdn.example/album/0.jpg".to_string()),
+                accent_color: 0xFF30_6090,
+                tracks: (0..5).map(sample_track).collect(),
+            }],
+            made_for_you: vec![sample_playlist(2)],
         }
     }
 
@@ -646,7 +676,7 @@ mod tests {
 
     #[test]
     fn playlist_roundtrip_including_nested_tracks() {
-        let mut playlist = build_demo_playlists().remove(0);
+        let mut playlist = sample_playlist(0);
         playlist.tracks = (0..25).map(sample_track).collect();
         playlist.track_count = playlist.tracks.len() as u32;
 
@@ -656,7 +686,7 @@ mod tests {
 
     #[test]
     fn home_feed_roundtrip() {
-        let feed = build_demo_home();
+        let feed = sample_home_feed();
         let decoded = HomeFeed::from_bytes(&feed.to_bytes()).expect("valid home feed bytes");
         assert_eq!(decoded, feed);
     }
@@ -665,12 +695,27 @@ mod tests {
     fn app_settings_roundtrip() {
         let settings = AppSettings {
             client_id: "client-ä-123".to_string(),
-            demo_mode: false,
             show_perf_hud: true,
             disk_cache_mb: 4096,
         };
-        let decoded = AppSettings::from_bytes(&settings.to_bytes()).expect("valid settings");
+        let bytes = settings.to_bytes();
+        let decoded = AppSettings::from_bytes(&bytes).expect("valid settings");
         assert_eq!(decoded, settings);
+
+        // Tag-walk the encoded payload: only tags 1, 4 and 5 are emitted, the
+        // retired field 3 stays unassigned.
+        let mut outer = TlvReader::new(&bytes);
+        outer.read_u8().unwrap(); // format version
+        outer.read_u8().unwrap(); // message type tag
+        let payload = outer.read_bytes().unwrap();
+        outer.finish().unwrap();
+        let mut tags = Vec::new();
+        let mut fields = TlvReader::new(payload);
+        while !fields.is_empty() {
+            tags.push(fields.field_payload().unwrap().0);
+        }
+        fields.finish().unwrap();
+        assert_eq!(tags, [1, 4, 5]);
     }
 
     #[test]
@@ -761,9 +806,37 @@ mod tests {
 
         let settings = AppSettings {
             client_id: "legacy".to_string(),
-            demo_mode: false,
             show_perf_hud: true,
             disk_cache_mb: 64,
+        };
+        let bytes =
+            tlv::encode_message(LegacySettings::TYPE_TAG, &LegacySettings(settings.clone()));
+        assert_eq!(AppSettings::from_bytes(&bytes).unwrap(), settings);
+    }
+
+    #[test]
+    fn legacy_boolean_field_3_is_skipped() {
+        // Old encoders wrote AppSettings field 3 (a retired boolean); it must be
+        // ignored so existing settings files stay readable.
+        struct LegacySettings(AppSettings);
+
+        impl TlvPayload for LegacySettings {
+            const TYPE_TAG: u8 = <AppSettings as TlvPayload>::TYPE_TAG;
+
+            fn write_payload(&self, w: &mut TlvWriter) {
+                self.0.write_payload(w);
+                w.field_bool(3, true);
+            }
+
+            fn read_payload(_: &mut TlvReader<'_>) -> Result<Self, StoreError> {
+                unreachable!("only used for encoding in this test")
+            }
+        }
+
+        let settings = AppSettings {
+            client_id: "legacy".to_string(),
+            show_perf_hud: false,
+            disk_cache_mb: 128,
         };
         let bytes =
             tlv::encode_message(LegacySettings::TYPE_TAG, &LegacySettings(settings.clone()));
@@ -787,7 +860,7 @@ mod tests {
 
     #[test]
     fn rejects_truncated_messages_at_every_cut() {
-        let feed = build_demo_home();
+        let feed = sample_home_feed();
         let bytes = feed.to_bytes();
         for cut in 0..bytes.len() {
             assert!(
@@ -861,7 +934,7 @@ mod tests {
 
     #[test]
     fn home_feed_decoding_is_cold_start_fast() {
-        let feed = build_demo_home();
+        let feed = sample_home_feed();
         let bytes = feed.to_bytes();
 
         // Warm up once so allocator/page-fault noise is not attributed to us.

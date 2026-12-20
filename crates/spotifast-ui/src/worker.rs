@@ -959,11 +959,7 @@ mod tests {
         });
 
         let dir = TestDir::new("shutdown");
-        let settings = AppSettings {
-            demo_mode: false,
-            ..AppSettings::default()
-        };
-        let client = SpotifyClient::new(dir.path(), settings).with_endpoints(
+        let client = SpotifyClient::new(dir.path(), AppSettings::default()).with_endpoints(
             format!("http://{address}/api/token"),
             format!("http://{address}/v1"),
         );

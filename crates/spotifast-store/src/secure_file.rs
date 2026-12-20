@@ -304,7 +304,6 @@ mod tests {
 
         let settings = AppSettings {
             client_id: "client-123".into(),
-            demo_mode: false,
             show_perf_hud: true,
             disk_cache_mb: 512,
         };

@@ -1,9 +1,13 @@
 //! `cargo xtask screenshots`: render real UI screenshots to PNG via the
 //! software renderer (`spotifast_ui::sw_render::SoftwareRenderer`) and our
 //! own PNG encoder (`spotifast_codec::image::encode_png`).
+//!
+//! The app boots logged out, so the shots show the honest empty states plus
+//! one non-zero-inset frame proving the system-bar/cutout layout.
 
 use spotifast_codec::image::encode_png;
-use spotifast_ui::app::{InputEvent, Screen, SpotifastApp};
+use spotifast_ui::app::{Insets, Screen, SpotifastApp};
+use spotifast_ui::draw_list::{DrawKind, DrawList};
 use spotifast_ui::sw_render::SoftwareRenderer;
 use std::fs;
 use std::time::Instant;
@@ -11,6 +15,34 @@ use std::time::Instant;
 const WIDTH: u32 = 540;
 const HEIGHT: u32 = 1200;
 const DPI_SCALE: f32 = 1.35;
+
+/// Glyph quads (all text, including the header title and tab labels) must stay
+/// inside the content area left over after the system-bar/cutout insets.
+fn assert_text_within_content(draw_list: &DrawList, insets: Insets) -> Result<(), String> {
+    let (min_x, max_x) = (insets.left, WIDTH as f32 - insets.right);
+    let (min_y, max_y) = (insets.top, HEIGHT as f32 - insets.bottom);
+    for cmd in &draw_list.cmds {
+        if cmd.kind != DrawKind::GlyphRect.as_u32() {
+            continue;
+        }
+        let (x1, y1) = (cmd.x + cmd.w, cmd.y + cmd.h);
+        if cmd.x < min_x - 0.5 || x1 > max_x + 0.5 || cmd.y < min_y - 0.5 || y1 > max_y + 0.5 {
+            return Err(format!(
+                "glyph rect ({}, {})..({x1}, {y1}) escapes content area \
+                 ({min_x}, {min_y})..({max_x}, {max_y})",
+                cmd.x, cmd.y
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Case {
+    filename: &'static str,
+    screen: Screen,
+    label: &'static str,
+    insets: Insets,
+}
 
 pub fn run() -> Result<(), String> {
     let out_dir = crate::repo_root().join("target").join("screenshots");
@@ -28,46 +60,57 @@ pub fn run() -> Result<(), String> {
 
     let mut renderer = SoftwareRenderer::new(WIDTH, HEIGHT);
 
-    let cases: [(&str, Screen, &str); 5] = [
-        ("01-home.png", Screen::Home, "Home feed"),
-        (
-            "02-library-10k.png",
-            Screen::Library,
-            "10,000-track virtualized library",
-        ),
-        ("03-search.png", Screen::Search, "Search & instant filter"),
-        ("04-now-playing.png", Screen::NowPlaying, "Now Playing view"),
-        ("05-settings.png", Screen::Settings, "Settings & Perf HUD"),
+    let cases = [
+        Case {
+            filename: "01-home.png",
+            screen: Screen::Home,
+            label: "Home (logged out, empty state)",
+            insets: Insets::default(),
+        },
+        Case {
+            filename: "02-library.png",
+            screen: Screen::Library,
+            label: "Library (logged out, empty state)",
+            insets: Insets::default(),
+        },
+        Case {
+            filename: "03-search.png",
+            screen: Screen::Search,
+            label: "Search (logged out, empty state)",
+            insets: Insets::default(),
+        },
+        Case {
+            filename: "04-now-playing.png",
+            screen: Screen::NowPlaying,
+            label: "Now Playing (nothing playing)",
+            insets: Insets::default(),
+        },
+        Case {
+            filename: "05-settings.png",
+            screen: Screen::Settings,
+            label: "Settings & Perf HUD",
+            insets: Insets::default(),
+        },
+        Case {
+            filename: "06-home-insets.png",
+            screen: Screen::Home,
+            label: "Home with status/gesture/cutout insets",
+            insets: Insets {
+                left: 16.0,
+                top: 24.0,
+                right: 16.0,
+                bottom: 32.0,
+            },
+        },
     ];
-
-    // Seed search text before capturing so the Search shot shows live filtering.
-    // Start a demo track so mini-player and Now Playing look lively.
-    app.set_screen(Screen::Library);
-    let _ = app.tick_and_build_frame(1.0 / 60.0);
-    // Tap the first visible row in the library to activate playback.
-    let _ = app.handle_input(InputEvent::PointerDown {
-        x: 200.0,
-        y: 300.0,
-        time_ms: 10,
-    });
-    let _ = app.handle_input(InputEvent::PointerUp {
-        x: 200.0,
-        y: 300.0,
-        time_ms: 40,
-    });
-    let _ = app.tick_and_build_frame(0.15);
 
     println!(
         "SpotifastApp cold start: {cold_ms:.2} ms (rendering {WIDTH}x{HEIGHT} @ {DPI_SCALE}x)"
     );
 
-    for (filename, screen, label) in cases {
-        app.set_screen(screen.clone());
-        if matches!(&screen, Screen::Search) {
-            for ch in ['n', 'i', 'g', 'h', 't'] {
-                let _ = app.handle_input(InputEvent::TextInput(ch));
-            }
-        }
+    for case in cases {
+        app.set_insets(case.insets);
+        app.set_screen(case.screen);
         let build_start = Instant::now();
         let (draw_list, _) = app.tick_and_build_frame(1.0 / 60.0);
         let build_us = build_start.elapsed().as_secs_f64() * 1_000_000.0;
@@ -77,19 +120,24 @@ pub fn run() -> Result<(), String> {
         }
         // Rebuild borrow cleanly after uploading any newly created textures.
         let (draw_list, _) = app.tick_and_build_frame(0.0);
+        assert_text_within_content(draw_list, case.insets)
+            .map_err(|e| format!("{}: {e}", case.filename))?;
         let render_start = Instant::now();
         let img = renderer.render(draw_list);
         let render_ms = render_start.elapsed().as_secs_f64() * 1_000.0;
         let png = encode_png(&img);
-        let path = out_dir.join(filename);
+        let path = out_dir.join(case.filename);
         fs::write(&path, &png).map_err(|e| format!("write {}: {e}", path.display()))?;
         println!(
-            "  {filename:<20} {label:<34} {cmd_count:>4} cmds | build {build_us:>6.1} us | sw-render {render_ms:>5.1} ms | {} B",
+            "  {:<20} {:<34} {cmd_count:>4} cmds | build {build_us:>6.1} us | sw-render {render_ms:>5.1} ms | {} B",
+            case.filename,
+            case.label,
             png.len()
         );
     }
+    app.set_insets(Insets::default());
 
     let _ = fs::remove_dir_all(&cache_dir);
-    println!("Wrote 5 PNG screenshots to {}", out_dir.display());
+    println!("Wrote 6 PNG screenshots to {}", out_dir.display());
     Ok(())
 }

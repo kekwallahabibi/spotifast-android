@@ -14,8 +14,6 @@ mod verify;
 mod zip_writer;
 
 // `xtask` links every workspace crate so developer tasks can reach them.
-// The stubs are referenced here until their real APIs are wired in (see the
-// TODO hooks in `bench` and the `screenshots` placeholder).
 use spotifast_net as _;
 use spotifast_spotify as _;
 use spotifast_ui as _;
@@ -41,7 +39,7 @@ commands:
   verify                     fmt, clippy, tests, purity audits, Android cross-check
   build-apk [--arm64-only]    build, align and sign the debug APK
   bench                      benchmark the foundation crates
-  screenshots                render UI screenshots (placeholder until spotifast-ui lands)"
+  screenshots                render UI screenshots to target/screenshots"
 }
 
 fn main() -> ExitCode {

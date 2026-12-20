@@ -8,7 +8,7 @@
 //!   outlines into one anti-aliased glyph atlas.
 //! * [`ttf`] - pure-Rust TrueType outline parser and scanline rasterizer.
 //! * [`app`] - screen state, input handling, kinetic scrolling, audio playback
-//!   and the virtualized 10,000-track library.
+//!   and the virtualized library lists.
 //! * [`sw_render`] - CPU rasterizer used for headless verification and PNG
 //!   screenshots on Linux (the Android backend consumes the same draw list
 //!   through GLES 3.0).

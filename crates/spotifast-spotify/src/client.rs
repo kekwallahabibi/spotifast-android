@@ -1,8 +1,8 @@
 //! Unified Spotify facade used by the UI.
 //!
 //! It owns the HTTP client, the tiered cache, optional OAuth tokens and an
-//! optional Access Point session, and falls back to bundled demo content so
-//! the app is fully usable offline.
+//! optional Access Point session. Cached responses keep the app usable
+//! offline; nothing is synthesized when the cache has no entry.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,7 @@ const LOGOUT_MARKER: &str = "logout_pending.marker";
 pub struct SpotifyClient {
     /// Two-tier cache shared by the Web API, CDN and offline content.
     pub cache: Arc<TieredCache>,
-    /// User settings (client id, demo mode, ...) behind a short lock.
+    /// User settings (client id, perf HUD, disk cache size) behind a short lock.
     settings: Mutex<AppSettings>,
     data_dir: PathBuf,
     http: HttpClient,
@@ -129,11 +129,6 @@ impl SpotifyClient {
     /// Applies `update` to the settings under one short critical section.
     pub fn update_settings(&self, update: impl FnOnce(&mut AppSettings)) {
         update(&mut self.lock(&self.settings));
-    }
-
-    /// Whether the synthetic demo content is active.
-    pub fn demo_mode(&self) -> bool {
-        self.lock(&self.settings).demo_mode
     }
 
     /// Configured Spotify client id (public PKCE config, not a secret).
@@ -1209,13 +1204,13 @@ mod tests {
         let client = SpotifyClient::new(dir.path().to_path_buf(), settings);
         assert!(!client.is_logged_in());
         assert_eq!(client.client_id(), "my-client-id");
-        assert!(client.demo_mode());
+        assert!(!client.show_perf_hud());
         let _cache: &Arc<TieredCache> = &client.cache;
 
         // Settings are interior-mutable so an `Arc<SpotifyClient>` can be
         // shared with the data worker.
-        client.update_settings(|settings| settings.demo_mode = false);
-        assert!(!client.demo_mode());
+        client.update_settings(|settings| settings.show_perf_hud = true);
+        assert!(client.show_perf_hud());
         assert_eq!(client.settings().client_id, "my-client-id");
         let hit_pct = client.cache_hit_pct();
         assert!((0.0..=100.0).contains(&hit_pct));
