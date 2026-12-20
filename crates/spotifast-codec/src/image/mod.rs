@@ -63,6 +63,68 @@ pub fn decode_auto(data: &[u8]) -> Result<RgbaImage, CodecError> {
     }
 }
 
+/// Reads a JPEG or PNG's pixel dimensions from its header without decoding.
+///
+/// Returns `None` for unrecognized or truncated data. A caller that only needs
+/// a small thumbnail uses this to reject a decompression bomb before the full
+/// pixel buffer is allocated.
+pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(&png::SIGNATURE) {
+        // Walk the chunks instead of assuming IHDR's offset: `decode_png`
+        // accepts the same leniency, so a file it can decode is always sized.
+        let mut pos = 8usize;
+        while pos + 8 <= data.len() {
+            let len = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            let kind = data.get(pos + 4..pos + 8)?;
+            if kind == b"IHDR" {
+                let body = data.get(pos + 8..pos + 8 + len)?;
+                let width = u32::from_be_bytes(body.get(..4)?.try_into().ok()?);
+                let height = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+                return Some((width, height));
+            }
+            pos = pos.checked_add(12 + len)?;
+        }
+        return None;
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let mut pos = 2usize;
+        while pos + 2 <= data.len() {
+            if data[pos] != 0xFF {
+                return None;
+            }
+            // 0xFF fill bytes may precede a marker.
+            let mut marker_pos = pos + 1;
+            while data.get(marker_pos) == Some(&0xFF) {
+                marker_pos += 1;
+            }
+            let marker = *data.get(marker_pos)?;
+            // Standalone markers carry no length field.
+            if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+                pos = marker_pos + 1;
+                continue;
+            }
+            let len_at = marker_pos + 1;
+            let len = usize::from(u16::from_be_bytes([
+                *data.get(len_at)?,
+                *data.get(len_at + 1)?,
+            ]));
+            if len < 2 {
+                return None;
+            }
+            // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC) carry the
+            // frame size: precision, height, width, ...
+            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let segment = data.get(len_at + 2..len_at + len)?;
+                let height = u32::from(u16::from_be_bytes([*segment.get(1)?, *segment.get(2)?]));
+                let width = u32::from(u16::from_be_bytes([*segment.get(3)?, *segment.get(4)?]));
+                return Some((width, height));
+            }
+            pos = len_at + len;
+        }
+    }
+    None
+}
+
 /// Resizes an image to `new_w` x `new_h` using bilinear interpolation.
 pub fn resize_bilinear(img: &RgbaImage, new_w: u32, new_h: u32) -> RgbaImage {
     if new_w == 0 || new_h == 0 {
@@ -171,6 +233,43 @@ mod tests {
         let out = resize_bilinear(&empty, 3, 3);
         assert_eq!((out.width, out.height), (3, 3));
         assert!(out.pixels.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dimensions_are_read_from_headers_without_decoding() {
+        let png = encode_png(&gradient_image(7, 3));
+        assert_eq!(image_dimensions(&png), Some((7, 3)));
+        // Truncated headers and unknown formats have no dimensions.
+        assert_eq!(image_dimensions(&png[..20]), None);
+        assert_eq!(image_dimensions(b"not an image"), None);
+
+        let jpeg: &[u8] = include_bytes!("../../tests/fixtures/jpeg_420.jpg");
+        let (width, height) = image_dimensions(jpeg).expect("JPEG frame header");
+        assert!(width > 0 && height > 0);
+        let decoded = decode_auto(jpeg).unwrap();
+        assert_eq!((width, height), (decoded.width, decoded.height));
+    }
+
+    #[test]
+    fn dimensions_tolerate_jpeg_fill_bytes_and_png_ancillary_chunks() {
+        let jpeg: &[u8] = include_bytes!("../../tests/fixtures/jpeg_420.jpg");
+        let expected = image_dimensions(jpeg).expect("JPEG frame header");
+        // 0xFF fill bytes are legal before a marker.
+        let mut filled = vec![jpeg[0], jpeg[1], 0xFF];
+        filled.extend_from_slice(&jpeg[2..]);
+        assert_eq!(image_dimensions(&filled), Some(expected));
+
+        // An ancillary chunk before IHDR must not hide the size.
+        let png = encode_png(&gradient_image(5, 2));
+        let body = b"key\0value";
+        let mut with_text = png[..8].to_vec();
+        with_text.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        with_text.extend_from_slice(b"tEXt");
+        with_text.extend_from_slice(body);
+        let crc = spotifast_crypto::crc32::crc32_ieee(&with_text[12..]);
+        with_text.extend_from_slice(&crc.to_be_bytes());
+        with_text.extend_from_slice(&png[8..]);
+        assert_eq!(image_dimensions(&with_text), Some((5, 2)));
     }
 
     #[test]

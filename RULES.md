@@ -19,6 +19,8 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 - **R-AUTH-11 No detached work outlives the session.** Web API refreshes run blocking on the caller's path; a spawned thread holding an old token and the shared cache is forbidden.
 - **R-AUTH-12 Disk is the shared truth between instances.** Every instance re-reads the persisted grant (and cache namespace) on resume; a retired sign-out marker is superseded only by a newer grant.
 - **R-AUTH-13 A newer in-memory grant survives reconciliation.** When persisting a login or refresh result fails, the in-memory grant is marked unpersisted and reconciliation must not replace it with the older disk grant.
+- **R-AUTH-14 A bearer and its validation grant are one snapshot.** Bind the API client, its cache namespace and the grant compared after the response to the same token snapshot. Never re-read the current grant after the request and compare it to itself.
+- **R-AUTH-15 A completed sign-out is never reversed.** Token-refresh and profile-recovery commits take the same session lock as logout's account clear; a commit that finds the grant gone (memory or disk) discards its result instead of saving or installing it.
 - **R-SEC-1 One-shot secrets never survive a failed claim.** If a claimed credential cannot be deleted, wipe its contents and report the exact path. Never rename it back (that can clobber a newer credential) and never leave the secret at an untracked temp location.
 - **R-SEC-2 Secrets are written atomically and privately.** `create_new(true)` temp file, mode `0o600` enforced after creation, `fsync` the file, rename, then `fsync` the directory so the rename itself is durable. A post-rename durability failure is reported but never hides the committed grant: callers keep the new state in memory.
 - **R-SEC-3 Redact secrets in `Debug`.** Every type carrying a token, verifier or code implements `Debug` by hand with `[REDACTED]`.
@@ -28,6 +30,12 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 ## Storage
 
 - **R-STORE-1 Distinguish "absent/corrupt" from "I/O failed".** A missing or undecodable file may fall back to defaults; a permission or disk error must be surfaced, never silently treated as empty.
+- **R-STORE-2 Invalidate without holding the hot lock across file I/O.** Prefix invalidation scans the shared directory (another instance's files included) and reads only entry headers outside the state mutex; a failed unlink truncates the entry so it can never be served.
+
+## Networking
+
+- **R-NET-1 A body cap applies to decoded output too.** Enforce the per-request limit while decompressing (and in any other expansion step), not only on the wire bytes; a small compressed bomb must not allocate past it.
+- **R-NET-2 Never replay a non-idempotent request.** Retry a failed pooled connection only for idempotent methods: a POST may already have been processed by the server.
 
 ## UI
 
@@ -37,6 +45,8 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 - **R-UI-4 No blocking network I/O on the event loop** once a worker exists, and never load content the current screen does not display. Until a worker exists, any blocking call on the UI thread must be named and justified in the PR.
 - **R-UI-5 Account state is never contradictory or stuck.** A pending login resolves to logged-in or an error on resume; a restored token is never paired with an auth-error status; a saved grant with an unverified profile is reported as connected-with-warning, not as a failed login.
 - **R-UI-6 Guard actions, not just redraws.** A mode change must also block already-laid-out tap actions (for example demo playback after demo mode is disabled), not only the next frame's rendering.
+- **R-UI-7 Handle a result's error before filtering its content.** A session-expired error is reported even when the result belongs to a screen or query the user already left, and every reported error marks the frame dirty.
+- **R-UI-8 Restoring a screen reloads its data.** Back navigation goes through the same data request as forward navigation; shared detail slots (album, artist, playlist) must never render another screen's response.
 
 ## Android
 
@@ -50,11 +60,20 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 ## Deferred with reason
 
-Findings that are valid but out of P0 scope, tracked for P1:
+Findings that are valid but out of scope, tracked for a later phase.
 
-- Cross-activity refresh serialization: compare-before-commit plus a pre-save sign-out check narrow the window, but a logout can still complete between the check and the save and recreate the token file; resume reconciliation does not prevent that race. A process-wide lock arrives with the P1 worker (see R-AUTH-9).
-- Profile recovery after a grant-only login: `/me` is fetched only while handling the callback, and a later authenticated call does not retry it. The account stays connected without a profile (warning shown) until the next login; a retry path is P1.
-- Moving OAuth and Web API calls off the event loop: needs the P1 worker thread (see R-UI-4).
+From PR #1 (P0), still open:
+
 - Fsyncing every ancestor directory created by `create_dir_all`: the app data directory exists before any credential is written; the immediate parent sync covers the rename.
 - Failing closed when the cache namespace file cannot be rewritten (read-only cache dir): credential deletion has priority and the in-memory namespace rotates, but if both the namespace write and the L2 unlink fail, the next resume or restart can reload the old namespace and read surviving entries. Requires a doubly failed purge on a read-only cache directory.
 - Binding the Client ID to the pending attempt and the grant: a mismatched ID makes the exchange or refresh fail with `invalid_client` (no wrong-account access), and the shared settings file is the P0 configuration model. A per-attempt ID is P1.
+
+From PR #2 (P1) review rounds:
+
+- Per-request grant binding for mutations: the session generation discards a stale result, but a like/playlist write queued for account A can still run with account B's grant in the narrow window between the worker's generation check and the bearer read. Needs token-bound execution, not just a result filter.
+- Cancelling active HTTP I/O on worker shutdown: `Drop` joins the worker (R-AUTH-11) and one in-flight request can delay teardown up to the HTTP timeout; interrupting it needs a cancellable transport.
+- Saved membership on search/playlist/album/recently-played rows: `/me/tracks/contains` would fill the hearts correctly, at one extra request per list. The current toggle is idempotent (a PUT on an already-saved track is a no-op) and never loses data.
+- Cross-instance cache invalidation: another activity's in-memory L1 keeps a page until its TTL expires; propagating it needs a shared on-disk invalidation generation.
+- Playlist picker for "add to playlist": the row button currently targets the first playlist; the API call itself is real and reported.
+- Proactive scope-upgrade prompt: a grant saved before a scope was added keeps its old scopes (refresh cannot widen them). A 403 now maps to a fixed "sign in again" message instead of prompting at startup.
+- Cross-activity profile commit: every activity builds its own `SpotifyClient` with its own session lock (and activities may even run in separate processes), so the in-process lock cannot serialize them; another activity can still replace the shared disk grant between an instance's ownership check and its profile write. A full fix needs an OS file lock or a grant-tagged profile file that restore validates.

@@ -12,9 +12,9 @@
 //! can never escape the cache directory. Writes go to a unique temporary file
 //! in the same directory which is fsynced and then atomically renamed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -66,6 +66,9 @@ struct EntryMeta {
 #[derive(Default)]
 struct DiskState {
     entries: HashMap<PathBuf, EntryMeta>,
+    /// Entries that could be neither unlinked nor truncated: `get` treats
+    /// them as misses so a failed purge can never serve stale data.
+    blocked: HashSet<PathBuf>,
     used_bytes: u64,
     hits: u64,
     misses: u64,
@@ -186,6 +189,11 @@ impl L2DiskCache {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let path = self.path_for_key(key);
         let mut state = self.lock();
+        if state.blocked.contains(&path) {
+            // An earlier purge failed on this file: never serve it.
+            state.misses += 1;
+            return None;
+        }
         state.clock += 1;
         let stamp = state.clock;
         let bytes = match fs::read(&path) {
@@ -242,6 +250,8 @@ impl L2DiskCache {
         let mut state = self.lock();
         state.clock += 1;
         let stamp = state.clock;
+        // A fresh valid entry replaces any earlier unpurgeable one.
+        state.blocked.remove(&path);
         if let Some(old) = state.entries.insert(
             path,
             EntryMeta {
@@ -266,6 +276,71 @@ impl L2DiskCache {
             used_bytes: state.used_bytes,
             max_bytes: self.max_bytes,
             evictions: state.evictions,
+        }
+    }
+
+    /// Removes every cached file whose key starts with `prefix`.
+    ///
+    /// The directory is scanned (another instance may have written files this
+    /// index does not know) and keys are read from file headers *outside* the
+    /// state lock, so a per-frame `stats()` caller is never blocked behind
+    /// cache-sized I/O. Only the removal itself re-locks.
+    pub fn invalidate_prefix(&self, prefix: &str) {
+        let mut candidates: HashSet<PathBuf> = {
+            let state = self.lock();
+            state.entries.keys().cloned().collect()
+        };
+        if let Ok(read_dir) = fs::read_dir(&self.dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                // Skip a concurrent writer's temporary file: it is not an
+                // entry yet (load_from_disk skips it for the same reason).
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| is_our_file_name(name) && !name.ends_with(TMP_SUFFIX))
+                {
+                    candidates.insert(path);
+                }
+            }
+        }
+        let victims: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|path| match entry_key_of_file(path) {
+                Some(key) => key.starts_with(prefix),
+                // Unreadable header: fail closed and purge it rather than
+                // leaving a possibly stale entry readable.
+                None => true,
+            })
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for path in victims {
+            let purged = match fs::remove_file(&path) {
+                Ok(()) => true,
+                // Already gone (another instance) is success.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                // `get` reads the hashed path directly, so a surviving file
+                // would still be served. A zero-length file fails
+                // `decode_entry` and is treated (and retried) as a miss.
+                Err(_) => fs::write(&path, b"").is_ok(),
+            };
+            if purged {
+                state.blocked.remove(&path);
+            } else {
+                // Unpurgeable, indexed or not: `get` must treat it as a miss.
+                state.blocked.insert(path.clone());
+            }
+            if let Some(meta) = state.entries.remove(&path) {
+                if purged {
+                    state.used_bytes = state.used_bytes.saturating_sub(meta.size);
+                } else {
+                    // Keep it indexed so the accounting stays truthful.
+                    state.entries.insert(path, meta);
+                }
+            }
         }
     }
 
@@ -353,6 +428,20 @@ fn encode_entry(key: &str, data: &[u8]) -> Result<Vec<u8>, StoreError> {
     let crc = spotifast_crypto::crc32::crc32_ieee(&out[4..]);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
+}
+
+/// Reads the key stored in an entry file's header without loading its payload.
+fn entry_key_of_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 7];
+    file.read_exact(&mut header).ok()?;
+    if header[..4] != MAGIC || header[4] != VERSION {
+        return None;
+    }
+    let key_len = usize::from(u16::from_le_bytes([header[5], header[6]]));
+    let mut key = vec![0u8; key_len];
+    file.read_exact(&mut key).ok()?;
+    String::from_utf8(key).ok()
 }
 
 fn decode_entry(expected_key: &str, bytes: &[u8]) -> Result<Vec<u8>, StoreError> {

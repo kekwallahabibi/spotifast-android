@@ -33,13 +33,17 @@ pub const PKCE_FILE: &str = "pkce_pending.bin";
 ///
 /// `streaming` is deliberately absent: it does not grant in-app playback, and
 /// `user-read-email` is absent because the Personal tier withholds the email.
-/// Only P0 endpoints are listed: library modification and remote-control
-/// scopes are added when those features are actually wired.
+/// Playback-state scopes (`user-read/modify-playback-state`) wait for the P2
+/// remote-control work; every scope listed here has a P1 endpoint behind it.
 pub const DEFAULT_SCOPES: &[&str] = &[
     "user-read-private",
     "user-library-read",
+    "user-library-modify",
     "playlist-read-private",
     "playlist-read-collaborative",
+    "playlist-modify-private",
+    "playlist-modify-public",
+    "user-read-recently-played",
 ];
 
 /// 64 characters of the RFC 7636 unreserved set (a uniform 64-symbol subset).
@@ -644,19 +648,35 @@ mod tests {
     }
 
     #[test]
-    fn default_scopes_cover_only_the_p0_endpoints() {
-        // P0 uses /me, /me/tracks, /me/playlists and playlist tracks. Asking
-        // for more (library modify, remote control) would over-permission the
-        // login before those features exist.
+    fn default_scopes_cover_only_the_wired_endpoints() {
+        // Every scope has a P1 endpoint behind it; asking for more (streaming,
+        // playback state) would over-permission the login before it exists.
         assert_eq!(
             DEFAULT_SCOPES,
             &[
                 "user-read-private",
                 "user-library-read",
+                "user-library-modify",
                 "playlist-read-private",
                 "playlist-read-collaborative",
+                "playlist-modify-private",
+                "playlist-modify-public",
+                "user-read-recently-played",
             ]
         );
+        assert_eq!(DEFAULT_SCOPES.len(), 8);
+        for scope in [
+            "streaming",
+            "user-read-email",
+            "user-read-playback-state",
+            "user-modify-playback-state",
+            "user-top-read",
+        ] {
+            assert!(
+                !DEFAULT_SCOPES.contains(&scope),
+                "{scope} must not be requested before its feature exists"
+            );
+        }
         assert_eq!(
             OAuthConfig::new("client").scopes,
             DEFAULT_SCOPES

@@ -62,8 +62,8 @@ pub fn run() -> Result<(), String> {
     );
 
     for (filename, screen, label) in cases {
-        app.set_screen(screen);
-        if matches!(screen, Screen::Search) {
+        app.set_screen(screen.clone());
+        if matches!(&screen, Screen::Search) {
             for ch in ['n', 'i', 'g', 'h', 't'] {
                 let _ = app.handle_input(InputEvent::TextInput(ch));
             }

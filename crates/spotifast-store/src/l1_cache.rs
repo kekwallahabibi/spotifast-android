@@ -254,6 +254,23 @@ impl L1Cache {
         }
     }
 
+    /// Drops every entry whose key starts with `prefix`.
+    ///
+    /// Used to invalidate a whole Web API resource (all pages and TTL
+    /// classes) after a mutation, without knowing the exact keys.
+    pub fn invalidate_prefix(&self, prefix: &str) {
+        let mut inner = self.lock();
+        let victims: Vec<usize> = inner
+            .map
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(_, index)| *index)
+            .collect();
+        for index in victims {
+            inner.remove(index);
+        }
+    }
+
     /// Drops every entry and resets counters.
     pub fn clear(&self) {
         let mut inner = self.lock();

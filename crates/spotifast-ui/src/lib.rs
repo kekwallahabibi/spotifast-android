@@ -20,6 +20,7 @@ pub mod draw_list;
 pub mod font;
 pub mod sw_render;
 pub mod ttf;
+pub(crate) mod worker;
 
 pub use app::{InputEvent, PerfSummary, PlatformAction, Screen, SpotifastApp};
 pub use draw_list::{ClipRect, DrawCmd, DrawKind, DrawList};
