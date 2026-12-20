@@ -825,6 +825,8 @@ mod tests {
             message: "Insufficient client scope".into(),
         });
         assert_eq!(scope.message, "Missing Spotify permission. Sign in again.");
+        // The classification is what pauses remote polling.
+        assert_eq!(scope.kind, WorkErrorKind::MissingScope);
 
         let limited = WorkError::from_remote(&SpotifyError::RateLimited {
             retry_after_secs: Some(30),

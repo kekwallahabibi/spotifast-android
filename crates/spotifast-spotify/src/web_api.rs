@@ -1498,6 +1498,44 @@ mod tests {
     }
 
     #[test]
+    fn active_device_without_an_id_is_still_named_or_dropped_when_empty() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        let server = TestHttpServer::spawn(move |_head| {
+            match counter.fetch_add(1, Ordering::Relaxed)
+        {
+            0 => (
+                200,
+                Vec::new(),
+                br#"{"device":{"name":"Phone","type":"Smartphone","is_active":true},"is_playing":true}"#
+                    .to_vec(),
+            ),
+            _ => (
+                200,
+                Vec::new(),
+                br#"{"device":{"is_active":true},"is_playing":false}"#.to_vec(),
+            ),
+        }
+        });
+        let dir = TempDir::new("webapi-active-device");
+        let api = SpotifyWebApi::new(HttpClient::new(), cache(&dir), "token")
+            .with_base_url(server.url("/v1"));
+
+        // A device without an id can still be named: it is kept with an
+        // empty id so the label matches the live track.
+        let state = api.get_playback_state().unwrap().unwrap();
+        let device = state.device.expect("named device kept");
+        assert_eq!(device.id, "");
+        assert_eq!(device.label(), "Phone");
+
+        // Nothing worth naming: no device at all.
+        let state = api.get_playback_state().unwrap().unwrap();
+        assert!(state.device.is_none());
+    }
+
+    #[test]
     fn playback_body_that_is_not_an_object_is_a_codec_error() {
         let server = TestHttpServer::spawn(move |_head| (200, Vec::new(), br#"[]"#.to_vec()));
         let dir = TempDir::new("webapi-playback-malformed");

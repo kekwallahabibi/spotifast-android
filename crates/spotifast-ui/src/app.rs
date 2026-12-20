@@ -705,9 +705,8 @@ struct RemoteControlState {
     /// The notice this screen put in `live_status`, so a recovered poll can
     /// clear it without touching unrelated feedback.
     owned_notice: Option<String>,
-    /// Controls shown before the latest optimistic change, restored if the
-    /// command is rejected.
-    revert: Option<RemoteControls>,
+    /// Rollback records of optimistic controls, one per pending command.
+    revert: Vec<(RemoteCommand, RemoteControls)>,
 }
 
 /// Displayed control values captured before an optimistic change.
@@ -747,7 +746,7 @@ impl Default for RemoteControlState {
             devices_error: false,
             reload_pending: false,
             owned_notice: None,
-            revert: None,
+            revert: Vec::new(),
         }
     }
 }
@@ -1390,6 +1389,13 @@ impl SpotifastApp {
                     self.session_warning = None;
                     self.profile_warning = false;
                 }
+                // Another activity may have re-authorized with the playback
+                // scopes: a block is only valid while the grant lacks them.
+                if self.playback_scopes_granted() {
+                    if let Some(state) = self.remote_mut() {
+                        state.poll_blocked = false;
+                    }
+                }
                 if self.spotify.is_logged_in() {
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
@@ -1716,16 +1722,14 @@ impl SpotifastApp {
                     // The command landed: the displayed state is reloaded and
                     // the optimistic value is now confirmed.
                     self.live_status = None;
-                    if let Some(state) = self.remote_mut() {
-                        state.revert = None;
-                    }
+                    self.confirm_remote_controls(command);
                     self.refresh_after_remote_command(command);
                     true
                 }
                 Err(err) => {
                     // A rejected command must not leave its optimistic
                     // value on screen until the next poll.
-                    self.reconcile_remote_controls();
+                    self.reconcile_remote_controls(command);
                     self.note_remote_error(&err);
                     self.report_work_error(err);
                     false
@@ -2268,11 +2272,11 @@ impl SpotifastApp {
         }
     }
 
-    /// Remembers the shown controls before an optimistic change.
+    /// Remembers the shown controls before an optimistic change of `command`.
     ///
     /// The earliest record wins: a burst of taps on one control reverts to
     /// the values displayed before the burst, not to an intermediate one.
-    fn remember_remote_controls(&mut self) {
+    fn remember_remote_controls(&mut self, command: RemoteCommand) {
         let current = self.remote().map(|state| RemoteControls {
             shuffle: state.shuffle,
             repeat: state.repeat,
@@ -2281,9 +2285,18 @@ impl SpotifastApp {
             progress_at: state.progress_at,
         });
         if let (Some(current), Some(state)) = (current, self.remote_mut()) {
-            if state.revert.is_none() {
-                state.revert = Some(current);
+            // One record per command kind: a burst of taps shares the values
+            // from before the burst instead of an intermediate optimistic one.
+            if !state.revert.iter().any(|(pending, _)| *pending == command) {
+                state.revert.push((command, current));
             }
+        }
+    }
+
+    /// Retires the rollback record of a command that landed.
+    fn confirm_remote_controls(&mut self, command: RemoteCommand) {
+        if let Some(state) = self.remote_mut() {
+            state.revert.retain(|(pending, _)| *pending != command);
         }
     }
 
@@ -2291,13 +2304,20 @@ impl SpotifastApp {
     ///
     /// Works without a playback snapshot, and restores the seek position
     /// together with its observation time so the interpolation stays honest.
-    fn reconcile_remote_controls(&mut self) {
+    /// Other pending records survive: a playback answer without control
+    /// values must not discard them.
+    fn reconcile_remote_controls(&mut self, command: RemoteCommand) {
         let Some(state) = self.remote_mut() else {
             return;
         };
-        let Some(revert) = state.revert.take() else {
+        let Some(index) = state
+            .revert
+            .iter()
+            .position(|(pending, _)| *pending == command)
+        else {
             return;
         };
+        let (_, revert) = state.revert.remove(index);
         state.shuffle = revert.shuffle;
         state.repeat = revert.repeat;
         state.volume_percent = revert.volume_percent;
@@ -2313,10 +2333,8 @@ impl SpotifastApp {
             };
             state.progress_base_ms = playback.as_ref().map_or(0, |playback| playback.progress_ms);
             state.progress_at = Some(Instant::now());
-            // A successful answer proves the cooldown passed and confirms
-            // every optimistic control.
+            // A successful answer proves the cooldown passed.
             state.rate_limit = None;
-            state.revert = None;
             let recovered = playback.is_some();
             if let Some(playback) = &playback {
                 state.shuffle = playback.shuffle;
@@ -2704,7 +2722,7 @@ impl SpotifastApp {
                         // Optimistic only once the command was actually
                         // queued: the bar follows the finger, the next state
                         // load corrects it. A refused dispatch moves nothing.
-                        self.remember_remote_controls();
+                        self.remember_remote_controls(RemoteCommand::Seek);
                         if self.send_remote_command(WorkKind::RemoteSeek(target)) {
                             if let Some(state) = self.remote_mut() {
                                 state.progress_base_ms = target;
@@ -2772,7 +2790,7 @@ impl SpotifastApp {
                 self.persist_settings();
             }
             TapAction::ToggleShuffle => {
-                self.remember_remote_controls();
+                self.remember_remote_controls(RemoteCommand::SetShuffle);
                 let remote = self.remote_mut().map(|state| {
                     state.shuffle = !state.shuffle;
                     state.shuffle
@@ -2789,7 +2807,7 @@ impl SpotifastApp {
                 }
             }
             TapAction::ToggleRepeat => {
-                self.remember_remote_controls();
+                self.remember_remote_controls(RemoteCommand::SetRepeat);
                 let remote = self.remote_mut().map(|state| {
                     let previous = state.repeat;
                     state.repeat = previous.toggled();
@@ -2809,14 +2827,14 @@ impl SpotifastApp {
                 }
             }
             TapAction::VolumeDown => {
-                self.remember_remote_controls();
+                self.remember_remote_controls(RemoteCommand::SetVolume);
                 let volume = self.remote().map_or(0, |state| {
                     state.volume_percent.saturating_sub(REMOTE_VOLUME_STEP)
                 });
                 self.send_remote_volume(volume);
             }
             TapAction::VolumeUp => {
-                self.remember_remote_controls();
+                self.remember_remote_controls(RemoteCommand::SetVolume);
                 let volume = self.remote().map_or(100, |state| {
                     state
                         .volume_percent
