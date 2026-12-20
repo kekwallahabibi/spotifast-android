@@ -747,7 +747,6 @@ pub struct SpotifastApp {
     clip: u32,
     visible_rows: usize,
     dirty: bool,
-    time_s: f32,
     cold_start_ms: f64,
     last_frame_us: f64,
     avg_frame_us: f64,
@@ -851,7 +850,6 @@ impl SpotifastApp {
             clip: 0,
             visible_rows: 0,
             dirty: true,
-            time_s: 0.0,
             cold_start_ms: 0.0,
             last_frame_us: 0.0,
             avg_frame_us: 0.0,
@@ -1075,7 +1073,6 @@ impl SpotifastApp {
     pub fn tick_and_build_frame(&mut self, dt_secs: f32) -> (&DrawList, bool) {
         let started = Instant::now();
         let dt = dt_secs.clamp(0.0, 0.1);
-        self.time_s += dt;
 
         // Worker results and the debounced search run before layout so the
         // frame already renders the new data.
@@ -2261,6 +2258,17 @@ impl SpotifastApp {
         self.max_scroll() > 0.5
     }
 
+    /// Horizontal band for content rows and tiles: the viewport minus the
+    /// system/cutout insets, with the usual [`PAD`] on both sides. Content
+    /// laid out from this band stays inside the same clip that
+    /// [`Self::content_rect`] establishes, so drawing and tap targets agree.
+    fn content_band(&self) -> (f32, f32) {
+        let insets = self.effective_insets();
+        let x = insets.left + PAD;
+        let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
+        (x, width)
+    }
+
     fn scroll_mut(&mut self) -> &mut ScrollState {
         let slot = self.screen.scroll_slot();
         &mut self.scroll[slot]
@@ -2962,8 +2970,8 @@ impl SpotifastApp {
     /// Renders one song row: body tap plus optional heart, add-to-playlist
     /// button and an artist-page target on the artist line.
     fn song_row(&mut self, track: &Track, position: Option<usize>, y: f32, actions: RowActions) {
-        let width = self.vw();
-        let row = Rect::new(PAD, y, width - PAD * 2.0, ROW_H - 4.0);
+        let (x, width) = self.content_band();
+        let row = Rect::new(x, y, width, ROW_H - 4.0);
         let is_current = self
             .current_track()
             .is_some_and(|current| current.id == track.id);
@@ -3098,7 +3106,7 @@ impl SpotifastApp {
     /// Centered empty state with a Settings shortcut.
     fn draw_empty_state(&mut self, title: &str, subtitle: &str) {
         let content = self.content_rect();
-        let cx = self.vw() * 0.5;
+        let cx = content.x + content.w * 0.5;
         let mut y = content.y + content.h * 0.30;
         self.icon(
             DrawKind::IconLibrary,
@@ -3120,7 +3128,7 @@ impl SpotifastApp {
     /// Small centered hint without a navigation button (loading states).
     fn draw_hint(&mut self, title: &str, subtitle: &str) {
         let content = self.content_rect();
-        let cx = self.vw() * 0.5;
+        let cx = content.x + content.w * 0.5;
         let mut y = content.y + content.h * 0.30;
         self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
         y += 28.0;
@@ -3138,8 +3146,7 @@ impl SpotifastApp {
         }
         let content = self.content_rect();
         let offset = self.scroll[0].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 12.0 - offset;
 
         let greeting = if self.live_home.greeting.is_empty() {
@@ -3263,8 +3270,7 @@ impl SpotifastApp {
         }
         let content = self.content_rect();
         let offset = self.scroll[2].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
 
         let pills = [
@@ -3456,8 +3462,7 @@ impl SpotifastApp {
     fn draw_live_search(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[1].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
         self.draw_search_field(x, y, width);
         y += SEARCH_FIELD_H + 12.0;
@@ -3687,8 +3692,7 @@ impl SpotifastApp {
         };
         let content = self.content_rect();
         let offset = self.scroll[3].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 130.0 > content.y && top < content.bottom() {
@@ -3769,8 +3773,7 @@ impl SpotifastApp {
             return;
         }
         let offset = self.scroll[6].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 132.0 > content.y && top < content.bottom() {
@@ -3863,8 +3866,7 @@ impl SpotifastApp {
             return;
         }
         let offset = self.scroll[7].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let top = content.y + 12.0 - offset;
 
         if top + 116.0 > content.y && top < content.bottom() {
@@ -3948,8 +3950,7 @@ impl SpotifastApp {
     fn draw_add_to_playlist(&mut self, track_uri: &str) {
         let content = self.content_rect();
         let offset = self.scroll[8].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 8.0 - offset;
         self.text(x, y, "Choose where the track goes", 1.1, COLOR_TEXT_DIM);
         y += 30.0;
@@ -4011,7 +4012,8 @@ impl SpotifastApp {
     /// (Rule 1).
     fn draw_now_playing(&mut self) {
         let content = self.content_rect();
-        let width = self.vw();
+        let (x0, width) = self.content_band();
+        let cx = x0 + width * 0.5;
         let offset = self.scroll[4].offset;
         let (
             track,
@@ -4055,11 +4057,11 @@ impl SpotifastApp {
             Some(device) => format!("REMOTE CONTROL · {}", device.label()),
             None => "REMOTE · No active device".to_string(),
         };
-        self.text_center_bold(width * 0.5, y, &label, 1.2, COLOR_ACCENT);
+        self.text_center_bold(cx, y, &label, 1.2, COLOR_ACCENT);
         y += 26.0;
 
         let art_size = self.remote_art_size(content.h);
-        let art = Rect::new((width - art_size) * 0.5, y, art_size, art_size);
+        let art = Rect::new(x0 + (width - art_size) * 0.5, y, art_size, art_size);
         match &track {
             Some(track) => self.artwork_for(track.artwork_url.as_deref(), art, 14.0),
             None => self.placeholder_art(art, 14.0),
@@ -4067,10 +4069,11 @@ impl SpotifastApp {
         y = art.bottom() + 14.0;
 
         if let Some(track) = &track {
-            let title_w = width - 64.0;
+            let title_w = width - 32.0;
             let title = track.title.clone();
             let title_scale = 1.8;
-            let title_x = (width - font::measure_text_bold(&title, title_scale).min(title_w)) * 0.5;
+            let title_x =
+                x0 + (width - font::measure_text_bold(&title, title_scale).min(title_w)) * 0.5;
             self.text_max_bold(
                 title_x.max(32.0),
                 y,
@@ -4081,15 +4084,15 @@ impl SpotifastApp {
             );
             y += 28.0;
             let artist = track.artist.clone();
-            self.text_center(width * 0.5, y, &artist, 1.2, COLOR_TEXT_DIM);
+            self.text_center(cx, y, &artist, 1.2, COLOR_TEXT_DIM);
             y += 30.0;
         } else {
-            self.text_center(width * 0.5, y, "Nothing playing", 1.4, COLOR_TEXT_DIM);
+            self.text_center(cx, y, "Nothing playing", 1.4, COLOR_TEXT_DIM);
             y += 34.0;
         }
 
         // Seek bar over the interpolated remote position.
-        let bar = Rect::new(PAD + 8.0, y, width - (PAD + 8.0) * 2.0, 18.0);
+        let bar = Rect::new(x0 + 8.0, y, width - 16.0, 18.0);
         let progress = if duration > 0 {
             (position as f32 / duration as f32).clamp(0.0, 1.0)
         } else {
@@ -4118,7 +4121,7 @@ impl SpotifastApp {
         y += 30.0;
 
         // Transport controls of the remote device.
-        let center = width * 0.5;
+        let center = cx;
         let shuffle_rect = Rect::new(center - 148.0, y + 4.0, 28.0, 28.0);
         let prev = Rect::new(center - 98.0, y, 34.0, 34.0);
         let play = Rect::new(center - 36.0, y - 14.0, 72.0, 72.0);
@@ -4164,7 +4167,7 @@ impl SpotifastApp {
 
         // Volume row, disabled on a restricted device.
         let restricted = device.as_ref().is_some_and(|device| device.is_restricted);
-        let volume_row = Rect::new(PAD, y, width - PAD * 2.0, 36.0);
+        let volume_row = Rect::new(x0, y, width, 36.0);
         self.rect(volume_row, COLOR_SURFACE, 10.0);
         let minus = Rect::new(volume_row.x + 8.0, volume_row.y + 4.0, 28.0, 28.0);
         self.text_center_bold(
@@ -4217,8 +4220,8 @@ impl SpotifastApp {
         y += 48.0;
 
         // Connect devices: every row names its device and transfers on tap.
-        self.text_bold(PAD, y, "Connect devices", 1.6, COLOR_TEXT);
-        let refresh = Rect::new(width - PAD - 120.0, y - 6.0, 120.0, 30.0);
+        self.text_bold(x0, y, "Connect devices", 1.6, COLOR_TEXT);
+        let refresh = Rect::new(x0 + width - 120.0, y - 6.0, 120.0, 30.0);
         self.rect(refresh, COLOR_CARD, 15.0);
         self.text_center_bold(
             refresh.center().0,
@@ -4246,16 +4249,11 @@ impl SpotifastApp {
             } else {
                 "Loading devices..."
             };
-            self.text_center(width * 0.5, y + 8.0, message, 1.1, COLOR_TEXT_DIM);
+            self.text_center(cx, y + 8.0, message, 1.1, COLOR_TEXT_DIM);
             return;
         }
         for (index, device) in devices.iter().enumerate() {
-            let row = Rect::new(
-                PAD,
-                y + index as f32 * ROW_H,
-                width - PAD * 2.0,
-                ROW_H - 6.0,
-            );
+            let row = Rect::new(x0, y + index as f32 * ROW_H, width, ROW_H - 6.0);
             if !self.rect_visible(row) {
                 continue;
             }
@@ -4311,8 +4309,7 @@ impl SpotifastApp {
     fn draw_settings(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[5].offset;
-        let x = PAD;
-        let width = self.vw() - PAD * 2.0;
+        let (x, width) = self.content_band();
         let mut y = content.y + 10.0 - offset;
 
         let perf_hud = self.spotify.show_perf_hud();
@@ -4387,7 +4384,7 @@ impl SpotifastApp {
         y += 108.0;
 
         self.text_center(
-            self.vw() * 0.5,
+            x + width * 0.5,
             y + 12.0,
             "Spotifast v0.1 · 100% pure Rust",
             1.0,
@@ -5191,6 +5188,40 @@ mod tests {
             .tap_targets
             .iter()
             .all(|target| target.rect.y >= insets.top));
+    }
+
+    #[test]
+    fn content_tap_targets_stay_inside_asymmetric_horizontal_insets() {
+        let (_dir, mut app) = seeded_app();
+        app.resize(1080, 1920, 1.0);
+        app.live_liked_tracks = build_stress_liked_tracks(20);
+        // A landscape cutout/nav inset wider than PAD on one side.
+        let insets = Insets {
+            left: 48.0,
+            top: 24.0,
+            right: 12.0,
+            bottom: 30.0,
+        };
+        app.set_insets(insets);
+        app.set_screen(Screen::Library);
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(!app.tap_targets.is_empty());
+        for target in &app.tap_targets {
+            assert!(
+                target.rect.x >= insets.left - 0.5,
+                "{:?} starts at {} under the left inset {}",
+                target.action,
+                target.rect.x,
+                insets.left
+            );
+            assert!(
+                target.rect.right() <= app.vw() - insets.right + 0.5,
+                "{:?} ends at {} under the right inset {}",
+                target.action,
+                target.rect.right(),
+                insets.right
+            );
+        }
     }
 
     #[test]
