@@ -180,19 +180,21 @@ impl SpotifyClient {
         let Some(tokens) = auth::load_tokens(&self.data_dir)? else {
             return Ok(false);
         };
+        // The profile is a cache: a corrupt copy must never fail a valid
+        // login, but a real I/O failure is returned before any state changes.
+        let profile = match load_profile(&self.data_dir) {
+            Ok(profile) => profile,
+            Err(StoreError::Corrupt(_)) => {
+                let _ = delete_profile(&self.data_dir);
+                None
+            }
+            Err(other) => return Err(other.into()),
+        };
         *self.lock(&self.tokens) = Some(tokens);
         self.logged_in = true;
-        // The profile is a cache: a corrupt copy must never fail a valid
-        // login. Drop it and let the next `/v1/me` refill it.
-        match load_profile(&self.data_dir) {
-            Ok(Some(profile)) => {
-                self.set_username(&profile.id);
-                *self.lock(&self.profile) = Some(profile);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = delete_profile(&self.data_dir);
-            }
+        if let Some(profile) = profile {
+            self.set_username(&profile.id);
+            *self.lock(&self.profile) = Some(profile);
         }
         Ok(true)
     }
@@ -456,7 +458,7 @@ fn save_profile(data_dir: &Path, profile: &UserProfile) -> Result<(), SpotifyErr
     Ok(())
 }
 
-fn load_profile(data_dir: &Path) -> Result<Option<UserProfile>, SpotifyError> {
+fn load_profile(data_dir: &Path) -> Result<Option<UserProfile>, StoreError> {
     let Some(bytes) = secure_file::read_optional(&profile_path(data_dir))? else {
         return Ok(None);
     };

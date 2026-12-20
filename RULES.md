@@ -6,7 +6,7 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 ## Auth and secrets
 
-- **R-AUTH-1 Byte-for-byte redirect validation.** Compare the redirect URI exactly; never trim, lowercase or normalize it. A lookalike (`spotifast://callbackevil`, surrounding whitespace) is a mismatch.
+- **R-AUTH-1 Byte-for-byte redirect validation.** Compare the base redirect URI (fragment ignored) exactly; never trim, lowercase or otherwise normalize it. A lookalike (`spotifast://callbackevil`, surrounding whitespace) is a mismatch.
 - **R-AUTH-2 Validate `state` before honoring `error`.** A spoofed error callback must not be able to burn a pending login or impersonate the real OAuth error.
 - **R-AUTH-3 Consume PKCE exactly once, atomically.** Claim the persisted verifier with an atomic rename before using it, and consume it even when decoding fails, so a replay can never redeem it twice.
 - **R-AUTH-4 `invalid_grant` is terminal.** Wipe the grant (tokens, profile, username, AP session, account-scoped cache, persisted files) and return the error once. Never retry it and never loop.
@@ -25,7 +25,7 @@ The rules below were seeded from PR #1 (Roadmap P0 login plumbing) across its re
 
 ## UI
 
-- **R-UI-1 Never render callback- or server-controlled text.** Map errors to fixed messages; raw `error_description` and token responses can carry attacker-chosen content.
+- **R-UI-1 Never render raw callback or error-response text.** Map OAuth errors and HTTP error bodies to fixed messages; `error_description` and token responses can carry attacker-chosen content. Typed Spotify content (track titles, playlist names) parsed into model fields is legitimate UI content.
 - **R-UI-2 Persist settings on focus loss, not per keystroke.** An `fsync` per character blocks the event loop.
 - **R-UI-3 Demo mode off means no demo anywhere.** Stop demo playback, clear `now_playing`, hide demo lists; the DEMO badge and the content must always agree.
 - **R-UI-4 No blocking network I/O on the event loop** once a worker exists. Until then, any blocking call on the UI thread must be named and justified in the PR.

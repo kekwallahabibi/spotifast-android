@@ -101,6 +101,15 @@ pub fn remove_if_exists(path: &Path) -> Result<(), StoreError> {
 /// also means a later [`write_atomic_private`] to `path` can never be unlinked
 /// by an older claimer: it only ever removes its own claimed temp file.
 pub fn take_atomic(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    take_atomic_with(path, |claimed| fs::remove_file(claimed))
+}
+
+/// [`take_atomic`] with an injectable removal step, so the failure path can be
+/// tested deterministically.
+fn take_atomic_with(
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Option<Vec<u8>>, StoreError> {
     let claimed = unique_sibling(path)?;
     match fs::rename(path, &claimed) {
         Ok(()) => {}
@@ -110,7 +119,7 @@ pub fn take_atomic(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     // Read and remove the claimed file even when the read fails: a one-shot
     // credential must never survive a failed attempt.
     let bytes = fs::read(&claimed);
-    let removed = fs::remove_file(&claimed);
+    let removed = remove(&claimed);
     match removed {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -245,6 +254,35 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[test]
+    fn take_atomic_wipes_the_claim_when_removal_fails() {
+        let dir = TempDir::new("secure-take-fail");
+        let path = dir.path().join("pending.bin");
+        write_atomic_private(&path, b"secret").unwrap();
+
+        let err = take_atomic_with(&path, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        })
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("could not remove claimed credential"));
+
+        // The credential was claimed (so `path` is gone) and the leftover
+        // temp file carries no secret.
+        assert!(!path.exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(fs::read(leftovers[0].path()).unwrap(), b"");
     }
 
     #[test]
