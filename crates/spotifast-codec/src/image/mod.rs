@@ -63,6 +63,52 @@ pub fn decode_auto(data: &[u8]) -> Result<RgbaImage, CodecError> {
     }
 }
 
+/// Reads a JPEG or PNG's pixel dimensions from its header without decoding.
+///
+/// Returns `None` for unrecognized or truncated data. A caller that only needs
+/// a small thumbnail uses this to reject a decompression bomb before the full
+/// pixel buffer is allocated.
+pub fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(&png::SIGNATURE) {
+        // Signature, chunk length, "IHDR", then width and height.
+        let ihdr = data.get(12..)?;
+        if ihdr.get(..4)? != b"IHDR" {
+            return None;
+        }
+        let width = u32::from_be_bytes(ihdr.get(4..8)?.try_into().ok()?);
+        let height = u32::from_be_bytes(ihdr.get(8..12)?.try_into().ok()?);
+        return Some((width, height));
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let mut pos = 2usize;
+        while pos + 4 <= data.len() {
+            if data[pos] != 0xFF {
+                return None;
+            }
+            let marker = data[pos + 1];
+            // Standalone markers carry no length field.
+            if marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+                pos += 2;
+                continue;
+            }
+            let len = usize::from(u16::from_be_bytes([data[pos + 2], data[pos + 3]]));
+            if len < 2 {
+                return None;
+            }
+            // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC) carry the
+            // frame size: precision, height, width, ...
+            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let segment = data.get(pos + 4..pos + 2 + len)?;
+                let height = u32::from(u16::from_be_bytes([*segment.get(1)?, *segment.get(2)?]));
+                let width = u32::from(u16::from_be_bytes([*segment.get(3)?, *segment.get(4)?]));
+                return Some((width, height));
+            }
+            pos += 2 + len;
+        }
+    }
+    None
+}
+
 /// Resizes an image to `new_w` x `new_h` using bilinear interpolation.
 pub fn resize_bilinear(img: &RgbaImage, new_w: u32, new_h: u32) -> RgbaImage {
     if new_w == 0 || new_h == 0 {
@@ -171,6 +217,21 @@ mod tests {
         let out = resize_bilinear(&empty, 3, 3);
         assert_eq!((out.width, out.height), (3, 3));
         assert!(out.pixels.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn dimensions_are_read_from_headers_without_decoding() {
+        let png = encode_png(&gradient_image(7, 3));
+        assert_eq!(image_dimensions(&png), Some((7, 3)));
+        // Truncated headers and unknown formats have no dimensions.
+        assert_eq!(image_dimensions(&png[..20]), None);
+        assert_eq!(image_dimensions(b"not an image"), None);
+
+        let jpeg: &[u8] = include_bytes!("../../tests/fixtures/jpeg_420.jpg");
+        let (width, height) = image_dimensions(jpeg).expect("JPEG frame header");
+        assert!(width > 0 && height > 0);
+        let decoded = decode_auto(jpeg).unwrap();
+        assert_eq!((width, height), (decoded.width, decoded.height));
     }
 
     #[test]

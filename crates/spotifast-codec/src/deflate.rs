@@ -222,10 +222,10 @@ fn read_dynamic_tables(reader: &mut BitReader<'_>) -> Result<(Huffman, Huffman),
     Ok((lit, dist))
 }
 
-fn push_output(out: &mut Vec<u8>, byte: u8) -> Result<(), CodecError> {
-    if out.len() >= MAX_OUTPUT_SIZE {
+fn push_output(out: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), CodecError> {
+    if out.len() >= limit {
         return Err(CodecError::LimitExceeded(format!(
-            "DEFLATE output exceeds {MAX_OUTPUT_SIZE} bytes"
+            "DEFLATE output exceeds {limit} bytes"
         )));
     }
     out.push(byte);
@@ -237,11 +237,12 @@ fn inflate_huffman_block(
     out: &mut Vec<u8>,
     lit: &Huffman,
     dist: &Huffman,
+    limit: usize,
 ) -> Result<(), CodecError> {
     loop {
         let symbol = lit.decode(reader)?;
         match symbol {
-            0..=255 => push_output(out, symbol as u8)?,
+            0..=255 => push_output(out, symbol as u8, limit)?,
             256 => return Ok(()),
             257..=285 => {
                 let idx = (symbol - 257) as usize;
@@ -258,9 +259,9 @@ fn inflate_huffman_block(
                         "distance points before start of output".into(),
                     ));
                 }
-                if out.len() + length > MAX_OUTPUT_SIZE {
+                if length > limit.saturating_sub(out.len()) {
                     return Err(CodecError::LimitExceeded(format!(
-                        "DEFLATE output exceeds {MAX_OUTPUT_SIZE} bytes"
+                        "DEFLATE output exceeds {limit} bytes"
                     )));
                 }
                 let start = out.len() - distance;
@@ -274,16 +275,20 @@ fn inflate_huffman_block(
     }
 }
 
-fn inflate_stored_block(reader: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<(), CodecError> {
+fn inflate_stored_block(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), CodecError> {
     reader.align_to_byte();
     let len = reader.read_bits(16)? as usize;
     let nlen = reader.read_bits(16)? as usize;
     if len != (!nlen & 0xffff) {
         return Err(CodecError::Deflate("stored block LEN/NLEN mismatch".into()));
     }
-    if out.len() + len > MAX_OUTPUT_SIZE {
+    if len > limit.saturating_sub(out.len()) {
         return Err(CodecError::LimitExceeded(format!(
-            "DEFLATE output exceeds {MAX_OUTPUT_SIZE} bytes"
+            "DEFLATE output exceeds {limit} bytes"
         )));
     }
     for _ in 0..len {
@@ -294,21 +299,21 @@ fn inflate_stored_block(reader: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result
 
 /// Inflates a raw DEFLATE stream and also reports how many input bytes were
 /// consumed (needed to find the gzip trailer).
-fn inflate_inner(data: &[u8]) -> Result<(Vec<u8>, usize), CodecError> {
+fn inflate_inner(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), CodecError> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     loop {
         let is_final = reader.read_bit()? == 1;
         let block_type = reader.read_bits(2)?;
         match block_type {
-            0 => inflate_stored_block(&mut reader, &mut out)?,
+            0 => inflate_stored_block(&mut reader, &mut out, limit)?,
             1 => {
                 let (lit, dist) = fixed_tables()?;
-                inflate_huffman_block(&mut reader, &mut out, &lit, &dist)?;
+                inflate_huffman_block(&mut reader, &mut out, &lit, &dist, limit)?;
             }
             2 => {
                 let (lit, dist) = read_dynamic_tables(&mut reader)?;
-                inflate_huffman_block(&mut reader, &mut out, &lit, &dist)?;
+                inflate_huffman_block(&mut reader, &mut out, &lit, &dist, limit)?;
             }
             _ => return Err(CodecError::Deflate("invalid block type 3".into())),
         }
@@ -326,7 +331,15 @@ fn inflate_inner(data: &[u8]) -> Result<(Vec<u8>, usize), CodecError> {
 /// Returns [`CodecError::Deflate`] for malformed input and
 /// [`CodecError::LimitExceeded`] if the output would exceed [`MAX_OUTPUT_SIZE`].
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, CodecError> {
-    inflate_inner(data).map(|(out, _)| out)
+    inflate_limited(data, MAX_OUTPUT_SIZE)
+}
+
+/// [`inflate`] with an explicit output cap.
+///
+/// The cap is enforced while inflating, so a small compressed bomb can never
+/// allocate past `limit` (a network caller passes its own response budget).
+pub fn inflate_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CodecError> {
+    inflate_inner(data, limit).map(|(out, _)| out)
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -345,6 +358,11 @@ fn adler32(data: &[u8]) -> u32 {
 
 /// Inflates a zlib-wrapped stream (RFC 1950) and verifies its Adler-32.
 pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    inflate_zlib_limited(data, MAX_OUTPUT_SIZE)
+}
+
+/// [`inflate_zlib`] with an explicit output cap.
+pub fn inflate_zlib_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CodecError> {
     if data.len() < 6 {
         return Err(CodecError::Deflate("zlib stream too short".into()));
     }
@@ -368,7 +386,7 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, CodecError> {
             "zlib: preset dictionaries are not supported".into(),
         ));
     }
-    let (out, _) = inflate_inner(&data[2..data.len() - 4])?;
+    let (out, _) = inflate_inner(&data[2..data.len() - 4], limit)?;
     let expected = u32::from_be_bytes(
         data[data.len() - 4..]
             .try_into()
@@ -384,6 +402,11 @@ pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, CodecError> {
 ///
 /// Concatenated gzip members are supported, as is trailing zero padding.
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CodecError> {
+    gunzip_limited(data, MAX_OUTPUT_SIZE)
+}
+
+/// [`gunzip`] with an explicit output cap shared by all members.
+pub fn gunzip_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, CodecError> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     loop {
@@ -448,7 +471,7 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CodecError> {
             }
             pos += 2;
         }
-        let (member, consumed) = inflate_inner(&data[pos..])?;
+        let (member, consumed) = inflate_inner(&data[pos..], limit.saturating_sub(out.len()))?;
         pos += consumed;
         if data.len() - pos < 8 {
             return Err(CodecError::Deflate("gzip: truncated trailer".into()));
@@ -470,9 +493,9 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, CodecError> {
         if expected_size != member.len() as u32 {
             return Err(CodecError::Deflate("gzip: ISIZE mismatch".into()));
         }
-        if out.len() + member.len() > MAX_OUTPUT_SIZE {
+        if member.len() > limit.saturating_sub(out.len()) {
             return Err(CodecError::LimitExceeded(format!(
-                "gzip output exceeds {MAX_OUTPUT_SIZE} bytes"
+                "gzip output exceeds {limit} bytes"
             )));
         }
         out.extend_from_slice(&member);
@@ -553,6 +576,35 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(inflate_zlib(zlib_data).unwrap(), expected.as_bytes());
+    }
+
+    #[test]
+    fn limited_variants_stop_at_the_cap() {
+        let gz: &[u8] = include_bytes!("../tests/fixtures/dynamic.gz");
+        let expected = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/dynamic.txt"
+        ))
+        .unwrap();
+        // Exactly the payload size still succeeds...
+        assert_eq!(
+            gunzip_limited(gz, expected.len()).unwrap(),
+            expected.as_bytes()
+        );
+        // ...one byte less is refused while inflating.
+        let err = gunzip_limited(gz, expected.len() - 1).unwrap_err();
+        assert!(matches!(err, CodecError::LimitExceeded(_)), "{err}");
+
+        let zlib: &[u8] = include_bytes!("../tests/fixtures/fixed.zlib");
+        assert!(matches!(
+            inflate_zlib_limited(zlib, 8).unwrap_err(),
+            CodecError::LimitExceeded(_)
+        ));
+        let stored = deflate_store(&[7u8; 32]);
+        assert!(matches!(
+            inflate_limited(&stored, 16).unwrap_err(),
+            CodecError::LimitExceeded(_)
+        ));
     }
 
     #[test]

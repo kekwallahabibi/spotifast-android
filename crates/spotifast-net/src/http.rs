@@ -43,6 +43,15 @@ impl Method {
             Method::Head => "HEAD",
         }
     }
+
+    /// Whether replaying the request on a fresh connection is safe: a stale
+    /// pooled socket may already have delivered a POST to the server.
+    fn is_idempotent(self) -> bool {
+        matches!(
+            self,
+            Method::Get | Method::Put | Method::Delete | Method::Head
+        )
+    }
 }
 
 /// An outgoing HTTP request.
@@ -302,7 +311,9 @@ impl HttpClient {
                 Ok(response)
             }
             Err(first_err) => {
-                if !reused {
+                if !reused || !method.is_idempotent() {
+                    // A stale pooled socket may have delivered a non-idempotent
+                    // request already; replaying it could duplicate the effect.
                     return Err(first_err);
                 }
                 // The pooled socket was stale: retry once on a fresh connection.
@@ -476,7 +487,7 @@ fn read_chunked(conn: &mut dyn Connection, limit: usize) -> Result<Vec<u8>, NetE
             }
             return Ok(body);
         }
-        if body.len() + size > limit {
+        if size > limit.saturating_sub(body.len()) {
             return Err(http_err(format!(
                 "response body exceeds the {limit} byte limit"
             )));
@@ -507,7 +518,7 @@ fn read_body_to_end_bounded(
         if read == 0 {
             return Ok(());
         }
-        if body.len() + read > limit {
+        if read > limit.saturating_sub(body.len()) {
             return Err(http_err(format!(
                 "response body exceeds the {limit} byte limit"
             )));
@@ -516,7 +527,7 @@ fn read_body_to_end_bounded(
     }
 }
 
-fn decode_content(response: &mut HttpResponse) -> Result<(), NetError> {
+fn decode_content(response: &mut HttpResponse, limit: usize) -> Result<(), NetError> {
     let encoding = match response.header("content-encoding") {
         Some(value) if !response.body.is_empty() => value.to_ascii_lowercase(),
         _ => return Ok(()),
@@ -524,12 +535,14 @@ fn decode_content(response: &mut HttpResponse) -> Result<(), NetError> {
     if encoding == "identity" || encoding.is_empty() {
         return Ok(());
     }
+    // The decompressed output is capped by the same per-request limit as the
+    // wire body: a compressed bomb cannot allocate past it.
     let decoded = if encoding.contains("gzip") {
-        spotifast_codec::deflate::gunzip(&response.body)?
+        spotifast_codec::deflate::gunzip_limited(&response.body, limit)?
     } else if encoding.contains("deflate") {
-        match spotifast_codec::deflate::inflate_zlib(&response.body) {
+        match spotifast_codec::deflate::inflate_zlib_limited(&response.body, limit) {
             Ok(data) => data,
-            Err(_) => spotifast_codec::deflate::inflate(&response.body)?,
+            Err(_) => spotifast_codec::deflate::inflate_limited(&response.body, limit)?,
         }
     } else {
         return Ok(());
@@ -618,7 +631,7 @@ fn read_response(
             headers,
             body,
         };
-        decode_content(&mut response)?;
+        decode_content(&mut response, limit)?;
         return Ok((response, keep_alive));
     }
 }
@@ -721,6 +734,22 @@ mod tests {
         let (response, _) = read_response(&mut conn, Method::Get, None).unwrap();
         assert_eq!(response.body, payload);
         assert!(response.header("content-encoding").is_none());
+    }
+
+    #[test]
+    fn gzip_expansion_is_capped_by_the_request_limit() {
+        // Real compressed data: the wire body fits under the limit, but its
+        // decompressed form does not, so inflation must stop at the cap.
+        let gz: &[u8] = include_bytes!("../../spotifast-codec/tests/fixtures/dynamic.gz");
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(gz);
+        let mut conn = FakeConn::new(&raw);
+        let err = read_response(&mut conn, Method::Get, Some(gz.len())).unwrap_err();
+        assert!(matches!(err, NetError::Http(_)), "{err}");
     }
 
     #[test]
