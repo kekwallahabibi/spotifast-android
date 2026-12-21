@@ -131,6 +131,29 @@ enum PlaylistOrigin {
 
 /// Input events delivered by the platform layer.
 ///
+/// Authorize URL of an OAuth browser attempt.
+///
+/// `Debug` is redacted: the URL carries the OAuth `state` and
+/// `code_challenge` (R-SEC-4), and events/actions are debuggable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthorizeUrl(String);
+
+impl AuthorizeUrl {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self(url.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AuthorizeUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthorizeUrl([REDACTED])")
+    }
+}
+
 /// Pointer coordinates are in physical surface pixels; the app converts them
 /// to logical units using the DPI scale passed to
 /// [`SpotifastApp::resize`].
@@ -162,8 +185,10 @@ pub enum InputEvent {
     BackKey,
     /// OAuth redirect URI delivered by an Android intent.
     DeepLink(String),
-    /// The platform could not open the browser for an OAuth login.
-    BrowserOpenFailed,
+    /// The platform could not open the browser for an OAuth login. Carries
+    /// the authorize URL of the failed attempt so a late failure of an older
+    /// attempt cannot cancel a newer one.
+    BrowserOpenFailed(AuthorizeUrl),
 }
 
 /// Login state of the Spotify account backing the UI.
@@ -182,7 +207,7 @@ pub enum AccountStatus {
 /// Requests the platform layer must fulfill after an input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformAction {
-    OpenBrowser(String),
+    OpenBrowser(AuthorizeUrl),
     ShowSoftKeyboard,
     HideSoftKeyboard,
     RequestExit,
@@ -640,9 +665,9 @@ const HOME_PLAYLIST_MAX: usize = 8;
 const HOME_ALBUM_MAX: usize = 8;
 /// Filter pills, create button and paddings of the live Library.
 const LIB_LIVE_HEADER_H: f32 = 100.0;
-// Five settings rows (perf HUD toggle, client id, account, feedback, disk
-// cache) plus the telemetry block and footer.
-const SETTINGS_CONTENT_H: f32 = 5.0 * SETTINGS_ROW_H + 150.0;
+// Five settings rows (perf HUD toggle, client id, account, feedback — sized
+// with headroom for two-line wrap — disk cache) plus telemetry and footer.
+const SETTINGS_CONTENT_H: f32 = 5.0 * SETTINGS_ROW_H + 170.0;
 
 /// System-bar / cutout insets in logical pixels (dp), supplied by the
 /// platform host. Zero means the full surface is usable (host/devices
@@ -766,6 +791,10 @@ pub struct SpotifastApp {
     scroll: [ScrollState; SCROLL_SLOTS],
     pointer: PointerState,
     client_id_focused: bool,
+    /// Shows the instruction row in Settings after tapping Sign in with an
+    /// empty Client ID; cleared once a non-empty ID is entered, login starts,
+    /// or the user leaves Settings.
+    client_id_hint: bool,
     account_status: AccountStatus,
     settings_error: Option<String>,
     /// Warning about the account session itself (profile or disk check),
@@ -777,6 +806,9 @@ pub struct SpotifastApp {
     /// State of the PKCE attempt whose browser launch is outstanding, so a
     /// launch failure cancels exactly that attempt.
     pending_login_state: Option<String>,
+    /// Authorize URL of the outstanding browser launch: a failure event names
+    /// its URL so a late failure of an older attempt is ignored.
+    pending_authorize_url: Option<AuthorizeUrl>,
     /// A `CompleteLogin` request is queued or running on the worker: resume
     /// must not downgrade its `AuthInProgress` state to a failure.
     login_in_flight: bool,
@@ -890,11 +922,13 @@ impl SpotifastApp {
             scroll: [ScrollState::default(); SCROLL_SLOTS],
             pointer: PointerState::default(),
             client_id_focused: false,
+            client_id_hint: false,
             account_status,
             settings_error,
             session_warning: None,
             profile_warning: false,
             pending_login_state: None,
+            pending_authorize_url: None,
             login_in_flight: false,
             audio,
             remote: RemoteControlState::default(),
@@ -1070,6 +1104,9 @@ impl SpotifastApp {
                         // character would block the event loop.
                         self.spotify
                             .update_settings(|settings| settings.client_id.push(ch));
+                        if !self.spotify.client_id().trim().is_empty() {
+                            self.client_id_hint = false;
+                        }
                         self.dirty = true;
                     }
                 } else if self.screen == Screen::Search {
@@ -1114,6 +1151,9 @@ impl SpotifastApp {
                     self.search_focused = false;
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if let Some(previous) = self.history.pop() {
+                    if previous != Screen::Settings {
+                        self.client_id_hint = false;
+                    }
                     self.screen = previous;
                     // The restored screen's data may have been replaced while
                     // another screen owned the shared detail slots.
@@ -1131,6 +1171,7 @@ impl SpotifastApp {
                 // without an answer, so their in-flight flags would stick.
                 self.reset_remote_in_flight();
                 self.account_status = AccountStatus::AuthInProgress;
+                self.client_id_hint = false;
                 self.login_in_flight = true;
                 if !self
                     .worker
@@ -1145,11 +1186,20 @@ impl SpotifastApp {
                 }
                 self.dirty = true;
             }
-            InputEvent::BrowserOpenFailed => {
-                if matches!(self.account_status, AccountStatus::AuthInProgress) {
-                    if let Some(state) = self.pending_login_state.take() {
-                        self.spotify.cancel_pending_login(&state);
-                    }
+            InputEvent::BrowserOpenFailed(url) => {
+                // Only the outstanding attempt may be cancelled: a failure of
+                // an older attempt can arrive after a retry started. A resume
+                // may already have shown a generic error; the identified
+                // failure replaces it with the browser-specific one.
+                if self.pending_authorize_url.as_ref() == Some(&url)
+                    && !self.login_in_flight
+                    && matches!(
+                        self.account_status,
+                        AccountStatus::AuthInProgress | AccountStatus::AuthError(_)
+                    )
+                {
+                    self.retire_browser_attempt();
+                    self.client_id_hint = false;
                     self.account_status = AccountStatus::AuthError(
                         "Could not open the browser. Check that one is installed.".to_string(),
                     );
@@ -1243,6 +1293,9 @@ impl SpotifastApp {
             self.client_id_focused = false;
             self.persist_settings();
         }
+        if screen != Screen::Settings {
+            self.client_id_hint = false;
+        }
         let is_tab = screen.is_tab();
         let is_search = screen == Screen::Search;
         self.screen = screen;
@@ -1286,6 +1339,7 @@ impl SpotifastApp {
     /// callback or token text never reaches the screen (R-UI-1).
     fn apply_login_result(&mut self, result: Result<UserProfile, WorkError>) {
         self.pending_login_state = None;
+        self.pending_authorize_url = None;
         self.login_in_flight = false;
         match result {
             Ok(profile) => {
@@ -1325,6 +1379,16 @@ impl SpotifastApp {
         }
     }
 
+    /// Ends a browser attempt that produced no session: cancels its pending
+    /// PKCE record and forgets its authorize URL, so no verifier outlives the
+    /// attempt and a late failure cannot match it (R-AUTH-16).
+    fn retire_browser_attempt(&mut self) {
+        if let Some(state) = self.pending_login_state.take() {
+            self.spotify.cancel_pending_login(&state);
+        }
+        self.pending_authorize_url = None;
+    }
+
     /// Re-syncs the account state when the activity resumes.
     ///
     /// With `launchMode="standard"` an OAuth callback runs in a new activity
@@ -1348,15 +1412,21 @@ impl SpotifastApp {
                     self.remote_mut().poll_blocked = false;
                 }
                 if self.spotify.is_logged_in() {
+                    // A session exists: any outstanding browser attempt is
+                    // moot, and its late failure must not overwrite it.
+                    self.pending_login_state = None;
+                    self.pending_authorize_url = None;
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
                 } else if matches!(self.account_status, AccountStatus::AuthInProgress)
                     && !self.login_in_flight
                 {
-                    // A browser round-trip that produced no session (denied
-                    // or malformed callback) must not leave the UI waiting.
-                    // While the worker is still exchanging the code, the
-                    // in-progress state is correct and its result resolves it.
+                    // A browser round-trip that produced no session must not
+                    // leave the UI waiting. The attempt itself stays alive:
+                    // its consent page may still be open, and a real launch
+                    // failure arrives later with its own identity. While the
+                    // worker is still exchanging the code, the in-progress
+                    // state is correct and its result resolves it.
                     self.account_status =
                         AccountStatus::AuthError("Login was not completed. Try again.".to_string());
                 } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
@@ -1429,6 +1499,7 @@ impl SpotifastApp {
         // A pending login belongs to the retired generation: its result will
         // be discarded, so the UI must stop waiting for it.
         self.login_in_flight = false;
+        self.pending_authorize_url = None;
     }
 
     /// Applies every completed worker result of the current generation.
@@ -2645,6 +2716,7 @@ impl SpotifastApp {
             }
             TapAction::AccountAction => {
                 if self.spotify.is_logged_in() {
+                    self.client_id_hint = false;
                     // The account may change: results of the old session must
                     // never be applied afterwards (R-AUTH-7).
                     self.bump_session_gen();
@@ -2659,10 +2731,28 @@ impl SpotifastApp {
                                 AccountStatus::AuthError(format!("Log out incomplete: {err}"));
                         }
                     }
+                } else if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                    // One OAuth attempt at a time: a second browser launch
+                    // would give the two attempts the same failure channel,
+                    // so a late failure of the first could cancel the second.
+                    // The outstanding round-trip resolves this state (the
+                    // browser callback, a launch failure, or on_resume).
+                    self.client_id_hint = false;
                 } else if self.spotify.client_id().trim().is_empty() {
+                    if self.screen != Screen::Settings {
+                        self.set_screen(Screen::Settings);
+                    }
+                    // An explicit request for guidance supersedes a stale
+                    // login error; a persistent error stays otherwise.
+                    if matches!(self.account_status, AccountStatus::AuthError(_)) {
+                        self.account_status = AccountStatus::LoggedOut;
+                    }
                     self.client_id_focused = true;
+                    self.client_id_hint = true;
+                    self.dirty = true;
                     actions.push(PlatformAction::ShowSoftKeyboard);
                 } else {
+                    self.client_id_hint = false;
                     // The browser leaves the app: persist the client id first
                     // and never start a login whose client id is not saved.
                     self.persist_settings();
@@ -2674,6 +2764,8 @@ impl SpotifastApp {
                                 self.account_status = AccountStatus::AuthInProgress;
                                 self.pending_login_state =
                                     self.spotify.pending_pkce().map(|pending| pending.state);
+                                let url = AuthorizeUrl::new(url);
+                                self.pending_authorize_url = Some(url.clone());
                                 actions.push(PlatformAction::OpenBrowser(url));
                             }
                             Err(err) => {
@@ -2690,6 +2782,9 @@ impl SpotifastApp {
             }
             TapAction::Back => {
                 if let Some(previous) = self.history.pop() {
+                    if previous != Screen::Settings {
+                        self.client_id_hint = false;
+                    }
                     self.screen = previous;
                     // Reload the restored screen: the detail slots are shared.
                     self.request_screen_data();
@@ -4626,17 +4721,22 @@ impl SpotifastApp {
         y += SETTINGS_ROW_H;
 
         if let Some((message, color)) = self.settings_feedback() {
-            let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+            let max_w = (width - 28.0).max(0.0);
+            let (first, second) = wrap_notice(&message, max_w);
+            let row_h = if second.is_empty() {
+                SETTINGS_ROW_H - 6.0
+            } else {
+                SETTINGS_ROW_H + 10.0
+            };
+            let row = Rect::new(x, y, width, row_h);
             self.rect(row, COLOR_SURFACE, 10.0);
-            self.text_max(
-                row.x + 14.0,
-                row.y + 20.0,
-                &message,
-                1.0,
-                color,
-                row.w - 28.0,
-            );
-            y += SETTINGS_ROW_H;
+            if second.is_empty() {
+                self.text_max(row.x + 14.0, row.y + 20.0, &first, 1.0, color, max_w);
+            } else {
+                self.text_max(row.x + 14.0, row.y + 14.0, &first, 1.0, color, max_w);
+                self.text_max(row.x + 14.0, row.y + 34.0, &second, 1.0, color, max_w);
+            }
+            y += row_h + 6.0;
         }
 
         let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
@@ -4814,7 +4914,8 @@ impl SpotifastApp {
         }
     }
 
-    /// Feedback row text: login progress/errors first, then settings errors.
+    /// Feedback row text: login progress/errors first, then empty-client-id
+    /// guidance, then settings errors.
     fn settings_feedback(&self) -> Option<(String, u32)> {
         match &self.account_status {
             AccountStatus::AuthInProgress => Some((
@@ -4822,11 +4923,19 @@ impl SpotifastApp {
                 COLOR_TEXT_DIM,
             )),
             AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
-            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => self
-                .session_warning
-                .clone()
-                .or_else(|| self.settings_error.clone())
-                .map(|message| (message, COLOR_ERROR)),
+            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => {
+                if self.client_id_hint && self.spotify.client_id().trim().is_empty() {
+                    Some((
+                        "Enter your Client ID above, then Sign in".to_string(),
+                        COLOR_TEXT_DIM,
+                    ))
+                } else {
+                    self.session_warning
+                        .clone()
+                        .or_else(|| self.settings_error.clone())
+                        .map(|message| (message, COLOR_ERROR))
+                }
+            }
         }
     }
 
@@ -6196,6 +6305,17 @@ mod tests {
         app.on_resume();
         assert!(app.session_warning.is_none());
 
+        // A session adopted on resume makes an outstanding browser attempt
+        // moot: a late launch failure must not overwrite the valid account.
+        let url = AuthorizeUrl::new("https://accounts.spotify.com/authorize?state=old");
+        app.pending_authorize_url = Some(url.clone());
+        app.pending_login_state = Some("old".to_string());
+        app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
+        assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
+        app.pending_authorize_url = Some(url);
+        app.on_resume();
+        assert!(app.pending_authorize_url.is_none());
+
         // A resume with no persisted session changes nothing.
         let empty = TestDir::new("resume-empty");
         let mut app = SpotifastApp::new(empty.path());
@@ -6204,10 +6324,41 @@ mod tests {
         assert!(matches!(app.account_status, AccountStatus::LoggedOut));
 
         // A browser round-trip that produced no session must not leave the
-        // UI waiting forever.
+        // UI waiting, but the attempt stays alive: its consent page may
+        // still be open in the browser.
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url.clone());
         app.account_status = AccountStatus::AuthInProgress;
         app.on_resume();
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        assert!(app.spotify.pending_pkce().is_some());
+        assert!(app.pending_authorize_url.is_some());
+
+        // A real launch failure arrives later with its identity: it retires
+        // the attempt and replaces the generic resume error.
+        app.handle_input(InputEvent::BrowserOpenFailed(url));
+        assert!(app.spotify.pending_pkce().is_none());
+        assert!(app.pending_authorize_url.is_none());
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Could not open the browser. Check that one is installed.".to_string(),
+                COLOR_ERROR
+            ))
+        );
+
+        // A failed disk check does not retire the attempt either.
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url);
+        app.account_status = AccountStatus::AuthInProgress;
+        std::fs::write(empty.path().join("tokens.bin"), b"corrupt").unwrap();
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        assert!(app.spotify.pending_pkce().is_some());
     }
 
     #[test]
@@ -6215,15 +6366,76 @@ mod tests {
         let (_dir, mut app) = test_app();
         app.spotify
             .update_settings(|settings| settings.client_id = "client-abc".into());
-        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
         app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url.clone());
         app.account_status = AccountStatus::AuthInProgress;
 
-        app.handle_input(InputEvent::BrowserOpenFailed);
+        app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
 
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        // The error renders visibly in Settings feedback (not only a transient notice).
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Could not open the browser. Check that one is installed.".to_string(),
+                COLOR_ERROR
+            ))
+        );
         // The dead attempt is not left on disk for a later callback.
         assert!(app.spotify.pending_pkce().is_none());
+
+        // Retry works cleanly after failure.
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+
+        // A late failure of the earlier attempt must not cancel the retry,
+        // even though its exchange is not in flight yet.
+        app.handle_input(InputEvent::BrowserOpenFailed(url));
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+
+        // A failure of the current attempt while its exchange runs is also
+        // ignored: the exchange owns the outcome.
+        app.login_in_flight = true;
+        let current = app.pending_authorize_url.clone().expect("retry pending");
+        app.handle_input(InputEvent::BrowserOpenFailed(current));
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+    }
+
+    #[test]
+    fn sign_in_while_auth_in_progress_does_not_start_a_second_attempt() {
+        let (_dir, mut app) = test_app();
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
+        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        let state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_login_state = state.clone();
+        app.account_status = AccountStatus::AuthInProgress;
+
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+
+        // No second browser launch and no replacement PKCE: one outstanding
+        // attempt keeps its failures unambiguous.
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+        assert_eq!(
+            app.spotify.pending_pkce().map(|pending| pending.state),
+            state
+        );
+        assert_eq!(app.pending_login_state, state);
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
     }
 
     #[test]
@@ -6282,20 +6494,44 @@ mod tests {
         app.set_screen(Screen::Settings);
         let _ = app.tick_and_build_frame(0.016);
 
-        // Empty client id: the account row focuses the field instead of
-        // opening a broken browser URL.
+        // Empty client id: stays on Settings, focuses the field, and shows a
+        // visible instruction instead of opening a broken browser URL.
         let account = find_target(&app, &TapAction::AccountAction);
         let actions = tap_rect(&mut app, account);
+        assert_eq!(app.screen(), Screen::Settings);
         assert!(app.client_id_focused);
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Enter your Client ID above, then Sign in".to_string(),
+                COLOR_TEXT_DIM
+            ))
+        );
         assert_eq!(actions, vec![PlatformAction::ShowSoftKeyboard]);
         assert!(!actions
             .iter()
             .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
 
-        // Configured client id: the browser opens the PKCE authorize URL.
+        // An earlier login error must not mask the instruction: the explicit
+        // empty-ID request supersedes the stale error.
+        app.account_status = AccountStatus::AuthError(
+            "Could not open the browser. Check that one is installed.".to_string(),
+        );
+        let account = find_target(&app, &TapAction::AccountAction);
+        let _ = tap_rect(&mut app, account);
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Enter your Client ID above, then Sign in".to_string(),
+                COLOR_TEXT_DIM
+            ))
+        );
+
+        // Configured client id: hint clears and browser opens the PKCE URL.
         for ch in "client-abc".chars() {
             app.handle_input(InputEvent::TextInput(ch));
         }
+        assert_eq!(app.settings_feedback(), None);
         let _ = app.tick_and_build_frame(0.016);
         let account = find_target(&app, &TapAction::AccountAction);
         let actions = tap_rect(&mut app, account);
@@ -6306,8 +6542,8 @@ mod tests {
                 _ => None,
             })
             .expect("login must open the browser");
-        assert!(url.contains("code_challenge="), "{url}");
-        assert!(url.contains("state="), "{url}");
+        assert!(url.as_str().contains("code_challenge="), "{url:?}");
+        assert!(url.as_str().contains("state="), "{url:?}");
         assert!(!app.spotify.is_logged_in());
         assert!(matches!(&app.account_status, AccountStatus::AuthInProgress));
     }

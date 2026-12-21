@@ -217,10 +217,71 @@ pub fn run() -> Result<(), String> {
     }
     app.set_insets(Insets::default());
 
+    // Capture Settings after tapping the account row with an empty Client ID
+    // (focused input + visible instruction row).
+    app.resize(WIDTH, HEIGHT, DPI_SCALE);
+    renderer.resize(WIDTH, HEIGHT);
+    app.set_screen(Screen::Settings);
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+    // Account row in logical dp at default insets: HEADER_H (38) + pad (10) + 2 * row (124) = 172..228.
+    // InputEvent carries physical px, so scale by DPI_SCALE.
+    let tap_x = (WIDTH as f32) * 0.5;
+    let tap_y = 200.0 * DPI_SCALE;
+    let _ = app.handle_input(spotifast_ui::app::InputEvent::PointerDown {
+        x: tap_x,
+        y: tap_y,
+        time_ms: 0,
+    });
+    let tap_actions = app.handle_input(spotifast_ui::app::InputEvent::PointerUp {
+        x: tap_x,
+        y: tap_y,
+        time_ms: 50,
+    });
+    if !tap_actions.contains(&spotifast_ui::app::PlatformAction::ShowSoftKeyboard)
+        || tap_actions
+            .iter()
+            .any(|action| matches!(action, spotifast_ui::app::PlatformAction::OpenBrowser(_)))
+    {
+        // Names only: OpenBrowser carries the authorize URL (state/challenge), R-SEC-4.
+        let names: Vec<&str> = tap_actions
+            .iter()
+            .map(|action| match action {
+                spotifast_ui::app::PlatformAction::OpenBrowser(_) => "OpenBrowser",
+                spotifast_ui::app::PlatformAction::ShowSoftKeyboard => "ShowSoftKeyboard",
+                spotifast_ui::app::PlatformAction::HideSoftKeyboard => "HideSoftKeyboard",
+                spotifast_ui::app::PlatformAction::RequestExit => "RequestExit",
+            })
+            .collect();
+        return Err(format!(
+            "10-settings-empty-client-hint.png: unexpected tap actions {names:?}"
+        ));
+    }
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+    for (id, tex) in app.take_pending_texture_uploads() {
+        renderer.upload_texture(id, &tex);
+    }
+    let (hint_list, _) = app.tick_and_build_frame(0.0);
+    assert_text_within_content(hint_list, WIDTH, HEIGHT, DPI_SCALE, Insets::default())
+        .map_err(|e| format!("10-settings-empty-client-hint.png: {e}"))?;
+    let hint_img = renderer.render(hint_list);
+    let hint_png = encode_png(&hint_img);
+    let hint_path = out_dir.join("10-settings-empty-client-hint.png");
+    fs::write(&hint_path, &hint_png).map_err(|e| format!("write {}: {e}", hint_path.display()))?;
+    println!(
+        "  {:<25} {:<38} {}x{} @{:.3}x | {:>4} cmds | {} B",
+        "10-settings-empty-client-hint.png",
+        "Settings empty Client ID hint",
+        WIDTH,
+        HEIGHT,
+        DPI_SCALE,
+        hint_list.cmds.len(),
+        hint_png.len()
+    );
+
     let _ = fs::remove_dir_all(&cache_dir);
     println!(
         "Wrote {} PNG screenshots to {}",
-        cases.len(),
+        cases.len() + 1,
         out_dir.display()
     );
     Ok(())

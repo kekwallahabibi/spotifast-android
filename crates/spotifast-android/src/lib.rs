@@ -118,12 +118,29 @@ pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKey
     }
 }
 
-/// Byte command for the main-thread IME self-pipe: show the keyboard.
+/// Routes `OpenBrowser` platform actions through `seam`. Returns `Some(ok)`
+/// when handled (`ok == false` means dispatch failed and the caller must emit
+/// `InputEvent::BrowserOpenFailed`), or `None` for non-browser actions.
+pub fn dispatch_browser_action(
+    action: &PlatformAction,
+    seam: &mut impl jni::BrowserOpenSeam,
+) -> Option<bool> {
+    match action {
+        PlatformAction::OpenBrowser(url) => Some(seam.open_browser(url.as_str())),
+        _ => None,
+    }
+}
+
+/// Byte command for the main-thread IME/browser self-pipe: show the keyboard.
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_SHOW: u8 = b'S';
-/// Byte command for the main-thread IME self-pipe: hide the keyboard.
+/// Byte command for the main-thread IME/browser self-pipe: hide the keyboard.
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_HIDE: u8 = b'H';
+/// Byte command for the main-thread IME/browser self-pipe: drain
+/// `pending_browser_urls` and launch `Intent.ACTION_VIEW` on the main UI thread.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_OPEN_BROWSER: u8 = b'B';
 
 /// Collapses a drained batch of IME pipe bytes to the last request
 /// (`None` when the batch held no command).
@@ -252,7 +269,8 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 
 #[cfg(target_os = "android")]
 mod platform {
-    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{AuthorizeUrl, InputEvent, Insets, PlatformAction, SpotifastApp};
+    use std::collections::VecDeque;
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::PathBuf;
@@ -268,7 +286,8 @@ mod platform {
     use crate::jni as jni_helpers;
     use crate::{
         coalesce_ime_bytes, is_oauth_callback_uri, key_event_to_input, motion_action_to_input,
-        nanos_to_ms, scroll_delta_to_input, DeepLinkDedup, IME_CMD_HIDE, IME_CMD_SHOW,
+        nanos_to_ms, scroll_delta_to_input, DeepLinkDedup, IME_CMD_HIDE, IME_CMD_OPEN_BROWSER,
+        IME_CMD_SHOW,
     };
 
     /// Self-pipe looper ident ('SWAK').
@@ -310,6 +329,31 @@ mod platform {
     /// `ANativeActivity.instance`. The event thread never touches this
     /// struct directly (it receives copies), so all fields are only
     /// accessed on the framework main thread.
+    /// Queue of URLs awaiting main-thread `Intent.ACTION_VIEW` launch, paired
+    /// with a monotonic id so a failed pipe write cannot pop a different URL.
+    #[derive(Default)]
+    struct PendingBrowserQueue {
+        next_id: u64,
+        urls: VecDeque<(u64, String)>,
+    }
+
+    /// Drops queued browser launches: once a deep link starts an OAuth
+    /// exchange, launching the old authorize URL would be stale (and a
+    /// second consent page for an already-consumed state).
+    fn discard_pending_browser_urls(pending: &Arc<Mutex<PendingBrowserQueue>>) {
+        match pending.lock() {
+            Ok(mut queue) => queue.urls.clear(),
+            Err(_) => log_error("discard browser urls failed: stage=queue_lock_poisoned"),
+        }
+    }
+
+    /// Drops browser launches still buffered in `actions`: they were produced
+    /// earlier in the same command batch and are not enqueued yet, so clearing
+    /// [`PendingBrowserQueue`] alone would not retire them.
+    fn retire_buffered_browser_actions(actions: &mut Vec<PlatformAction>) {
+        actions.retain(|action| !matches!(action, PlatformAction::OpenBrowser(_)));
+    }
+
     struct AppState {
         act: *mut ANativeActivity,
         activity_global: JObject,
@@ -319,6 +363,7 @@ mod platform {
         ime_read: c_int,
         /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
         ime_slot: *mut ImeCallbackSlot,
+        pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -353,8 +398,80 @@ mod platform {
         cache_dir: PathBuf,
         wake_read: c_int,
         ime_write: c_int,
+        pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
+    }
+
+    /// Main-thread browser-launch bridge backed by the existing `ime_pipe` and
+    /// `pending_browser_urls` queue (falls back to an event-thread JNI attach
+    /// only if `pipe2` or `ALooper_addFd` failed at `on_create`).
+    struct PipeBrowserSeam<'a> {
+        vm: *mut JavaVm,
+        activity_global: JObject,
+        ime_write: c_int,
+        pending_browser_urls: &'a Arc<Mutex<PendingBrowserQueue>>,
+    }
+
+    impl jni_helpers::BrowserOpenSeam for PipeBrowserSeam<'_> {
+        fn open_browser(&mut self, url: &str) -> bool {
+            // `on_create` closes the pipe and sets `ime_write = -1` before
+            // spawning the event thread whenever `pipe2`/`ALooper_addFd` fails,
+            // so a non-negative `ime_write` is guaranteed registered on the
+            // main looper.
+            if self.ime_write >= 0 {
+                let id = {
+                    let Ok(mut queue) = self.pending_browser_urls.lock() else {
+                        log_error("open_browser failed: stage=queue_lock_poisoned");
+                        return false;
+                    };
+                    queue.next_id = queue.next_id.wrapping_add(1);
+                    let id = queue.next_id;
+                    // Only the newest authorize URL may launch: starting this
+                    // attempt replaced the older one's PKCE, so a late consent
+                    // page for the old URL could only fail its callback.
+                    queue.urls.clear();
+                    queue.urls.push_back((id, url.to_string()));
+                    id
+                };
+                let byte = [IME_CMD_OPEN_BROWSER];
+                // SAFETY: ime_write is the write end of our O_NONBLOCK pipe,
+                // kept open until cb_on_destroy joins the event thread.
+                let written = unsafe { write(self.ime_write, byte.as_ptr() as *const c_void, 1) };
+                if written == 1 {
+                    return true;
+                }
+                // If the main thread already drained `id`, do not report a
+                // false failure for a launch that is already running.
+                if let Ok(mut queue) = self.pending_browser_urls.lock() {
+                    if let Some(pos) = queue.urls.iter().position(|(item_id, _)| *item_id == id) {
+                        queue.urls.remove(pos);
+                        log_error("open_browser failed: stage=pipe_write");
+                        return false;
+                    }
+                    return true;
+                }
+                log_error("open_browser failed: stage=pipe_write");
+                return false;
+            }
+            // Fallback when the main-thread pipe could not be registered at on_create.
+            // SAFETY: vm/activity_global come from onCreate; attach is balanced.
+            unsafe {
+                let Some(env_ptr) = jni_helpers::attach_current_thread(self.vm) else {
+                    log_error("open_browser failed: stage=attach_current_thread");
+                    return false;
+                };
+                let result = jni_helpers::open_browser(env_ptr, self.activity_global, url);
+                jni_helpers::detach_current_thread(self.vm);
+                match result {
+                    Ok(()) => true,
+                    Err(failure) => {
+                        log_error(&format!("open_browser failed: {failure}"));
+                        false
+                    }
+                }
+            }
+        }
     }
 
     /// Main-thread IME bridge backed by `ime_pipe` (with NDK fallback if the
@@ -473,9 +590,16 @@ mod platform {
             let api_level = (*act).sdk_version;
             let env = (*act).env;
             let activity_global = if env.is_null() {
+                log_error(
+                    "on_create: ANativeActivity.env is null; activity global ref unavailable",
+                );
                 std::ptr::null_mut()
             } else {
-                jni_helpers::new_global_ref(env, (*act).clazz)
+                let gref = jni_helpers::new_global_ref(env, (*act).clazz);
+                if gref.is_null() {
+                    log_error("on_create: NewGlobalRef(activity) returned null");
+                }
+                gref
             };
             // Never log the raw URI: it carries the OAuth code and state.
             let launch_uri = if env.is_null() {
@@ -515,6 +639,7 @@ mod platform {
                 }
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
+            let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -525,6 +650,7 @@ mod platform {
                 ime_write: ime_fds[1],
                 ime_read: ime_fds[0],
                 ime_slot: std::ptr::null_mut(),
+                pending_browser_urls: Arc::clone(&pending_browser_urls),
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
@@ -558,10 +684,10 @@ mod platform {
                         ime_slot.cast::<c_void>(),
                     )
                 };
-                if added < 0 {
+                if added != 1 {
                     // Without a registered fd the pipe would never be drained:
-                    // fall back to the thread-safe ANativeActivity IME calls.
-                    log_error("main-looper IME fd registration failed; using ANativeActivity");
+                    // fall back to ANativeActivity IME / event-thread browser open.
+                    log_error("main-looper pipe fd registration failed; disabling pipe");
                     close(ime_fds[0]);
                     close(ime_fds[1]);
                     (*raw_state).ime_read = -1;
@@ -578,6 +704,7 @@ mod platform {
                 cache_dir,
                 wake_read: fds[0],
                 ime_write,
+                pending_browser_urls,
                 rx,
                 shared,
             };
@@ -861,9 +988,11 @@ mod platform {
         }
     }
 
-    /// ALooper callback on the MAIN UI thread for soft-keyboard requests sent
-    /// from the event thread via `ime_pipe`. Runs `WindowInsetsController` /
-    /// `InputMethodManager` strictly on the UI thread (zero Java, zero DEX).
+    /// ALooper callback on the MAIN UI thread for soft-keyboard and
+    /// browser-open requests sent from the event thread via `ime_pipe`. Runs
+    /// `WindowInsetsController` / `InputMethodManager` and
+    /// `Activity.startActivity(Intent.ACTION_VIEW)` strictly on the UI thread
+    /// (zero Java, zero DEX).
     unsafe extern "C" fn ime_callback(fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
         if fd < 0 || data.is_null() {
             return 0;
@@ -879,6 +1008,7 @@ mod platform {
             return 1;
         }
         let mut latest: Option<bool> = None;
+        let mut drain_browser = false;
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -887,8 +1017,49 @@ mod platform {
             if n <= 0 {
                 break;
             }
-            if let Some(request) = coalesce_ime_bytes(&buf[..n as usize]) {
+            let chunk = &buf[..n as usize];
+            if let Some(request) = coalesce_ime_bytes(chunk) {
                 latest = Some(request);
+            }
+            if chunk.contains(&IME_CMD_OPEN_BROWSER) {
+                drain_browser = true;
+            }
+        }
+        if drain_browser {
+            // SAFETY: `state` was loaded non-null above on the main thread and
+            // cb_on_destroy clears the slot before dropping AppState.
+            unsafe {
+                let state = &*state;
+                let mut queue = match state.pending_browser_urls.lock() {
+                    Ok(queue) => queue,
+                    Err(poisoned) => {
+                        // The queue survives a panicking holder; recovering it
+                        // keeps each failed launch tied to its own URL instead
+                        // of a blind cancellation of the current attempt.
+                        log_error("open_browser failed: stage=queue_lock_poisoned");
+                        poisoned.into_inner()
+                    }
+                };
+                let urls: Vec<String> = queue.urls.drain(..).map(|(_, url)| url).collect();
+                drop(queue);
+                let act = state.act;
+                let env = if act.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    (*act).env
+                };
+                for url in urls {
+                    match jni_helpers::open_browser(env, state.activity_global, &url) {
+                        Ok(()) => {}
+                        Err(failure) => {
+                            // Log stage + exception class only; never the URL (R-SEC-4).
+                            log_error(&format!("open_browser failed: {failure}"));
+                            state.send(Command::Input(InputEvent::BrowserOpenFailed(
+                                AuthorizeUrl::new(url),
+                            )));
+                        }
+                    }
+                }
             }
         }
         if let Some(show) = latest {
@@ -1010,8 +1181,9 @@ mod platform {
     }
 
     /// Dispatches platform actions returned by `SpotifastApp::handle_input`.
-    /// JNI browser/keyboard-fallback actions need a thread-local env; it is
-    /// attached once per batch and detached afterwards.
+    /// Soft-keyboard and `OpenBrowser` actions marshal onto the main UI thread
+    /// through `ime_pipe` when registered (falling back to event-thread
+    /// dispatch only if `pipe2`/`ALooper_addFd` failed at `on_create`).
     fn dispatch_actions(
         actions: &[PlatformAction],
         app: &mut SpotifastApp,
@@ -1019,39 +1191,36 @@ mod platform {
         vm: *mut JavaVm,
         activity_global: JObject,
         ime_write: c_int,
+        pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
     ) {
         let mut ime = PipeImeSeam { act, ime_write };
-        let mut env: Option<*mut JEnv> = None;
-        let mut attach = |vm: *mut JavaVm| -> Option<*mut JEnv> {
-            if let Some(existing) = env {
-                return Some(existing);
-            }
-            // SAFETY: vm is the framework JavaVM recorded at onCreate.
-            let attached = unsafe { jni_helpers::attach_current_thread(vm) };
-            env = attached;
-            attached
+        let mut browser = PipeBrowserSeam {
+            vm,
+            activity_global,
+            ime_write,
+            pending_browser_urls,
         };
 
         for action in actions {
             if crate::dispatch_ime_action(action, &mut ime) {
                 continue;
             }
-            match action {
-                PlatformAction::OpenBrowser(url) => {
-                    if let Some(env_ptr) = attach(vm) {
-                        // SAFETY: env is this thread's attached JNIEnv and
-                        // activity_global is a global ref usable from any thread.
-                        let ok =
-                            unsafe { jni_helpers::open_browser(env_ptr, activity_global, url) };
-                        if !ok {
-                            log_error("open_browser (ACTION_VIEW) failed");
-                            // Tell the UI so a pending login is not left
-                            // waiting for a browser that never opened.
-                            let _ = app.handle_input(InputEvent::BrowserOpenFailed);
-                        }
+            if let Some(dispatched) = crate::dispatch_browser_action(action, &mut browser) {
+                if !dispatched {
+                    // Tell the UI so a pending login is not left waiting for
+                    // a browser request that could not be dispatched. The URL
+                    // identifies the attempt, so a late failure of an older
+                    // one cannot cancel a newer login.
+                    if let PlatformAction::OpenBrowser(url) = action {
+                        let _ = app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
                     }
                 }
-                PlatformAction::ShowSoftKeyboard | PlatformAction::HideSoftKeyboard => {}
+                continue;
+            }
+            match action {
+                PlatformAction::OpenBrowser(_)
+                | PlatformAction::ShowSoftKeyboard
+                | PlatformAction::HideSoftKeyboard => {}
                 PlatformAction::RequestExit => {
                     // SAFETY: act is the framework activity recorded at onCreate.
                     unsafe {
@@ -1060,12 +1229,6 @@ mod platform {
                         }
                     }
                 }
-            }
-        }
-        if env.is_some() {
-            // SAFETY: this thread attached above and has not detached yet.
-            unsafe {
-                jni_helpers::detach_current_thread(vm);
             }
         }
     }
@@ -1318,6 +1481,7 @@ mod platform {
             cache_dir,
             wake_read,
             ime_write,
+            pending_browser_urls,
             rx,
             shared,
         } = args;
@@ -1423,6 +1587,8 @@ mod platform {
                             // (standard launch mode) is only visible here.
                             let intent_uri = read_intent_data_uri(vm, activity_global);
                             if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
+                                discard_pending_browser_urls(&pending_browser_urls);
+                                retire_buffered_browser_actions(&mut actions);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                             // The activity underneath a callback instance must
@@ -1437,6 +1603,8 @@ mod platform {
                         }
                         Command::DeepLink(uri) => {
                             if deep_links.accept(&uri) {
+                                discard_pending_browser_urls(&pending_browser_urls);
+                                retire_buffered_browser_actions(&mut actions);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
@@ -1444,7 +1612,15 @@ mod platform {
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(&actions, &mut app, act, vm, activity_global, ime_write);
+                    dispatch_actions(
+                        &actions,
+                        &mut app,
+                        act,
+                        vm,
+                        activity_global,
+                        ime_write,
+                        &pending_browser_urls,
+                    );
                 }
 
                 if !destroyed && !paused {
@@ -1535,6 +1711,7 @@ mod tests {
         AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL,
         AMOTION_EVENT_ACTION_UP,
     };
+    use spotifast_ui::app::AuthorizeUrl;
 
     #[test]
     fn keycode_to_char_maps_letters_digits_and_punct() {
@@ -1594,6 +1771,11 @@ mod tests {
             coalesce_ime_bytes(&[IME_CMD_HIDE, b'?', IME_CMD_SHOW]),
             Some(true)
         );
+        // Browser-open bytes share the pipe without altering IME state.
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_SHOW, IME_CMD_OPEN_BROWSER]),
+            Some(true)
+        );
         // A batch without a known command changes nothing.
         assert_eq!(coalesce_ime_bytes(&[0, b'X']), None);
     }
@@ -1626,6 +1808,56 @@ mod tests {
             &mut seam
         ));
         assert_eq!(seam.events, vec!["show", "hide"]);
+    }
+
+    #[test]
+    fn browser_action_routes_through_seam_and_reports_failure() {
+        struct RecordingBrowser {
+            urls: Vec<String>,
+            ok: bool,
+        }
+        impl jni::BrowserOpenSeam for RecordingBrowser {
+            fn open_browser(&mut self, url: &str) -> bool {
+                self.urls.push(url.to_string());
+                self.ok
+            }
+        }
+
+        let mut ok_seam = RecordingBrowser {
+            urls: Vec::new(),
+            ok: true,
+        };
+        assert_eq!(
+            dispatch_browser_action(&PlatformAction::ShowSoftKeyboard, &mut ok_seam),
+            None
+        );
+        assert_eq!(
+            dispatch_browser_action(
+                &PlatformAction::OpenBrowser(AuthorizeUrl::new(
+                    "https://accounts.spotify.com/authorize"
+                )),
+                &mut ok_seam
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            ok_seam.urls,
+            vec!["https://accounts.spotify.com/authorize".to_string()]
+        );
+
+        let mut fail_seam = RecordingBrowser {
+            urls: Vec::new(),
+            ok: false,
+        };
+        assert_eq!(
+            dispatch_browser_action(
+                &PlatformAction::OpenBrowser(AuthorizeUrl::new(
+                    "https://accounts.spotify.com/authorize"
+                )),
+                &mut fail_seam
+            ),
+            Some(false)
+        );
     }
 
     #[test]
