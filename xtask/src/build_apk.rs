@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// NDK pinned by the project contract.
-const NDK_VERSION: &str = "27.2.12479018";
+const NDK_VERSION: &str = "28.2.13676358";
 /// Android SDK build-tools used for aapt2/zipalign/apksigner.
 const BUILD_TOOLS_VERSION: &str = "35.0.0";
 /// Android platform jar linked against.
