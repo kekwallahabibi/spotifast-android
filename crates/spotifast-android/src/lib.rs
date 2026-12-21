@@ -28,9 +28,8 @@ use ffi::{
     AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
     AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
     AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
-    AMOTION_EVENT_ACTION_POINTER_INDEX_MASK, AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT,
-    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
+    AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -241,29 +240,75 @@ impl Default for ImeInsetWatch {
     }
 }
 
-/// Converts a raw `AMotionEvent_getAction` value plus pointer position into a
-/// UI input event. The action is masked internally and the pointer-index bits
-/// select which finger the gesture follows. `CANCEL` maps to
-/// [`InputEvent::PointerCancel`]: the gesture is over but it was not a
-/// completed tap.
+/// Converts a masked motion action plus pointer position into a UI input
+/// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
+/// but it was not a completed tap.
+///
+/// The pointer to read is chosen by [`gesture_pointer_index`] first; secondary
+/// finger actions produce nothing here.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
-    let masked = action & AMOTION_EVENT_ACTION_MASK;
-    let index = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
-        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-    match masked {
+    match action & AMOTION_EVENT_ACTION_MASK {
         AMOTION_EVENT_ACTION_DOWN => Some(InputEvent::PointerDown { x, y, time_ms }),
         AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
         AMOTION_EVENT_ACTION_UP => Some(InputEvent::PointerUp { x, y, time_ms }),
         AMOTION_EVENT_ACTION_CANCEL => Some(InputEvent::PointerCancel),
-        // A secondary finger never moves the gesture anchor or ends the
-        // gesture while another finger remains.
-        AMOTION_EVENT_ACTION_POINTER_DOWN => None,
-        // When the pointer at index 0 lifts, the remaining finger takes over
-        // index 0: cancel instead of jumping to it. The final ACTION_UP then
-        // closes the already-cancelled pointer state without a tap.
-        AMOTION_EVENT_ACTION_POINTER_UP if index == 0 => Some(InputEvent::PointerCancel),
-        AMOTION_EVENT_ACTION_POINTER_UP => None,
         _ => None,
+    }
+}
+
+/// One step of a touch gesture decided by [`gesture_pointer_index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureStep {
+    /// Follow the pointer at this index of the current event.
+    Pointer(usize),
+    /// The pointer that owned the gesture is gone: cancel it.
+    Cancel,
+    /// The event belongs to a secondary finger or an unrelated action.
+    Ignore,
+}
+
+/// Decides which pointer of a motion event a gesture follows, by pointer ID.
+///
+/// Android pointer *indices* are compacted when a pointer lifts, so index 0
+/// can become a different finger; pointer IDs stay with the finger for the
+/// whole gesture. `active` is the gesture's pointer ID (`None` before a down).
+pub fn gesture_pointer_index(
+    active: &mut Option<i32>,
+    masked_action: i32,
+    action_index: usize,
+    ids: &[i32],
+) -> GestureStep {
+    let index_of =
+        |id: Option<i32>, ids: &[i32]| id.and_then(|id| ids.iter().position(|&other| other == id));
+    match masked_action {
+        AMOTION_EVENT_ACTION_DOWN => {
+            *active = ids.first().copied();
+            if ids.is_empty() {
+                GestureStep::Ignore
+            } else {
+                GestureStep::Pointer(0)
+            }
+        }
+        AMOTION_EVENT_ACTION_MOVE => {
+            index_of(*active, ids).map_or(GestureStep::Ignore, GestureStep::Pointer)
+        }
+        AMOTION_EVENT_ACTION_UP => {
+            let index = index_of(*active, ids).or(if ids.is_empty() { None } else { Some(0) });
+            *active = None;
+            index.map_or(GestureStep::Ignore, GestureStep::Pointer)
+        }
+        AMOTION_EVENT_ACTION_CANCEL => {
+            *active = None;
+            GestureStep::Cancel
+        }
+        AMOTION_EVENT_ACTION_POINTER_DOWN => GestureStep::Ignore,
+        AMOTION_EVENT_ACTION_POINTER_UP
+            if active.is_some() && *active == ids.get(action_index).copied() =>
+        {
+            *active = None;
+            GestureStep::Cancel
+        }
+        _ => GestureStep::Ignore,
     }
 }
 
@@ -423,7 +468,7 @@ mod platform {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -434,10 +479,10 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        classify_callback_intent, coalesce_ime_bytes, key_event_to_input, motion_action_to_input,
-        nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent, DeepLinkDedup,
-        ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS, IME_CMD_OPEN_BROWSER,
-        IME_CMD_PASTE, IME_CMD_SHOW,
+        classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
+        motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
+        DeepLinkDedup, GestureStep, ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
+        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW,
     };
 
     /// Self-pipe looper ident ('SWAK').
@@ -449,6 +494,8 @@ mod platform {
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
+    /// Upper bound on pointers read per motion event into the gesture tracker.
+    const MAX_GESTURE_POINTERS: usize = 16;
     /// Hold time (ms) that turns a still press on a text field into the paste
     /// gesture (the phone affordance; the IME's own menu is unreadable via
     /// the NDK, R-AND-9).
@@ -527,6 +574,10 @@ mod platform {
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
+        /// Pointer ID the current touch gesture follows (`-1` when none).
+        /// Input callbacks run on the main thread; the atomic keeps the
+        /// `&AppState` access sound if that ever changes.
+        active_pointer: AtomicI32,
     }
 
     /// Main-thread IME callback context passed to `ALooper_addFd`.
@@ -842,6 +893,7 @@ mod platform {
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
+                active_pointer: AtomicI32::new(-1),
             });
 
             // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
@@ -1410,12 +1462,39 @@ mod platform {
                             None => 0,
                         };
                     }
-                    if AMotionEvent_getPointerCount(event) == 0 {
+                    let count = AMotionEvent_getPointerCount(event);
+                    if count == 0 {
                         return 0;
                     }
-                    let x = AMotionEvent_getX(event, 0);
-                    let y = AMotionEvent_getY(event, 0);
-                    match motion_action_to_input(raw_action, x, y, time_ms) {
+                    // Pointer IDs of this event in index order: indices are
+                    // compacted when a finger lifts, IDs are not.
+                    let mut ids = [0i32; MAX_GESTURE_POINTERS];
+                    let pointers = count.min(MAX_GESTURE_POINTERS);
+                    for (index, id) in ids.iter_mut().enumerate().take(pointers) {
+                        *id = AMotionEvent_getPointerId(event, index);
+                    }
+                    let action_index = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    let mut active = match state.active_pointer.load(Ordering::Relaxed) {
+                        id if id < 0 => None,
+                        id => Some(id),
+                    };
+                    let step =
+                        gesture_pointer_index(&mut active, masked, action_index, &ids[..pointers]);
+                    state
+                        .active_pointer
+                        .store(active.unwrap_or(-1), Ordering::Relaxed);
+                    let input = match step {
+                        GestureStep::Cancel => Some(InputEvent::PointerCancel),
+                        GestureStep::Ignore => None,
+                        GestureStep::Pointer(index) => {
+                            let x = AMotionEvent_getX(event, index);
+                            let y = AMotionEvent_getY(event, index);
+                            motion_action_to_input(masked, x, y, time_ms)
+                        }
+                    };
+                    match input {
                         Some(input) => {
                             state.send(Command::Input(input));
                             1
@@ -2409,26 +2488,64 @@ mod tests {
             motion_action_to_input(AMOTION_EVENT_ACTION_CANCEL, 5.0, 6.0, 7),
             Some(InputEvent::PointerCancel)
         );
-        // A secondary finger is ignored: it must not restart the press
-        // anchor (its coordinates are pointer 0's) or end the gesture while
-        // another finger remains.
+        // Secondary-finger actions are resolved by gesture_pointer_index:
+        // they produce no input event on their own.
         let pointer_down_second = AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8);
         assert_eq!(
             motion_action_to_input(pointer_down_second, 0.0, 0.0, 0),
             None
         );
-        let pointer_up_second = AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8);
-        assert_eq!(motion_action_to_input(pointer_up_second, 0.0, 0.0, 0), None);
-        // When the pointer at index 0 lifts, the remaining finger takes over
-        // index 0: the gesture is cancelled instead of jumping to it.
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_POINTER_UP, 0.0, 0.0, 0),
-            Some(InputEvent::PointerCancel)
+            None
         );
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_SCROLL, 0.0, 0.0, 0),
             None
         );
+    }
+
+    #[test]
+    fn gesture_pointer_follows_the_initiating_finger_by_id() {
+        let mut active = None;
+        // Primary finger (id 7) goes down at index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_DOWN, 0, &[7]),
+            GestureStep::Pointer(0)
+        );
+        assert_eq!(active, Some(7));
+        // A second finger (id 9) is ignored: the anchor stays on 7.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_DOWN, 1, &[7, 9]),
+            GestureStep::Ignore
+        );
+        // The second finger lifts first: ignored, 7 keeps index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_UP, 1, &[7, 9]),
+            GestureStep::Ignore
+        );
+        // Moves resolve the active ID even if its index changed.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_MOVE, 0, &[9, 7]),
+            GestureStep::Pointer(1)
+        );
+        // The primary lifts while 9 remains: cancel instead of jumping to the
+        // finger that now owns index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_UP, 1, &[9, 7]),
+            GestureStep::Cancel
+        );
+        assert_eq!(active, None);
+        // The remaining finger's moves and final up are not attributed to it.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_MOVE, 0, &[9]),
+            GestureStep::Ignore
+        );
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_UP, 0, &[9]),
+            GestureStep::Pointer(0)
+        );
+        assert_eq!(active, None);
     }
 
     #[test]
