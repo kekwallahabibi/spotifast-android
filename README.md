@@ -17,9 +17,9 @@ Spotify has no generic third-party login, so Spotifast signs in through **your o
 3. **Description:** anything.
 4. **Redirect URIs:** add exactly `spotifast://callback` — byte-for-byte, no trailing slash.
 5. Tick **Web API**, accept the terms, and **Save**.
-6. On the app page copy the **Client ID**. In Spotifast open **Settings**, paste or type it into the **Client ID** field, then **Sign in with Spotify** and approve once in the browser.
+6. On the app page copy the **Client ID**. In Spotifast open **Settings**, paste or type it into the **Client ID** field, then **Log in with Spotify** and approve once in the browser.
 
-Tokens are stored on-device only and refresh automatically; you only re-consent if a refresh token expires (Spotify refresh tokens last roughly 6 months).
+Tokens are stored on-device only and refresh automatically; you only re-consent when a refresh token expires (Spotify refresh tokens last roughly 6 months) or is revoked (e.g. you remove the app's access in your Spotify account settings).
 
 **Personal tier reality:** a Personal-tier app is usable only by the registering owner plus up to 5 allowlisted users (dashboard **User Management**). Premium is required to control playback (Connect). There is no public distribution on Personal tier.
 
