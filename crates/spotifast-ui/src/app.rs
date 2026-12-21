@@ -1188,11 +1188,10 @@ impl SpotifastApp {
             }
             InputEvent::BrowserOpenFailed(url) => {
                 // Only the outstanding attempt may be cancelled: a failure of
-                // an older attempt can arrive after a retry started.
-                if self.pending_authorize_url.as_ref() == Some(&url)
-                    && matches!(self.account_status, AccountStatus::AuthInProgress)
-                    && !self.login_in_flight
-                {
+                // an older attempt can arrive after a retry started. A resume
+                // may already have shown a generic error; the identified
+                // failure replaces it with the browser-specific one.
+                if self.pending_authorize_url.as_ref() == Some(&url) && !self.login_in_flight {
                     self.retire_browser_attempt();
                     self.client_id_hint = false;
                     self.account_status = AccountStatus::AuthError(
@@ -1412,13 +1411,12 @@ impl SpotifastApp {
                 } else if matches!(self.account_status, AccountStatus::AuthInProgress)
                     && !self.login_in_flight
                 {
-                    // A browser round-trip that produced no session (denied,
-                    // malformed callback, or a launch whose failure has not
-                    // arrived yet) must not leave the UI waiting nor its
-                    // verifier on disk. While the worker is still exchanging
-                    // the code, the in-progress state is correct and its
-                    // result resolves it.
-                    self.retire_browser_attempt();
+                    // A browser round-trip that produced no session must not
+                    // leave the UI waiting. The attempt itself stays alive:
+                    // its consent page may still be open, and a real launch
+                    // failure arrives later with its own identity. While the
+                    // worker is still exchanging the code, the in-progress
+                    // state is correct and its result resolves it.
                     self.account_status =
                         AccountStatus::AuthError("Login was not completed. Try again.".to_string());
                 } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
@@ -1436,13 +1434,6 @@ impl SpotifastApp {
                         Some(format!("Could not verify the saved session: {err}"));
                     self.profile_warning = false;
                 } else {
-                    // The failed check says nothing about an outstanding
-                    // browser attempt: it still ends without a session.
-                    if matches!(self.account_status, AccountStatus::AuthInProgress)
-                        && !self.login_in_flight
-                    {
-                        self.retire_browser_attempt();
-                    }
                     self.account_status = AccountStatus::AuthError(format!(
                         "Saved session could not be loaded: {err}"
                     ));
@@ -6312,20 +6303,33 @@ mod tests {
         assert!(matches!(app.account_status, AccountStatus::LoggedOut));
 
         // A browser round-trip that produced no session must not leave the
-        // UI waiting forever, nor its pending verifier on disk.
+        // UI waiting, but the attempt stays alive: its consent page may
+        // still be open in the browser.
         app.spotify
             .update_settings(|settings| settings.client_id = "client-abc".into());
         let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
         app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
-        app.pending_authorize_url = Some(url);
+        app.pending_authorize_url = Some(url.clone());
         app.account_status = AccountStatus::AuthInProgress;
         app.on_resume();
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
-        assert!(app.spotify.pending_pkce().is_none());
-        assert!(app.pending_login_state.is_none());
-        assert!(app.pending_authorize_url.is_none());
+        assert!(app.spotify.pending_pkce().is_some());
+        assert!(app.pending_authorize_url.is_some());
 
-        // The same retirement happens when the disk check itself fails.
+        // A real launch failure arrives later with its identity: it retires
+        // the attempt and replaces the generic resume error.
+        app.handle_input(InputEvent::BrowserOpenFailed(url));
+        assert!(app.spotify.pending_pkce().is_none());
+        assert!(app.pending_authorize_url.is_none());
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Could not open the browser. Check that one is installed.".to_string(),
+                COLOR_ERROR
+            ))
+        );
+
+        // A failed disk check does not retire the attempt either.
         let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
         app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
         app.pending_authorize_url = Some(url);
@@ -6333,8 +6337,7 @@ mod tests {
         std::fs::write(empty.path().join("tokens.bin"), b"corrupt").unwrap();
         app.on_resume();
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
-        assert!(app.spotify.pending_pkce().is_none());
-        assert!(app.pending_authorize_url.is_none());
+        assert!(app.spotify.pending_pkce().is_some());
     }
 
     #[test]
