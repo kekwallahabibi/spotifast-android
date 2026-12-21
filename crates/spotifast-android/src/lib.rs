@@ -245,14 +245,15 @@ impl Default for ImeInsetWatch {
 /// but it was not a completed tap.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
     match action & AMOTION_EVENT_ACTION_MASK {
-        AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
-            Some(InputEvent::PointerDown { x, y, time_ms })
-        }
+        AMOTION_EVENT_ACTION_DOWN => Some(InputEvent::PointerDown { x, y, time_ms }),
         AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
-        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP => {
-            Some(InputEvent::PointerUp { x, y, time_ms })
-        }
+        AMOTION_EVENT_ACTION_UP => Some(InputEvent::PointerUp { x, y, time_ms }),
         AMOTION_EVENT_ACTION_CANCEL => Some(InputEvent::PointerCancel),
+        // Secondary fingers are ignored: a second touch must not restart the
+        // tap/long-press anchor (coordinates are pointer 0's) or end the
+        // gesture while another finger remains. The final ACTION_UP always
+        // arrives when the last finger lifts.
+        AMOTION_EVENT_ACTION_POINTER_DOWN | AMOTION_EVENT_ACTION_POINTER_UP => None,
         _ => None,
     }
 }
@@ -2399,16 +2400,16 @@ mod tests {
             motion_action_to_input(AMOTION_EVENT_ACTION_CANCEL, 5.0, 6.0, 7),
             Some(InputEvent::PointerCancel)
         );
-        // Pointer-index bits are masked off the action.
-        let pointer_down_second = AMOTION_EVENT_ACTION_DOWN | (1 << 8) | 5; // POINTER_DOWN with index 1
+        // A secondary finger is ignored: it must not restart the press
+        // anchor (its coordinates are pointer 0's) or end the gesture while
+        // another finger remains. The final ACTION_UP still arrives.
+        let pointer_down_second = AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8) | 5;
         assert_eq!(
             motion_action_to_input(pointer_down_second, 0.0, 0.0, 0),
-            Some(InputEvent::PointerDown {
-                x: 0.0,
-                y: 0.0,
-                time_ms: 0
-            })
+            None
         );
+        let pointer_up_second = AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8) | 5;
+        assert_eq!(motion_action_to_input(pointer_up_second, 0.0, 0.0, 0), None);
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_SCROLL, 0.0, 0.0, 0),
             None

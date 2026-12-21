@@ -487,7 +487,16 @@ impl SpotifyClient {
         //    Unreadable persisted credentials are treated as absent: a fresh
         //    explicit login retires them, and real I/O failures surface on save.
         let grant_before = auth::load_tokens(&self.data_dir).ok().flatten();
-        let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)?;
+        let tokens = auth::exchange_code_at(&self.http, token_url, &config, &code, &pkce.verifier)
+            .map_err(|err| match err {
+                // The token endpoint rejecting the exchange is the one stage
+                // where Client ID / redirect advice is correct. Later stages
+                // (the /me fetch) keep their own error.
+                SpotifyError::Api { status, .. } if status == 400 || status == 401 => {
+                    SpotifyError::Auth(format!("token endpoint rejected the login ({status})"))
+                }
+                other => other,
+            })?;
         let grant_after = auth::load_tokens(&self.data_dir).ok().flatten();
         if !same_optional_grant(grant_before.as_ref(), grant_after.as_ref()) {
             return Err(SpotifyError::Auth(

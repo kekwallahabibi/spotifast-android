@@ -149,6 +149,8 @@ impl WorkError {
                     fixed("Redirect URI mismatch. Use spotifast://callback.")
                 } else if message.starts_with("OAuth redirect is missing the authorization code") {
                     fixed("Spotify returned no login code. Try again.")
+                } else if message.starts_with("token endpoint rejected the login") {
+                    fixed("Login failed. Check Client ID and redirect URI.")
                 } else if message.starts_with("access_denied") {
                     fixed("Spotify login was cancelled. Tap Log in to retry.")
                 } else {
@@ -161,11 +163,6 @@ impl WorkError {
             // expired session: there was no session yet (R-AUTH-4 applies to
             // a stored grant, not to the login exchange).
             SpotifyError::InvalidGrant(_) => fixed("Login failed. Tap Log in again."),
-            // The token endpoint rejects a wrong Client ID or redirect with
-            // 400/401: name both, since the code exchange reached the server.
-            SpotifyError::Api {
-                status: 400 | 401, ..
-            } => fixed("Login failed. Check Client ID and redirect URI."),
             other => Self::from_spotify(other),
         }
     }
@@ -883,11 +880,19 @@ mod tests {
                 "Login failed. Tap Log in again.",
             ),
             (
-                SpotifyError::Api {
-                    status: 400,
-                    message: "Invalid client id".into(),
-                },
+                // A token-endpoint rejection is the only stage that warrants
+                // Client ID / redirect advice.
+                SpotifyError::Auth("token endpoint rejected the login (400)".into()),
                 "Login failed. Check Client ID and redirect URI.",
+            ),
+            (
+                // The same status from a later stage (the /me fetch) keeps
+                // the generic API message: the exchange already succeeded.
+                SpotifyError::Api {
+                    status: 401,
+                    message: "The access token expired".into(),
+                },
+                "Spotify API request failed",
             ),
         ];
         for (error, message) in cases {
