@@ -772,10 +772,14 @@ pub unsafe fn set_soft_keyboard_visible_jni(
                 if !controller.is_null() {
                     locals.push(controller);
                     let ctrl_class = get_object_class(env, controller);
-                    let type_class = find_class(env, "android/view/WindowInsets$Type");
-                    if !ctrl_class.is_null() && !type_class.is_null() {
+                    if !ctrl_class.is_null() {
                         locals.push(ctrl_class);
+                    }
+                    let type_class = find_class(env, "android/view/WindowInsets$Type");
+                    if !type_class.is_null() {
                         locals.push(type_class);
+                    }
+                    if !ctrl_class.is_null() && !type_class.is_null() {
                         let ime_fn = get_static_method_id(env, type_class, "ime", "()I");
                         let ime_mask = if !ime_fn.is_null() {
                             table(env)

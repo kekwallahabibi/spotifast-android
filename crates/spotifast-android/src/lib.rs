@@ -118,6 +118,28 @@ pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKey
     }
 }
 
+/// Byte command for the main-thread IME self-pipe: show the keyboard.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_SHOW: u8 = b'S';
+/// Byte command for the main-thread IME self-pipe: hide the keyboard.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_HIDE: u8 = b'H';
+
+/// Collapses a drained batch of IME pipe bytes to the last request
+/// (`None` when the batch held no command).
+#[cfg(any(target_os = "android", test))]
+fn coalesce_ime_bytes(bytes: &[u8]) -> Option<bool> {
+    let mut latest = None;
+    for &byte in bytes {
+        match byte {
+            IME_CMD_SHOW => latest = Some(true),
+            IME_CMD_HIDE => latest = Some(false),
+            _ => {}
+        }
+    }
+    latest
+}
+
 /// Converts a (masked) motion action plus pointer position into a UI input
 /// event. `CANCEL` maps to [`InputEvent::PointerUp`] because the app has no
 /// cancel variant and the gesture stream is over either way.
@@ -229,14 +251,14 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 
 #[cfg(target_os = "android")]
 mod platform {
+    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-
-    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
 
     use crate::aaudio_sink::AAudioSink;
     use crate::egl_gles3::{EglGlesRenderer, FrameOutcome};
@@ -244,8 +266,8 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        is_oauth_callback_uri, key_event_to_input, motion_action_to_input, nanos_to_ms,
-        scroll_delta_to_input, DeepLinkDedup,
+        coalesce_ime_bytes, is_oauth_callback_uri, key_event_to_input, motion_action_to_input,
+        nanos_to_ms, scroll_delta_to_input, DeepLinkDedup, IME_CMD_HIDE, IME_CMD_SHOW,
     };
 
     /// Self-pipe looper ident ('SWAK').
@@ -254,10 +276,6 @@ mod platform {
     const IDENT_INPUT: c_int = 0x5357_494e;
     /// Main-thread IME command pipe looper ident ('SIME').
     const IDENT_IME: c_int = 0x5349_4d45;
-    /// Byte command for main-thread IME pipe: show keyboard.
-    const IME_CMD_SHOW: u8 = b'S';
-    /// Byte command for main-thread IME pipe: hide keyboard.
-    const IME_CMD_HIDE: u8 = b'H';
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
@@ -298,9 +316,22 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         ime_read: c_int,
+        /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
+        ime_slot: *mut ImeCallbackSlot,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
+    }
+
+    /// Main-thread IME callback context passed to `ALooper_addFd`.
+    ///
+    /// Deliberately leaked: `android/looper.h` documents that the callback may
+    /// run one last time after `ALooper_removeFd`, so this cell must outlive
+    /// [`AppState`]. `state` is published and cleared on the framework main
+    /// thread, and the callback also runs only there, so a non-null load is
+    /// always a live target.
+    struct ImeCallbackSlot {
+        state: AtomicPtr<AppState>,
     }
 
     impl AppState {
@@ -338,15 +369,16 @@ mod platform {
                 let byte = [IME_CMD_SHOW];
                 // SAFETY: ime_write is the write end of our O_NONBLOCK pipe,
                 // kept open until cb_on_destroy joins the event thread.
-                unsafe {
-                    write(self.ime_write, byte.as_ptr() as *const c_void, 1);
+                let written = unsafe { write(self.ime_write, byte.as_ptr() as *const c_void, 1) };
+                if written == 1 {
+                    return;
                 }
-            } else {
-                // SAFETY: act is framework-provided; ANativeActivity_showSoftInput
-                // posts to the main thread internally.
-                unsafe {
-                    let _ = jni_helpers::show_soft_keyboard(self.act);
-                }
+                log_error("IME pipe write failed; falling back to ANativeActivity");
+            }
+            // SAFETY: act is framework-provided; ANativeActivity_showSoftInput
+            // posts to the main thread internally.
+            unsafe {
+                let _ = jni_helpers::show_soft_keyboard(self.act);
             }
         }
 
@@ -354,14 +386,15 @@ mod platform {
             if self.ime_write >= 0 {
                 let byte = [IME_CMD_HIDE];
                 // SAFETY: see show_soft_keyboard.
-                unsafe {
-                    write(self.ime_write, byte.as_ptr() as *const c_void, 1);
+                let written = unsafe { write(self.ime_write, byte.as_ptr() as *const c_void, 1) };
+                if written == 1 {
+                    return;
                 }
-            } else {
-                // SAFETY: see show_soft_keyboard.
-                unsafe {
-                    let _ = jni_helpers::hide_soft_keyboard(self.act);
-                }
+                log_error("IME pipe write failed; falling back to ANativeActivity");
+            }
+            // SAFETY: see show_soft_keyboard.
+            unsafe {
+                let _ = jni_helpers::hide_soft_keyboard(self.act);
             }
         }
     }
@@ -483,17 +516,58 @@ mod platform {
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
-            let mut state = Box::new(AppState {
+            let state = Box::new(AppState {
                 act,
                 activity_global,
                 wake_write: fds[1],
                 wake_read: fds[0],
                 ime_write: ime_fds[1],
                 ime_read: ime_fds[0],
+                ime_slot: std::ptr::null_mut(),
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
             });
+
+            // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
+            // lifecycle callbacks cannot run until `on_create` returns, and
+            // `cb_on_destroy` clears the IME slot, removes the main-looper fd,
+            // joins the event thread, nulls `(*act).instance`, and reclaims
+            // the box via `Box::from_raw` exactly once.
+            let raw_state = Box::into_raw(state);
+            (*act).instance = raw_state.cast::<c_void>();
+            // The slot is leaked on purpose (see `ImeCallbackSlot`): the looper
+            // may dispatch the callback once more after `ALooper_removeFd`.
+            let ime_slot = Box::into_raw(Box::new(ImeCallbackSlot {
+                state: AtomicPtr::new(raw_state),
+            }));
+            (*raw_state).ime_slot = ime_slot;
+            let mut ime_write = ime_fds[1];
+            if ime_fds[0] >= 0 {
+                let main_looper = ALooper_forThread();
+                let added = if main_looper.is_null() {
+                    -1
+                } else {
+                    ALooper_addFd(
+                        main_looper,
+                        ime_fds[0],
+                        IDENT_IME,
+                        ALOOPER_EVENT_INPUT,
+                        Some(ime_callback),
+                        ime_slot.cast::<c_void>(),
+                    )
+                };
+                if added < 0 {
+                    // Without a registered fd the pipe would never be drained:
+                    // fall back to the thread-safe ANativeActivity IME calls.
+                    log_error("main-looper IME fd registration failed; using ANativeActivity");
+                    close(ime_fds[0]);
+                    close(ime_fds[1]);
+                    (*raw_state).ime_read = -1;
+                    (*raw_state).ime_write = -1;
+                    ime_write = -1;
+                }
+            }
 
             let args = EventArgs {
                 act: act as usize,
@@ -502,7 +576,7 @@ mod platform {
                 api_level,
                 cache_dir,
                 wake_read: fds[0],
-                ime_write: ime_fds[1],
+                ime_write,
                 rx,
                 shared,
             };
@@ -510,28 +584,8 @@ mod platform {
                 .name("spotifast-event".to_string())
                 .spawn(move || event_loop(args))
             {
-                Ok(handle) => state.thread = Some(handle),
+                Ok(handle) => (*raw_state).thread = Some(handle),
                 Err(e) => log_error(&format!("failed to spawn event thread: {e}")),
-            }
-            // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
-            // lifecycle callbacks cannot run until `on_create` returns, and
-            // `cb_on_destroy` removes the main-looper fd, joins the event
-            // thread, nulls `(*act).instance`, and reclaims the box via
-            // `Box::from_raw` exactly once.
-            let raw_state = Box::into_raw(state);
-            (*act).instance = raw_state.cast::<c_void>();
-            if ime_fds[0] >= 0 {
-                let main_looper = ALooper_forThread();
-                if !main_looper.is_null() {
-                    ALooper_addFd(
-                        main_looper,
-                        ime_fds[0],
-                        IDENT_IME,
-                        ALOOPER_EVENT_INPUT,
-                        Some(ime_callback),
-                        raw_state.cast::<c_void>(),
-                    );
-                }
             }
             log_info("ANativeActivity_onCreate complete");
         }
@@ -626,8 +680,18 @@ mod platform {
             if !env.is_null() {
                 jni_helpers::delete_global_ref(env, state.activity_global);
             }
-            // Event thread has exited: detach main-thread IME fd before closing
-            // pipes and reclaiming `state`. Never release the borrowed main looper (R-AND-4).
+            // Event thread has exited: detach the main-thread IME fd before
+            // closing pipes and dropping `state`. Never release the borrowed
+            // main looper (R-AND-4).
+            if !state.ime_slot.is_null() {
+                // SAFETY: the slot is leaked in on_create and outlives
+                // AppState; clearing it first makes a final looper dispatch
+                // (see android/looper.h) observe no target. The slot itself is
+                // never freed.
+                (*state.ime_slot)
+                    .state
+                    .store(std::ptr::null_mut(), Ordering::Release);
+            }
             if state.ime_read >= 0 {
                 let main_looper = ALooper_forThread();
                 if !main_looper.is_null() {
@@ -803,27 +867,34 @@ mod platform {
         if fd < 0 || data.is_null() {
             return 0;
         }
+        // SAFETY: data is the leaked ImeCallbackSlot from on_create; it
+        // outlives AppState. The target is cleared on this same thread before
+        // teardown, so a non-null load is a live AppState.
+        let state = unsafe {
+            let slot = &*(data as *const ImeCallbackSlot);
+            slot.state.load(Ordering::Acquire)
+        };
+        if state.is_null() {
+            return 1;
+        }
         let mut latest: Option<bool> = None;
         let mut buf = [0u8; 64];
         loop {
-            // SAFETY: buf is valid and ime_read is O_NONBLOCK.
+            // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
+            // because teardown clears the slot before closing it.
             let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
             if n <= 0 {
                 break;
             }
-            for &byte in &buf[..n as usize] {
-                match byte {
-                    IME_CMD_SHOW => latest = Some(true),
-                    IME_CMD_HIDE => latest = Some(false),
-                    _ => {}
-                }
+            if let Some(request) = coalesce_ime_bytes(&buf[..n as usize]) {
+                latest = Some(request);
             }
         }
         if let Some(show) = latest {
-            // SAFETY: data is our AppState; this callback runs on the main
-            // thread and cb_on_destroy removes the fd before reclaiming AppState.
+            // SAFETY: `state` was loaded non-null above on the main thread and
+            // cb_on_destroy clears the slot before dropping AppState.
             unsafe {
-                let state = &*(data as *const AppState);
+                let state = &*state;
                 let act = state.act;
                 if !act.is_null() {
                     let env = (*act).env;
@@ -1508,6 +1579,22 @@ mod tests {
         );
         // Key-up never produces input.
         assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_UP, 30, 0), None);
+    }
+
+    #[test]
+    fn ime_bytes_coalesce_to_latest_command() {
+        assert_eq!(coalesce_ime_bytes(&[]), None);
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_SHOW]), Some(true));
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_SHOW, IME_CMD_HIDE]),
+            Some(false)
+        );
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_HIDE, b'?', IME_CMD_SHOW]),
+            Some(true)
+        );
+        // A batch without a known command changes nothing.
+        assert_eq!(coalesce_ime_bytes(&[0, b'X']), None);
     }
 
     #[test]

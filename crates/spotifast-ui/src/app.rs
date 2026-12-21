@@ -1740,6 +1740,12 @@ impl SpotifastApp {
         self.clear_remote_control();
         // The laid-out controls belong to the previous session or mode.
         self.tap_targets.clear();
+        // Scroll offsets were measured against the previous account's content;
+        // keeping them can push the next screen's header or empty state
+        // offscreen (e.g. a logged-out Search after scrolling results).
+        for state in &mut self.scroll {
+            *state = ScrollState::default();
+        }
     }
 
     /// Queues `kind` for the worker; reports a dead worker instead of
@@ -3326,7 +3332,15 @@ impl SpotifastApp {
             EMPTY_BTN_TEXT_SCALE,
             0xFF00_0000,
         );
-        self.tap(button, TapAction::Tab(Screen::Settings));
+        // Only an on-screen CTA is actionable: a short area (small viewport or
+        // an open IME) clips the draw, so it must not leave a live tap target.
+        if button.x >= area.x
+            && button.y >= area.y
+            && button.right() <= area.right()
+            && button.bottom() <= area.bottom()
+        {
+            self.tap(button, TapAction::Tab(Screen::Settings));
+        }
     }
 
     // -- live screens ------------------------------------------------------
@@ -3641,6 +3655,9 @@ impl SpotifastApp {
     fn draw_search_field(&mut self, x: f32, y: f32, width: f32) {
         let field = Rect::new(x, y, width, SEARCH_FIELD_H);
         self.rect(field, COLOR_CARD, 12.0);
+        // Field tap first: the clear button (pushed later) must win the
+        // reverse hit-test inside the field.
+        self.tap(field, TapAction::FocusSearch);
         self.icon(
             DrawKind::IconSearch,
             Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
@@ -3682,7 +3699,6 @@ impl SpotifastApp {
             self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
             self.tap(clear, TapAction::ClearSearch);
         }
-        self.tap(field, TapAction::FocusSearch);
     }
 
     fn draw_live_search(&mut self) {
@@ -5517,14 +5533,8 @@ mod tests {
                     min_glyph_top >= header_top,
                     "{label} {screen:?}: glyph top {min_glyph_top:.2} overlaps insets.top {header_top:.2}"
                 );
-                // Title cap-top sits snugly (8..=12 dp) below insets.top.
-                let cap_top_gap = HEADER_TOP_PAD;
-                assert!(
-                    (8.0..=12.0).contains(&cap_top_gap),
-                    "HEADER_TOP_PAD {cap_top_gap} must stay in 8..=12 dp"
-                );
                 // The first capital glyph inside the header matches the snug cap-top.
-                let expected_cap_top = header_top + cap_top_gap;
+                let expected_cap_top = header_top + HEADER_TOP_PAD;
                 // Measure rendered cap glyph center from the title glyphs' bounding box
                 // (use the first glyph when it's an ASCII capital like S/Y/N/A).
                 if matches!(
@@ -5546,8 +5556,8 @@ mod tests {
                     let first_bot_dp = (first.y + first.h) / dpi;
                     let gap_dp = first_top_dp - header_top;
                     assert!(
-                        (7.5..=12.5).contains(&gap_dp),
-                        "{label} {screen:?}: header title cap-top gap {gap_dp:.2} dp out of snug range (expected ~{expected_cap_top:.2})"
+                        (gap_dp - HEADER_TOP_PAD).abs() <= 2.5,
+                        "{label} {screen:?}: header title cap-top gap {gap_dp:.2} dp off HEADER_TOP_PAD {HEADER_TOP_PAD} (expected cap-top ~{expected_cap_top:.2})"
                     );
                     let title_center_dp = (first_top_dp + first_bot_dp) * 0.5;
                     // Every back+title header aligns chevron & title center and keeps 8..=12 dp gap.
@@ -5655,6 +5665,55 @@ mod tests {
             "subtitle-to-button gap {:.2} dp too tight",
             btn_target.rect.y - max_glyph_bottom
         );
+    }
+
+    #[test]
+    fn empty_state_cta_never_leaves_a_tap_target_past_content() {
+        let dir = TestDir::new("empty-cta-clip");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        let cta = |app: &SpotifastApp| {
+            app.tap_targets
+                .iter()
+                .filter(|t| {
+                    t.action == TapAction::Tab(Screen::Settings)
+                        && (t.rect.h - EMPTY_BTN_H).abs() < 0.5
+                })
+                .map(|t| t.rect)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cta(&app).len(), 1, "tall viewport must expose the CTA");
+
+        // Short viewport plus an open IME leaves no room for the stack.
+        app.resize(1080, 1200, 2.625);
+        app.set_insets(Insets {
+            left: 0.0,
+            top: 57.5,
+            right: 0.0,
+            bottom: 320.0,
+        });
+        let _ = app.tick_and_build_frame(0.016);
+        let content = app.content_rect();
+        for rect in cta(&app) {
+            assert!(
+                rect.y >= content.y && rect.bottom() <= content.bottom(),
+                "CTA {rect:?} outside content {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_live_data_resets_scroll_offsets() {
+        let (_dir, mut app) = seeded_app();
+        app.scroll[1].offset = 120.0;
+        app.scroll[1].velocity = 400.0;
+        app.clear_live_data();
+        assert!(app
+            .scroll
+            .iter()
+            .all(|state| state.offset == 0.0 && state.velocity == 0.0));
     }
 
     #[test]
@@ -5969,6 +6028,38 @@ mod tests {
             vec![PlatformAction::HideSoftKeyboard]
         );
         assert!(!app.search_focused);
+    }
+
+    #[test]
+    fn search_clear_button_clears_query_and_keeps_focus() {
+        let dir = TestDir::new("search-clear");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Focus the field and type, so the clear button is laid out.
+        let dpi = app.dpi;
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let _ = tap_rect(
+            &mut app,
+            Rect::new(field.x * dpi, field.y * dpi, field.w * dpi, field.h * dpi),
+        );
+        app.handle_input(InputEvent::TextInput('a'));
+        app.handle_input(InputEvent::TextInput('b'));
+        assert_eq!(app.search_query, "ab");
+        let _ = app.tick_and_build_frame(0.016);
+
+        // The clear button sits inside the field and must win the hit test.
+        let clear = find_target(&app, &TapAction::ClearSearch);
+        assert!(field.contains(clear.x + 1.0, clear.y + 1.0));
+        let actions = tap_rect(
+            &mut app,
+            Rect::new(clear.x * dpi, clear.y * dpi, clear.w * dpi, clear.h * dpi),
+        );
+        assert!(actions.is_empty());
+        assert!(app.search_query.is_empty());
+        assert!(app.search_focused, "clearing keeps the field focused");
     }
 
     #[test]

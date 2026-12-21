@@ -65,8 +65,11 @@ impl AtlasBucket {
 
     /// Rasterized em height in texels for this bucket.
     ///
-    /// Sized so title text (`scale = 1.9`, `em_ui = 13.33 dp`) stays at or
-    /// below 1:1 texel-to-pixel ratio for the bucket's target density.
+    /// Sized so title text (`scale = 1.9`, `em_ui = 13.33 dp`) is minified at
+    /// the bucket's representative density (Pixel-class 2.625x in [`Self::XHigh`]).
+    /// Exact bucket maxima can upscale slightly: up to ~5% in [`Self::Standard`]
+    /// and [`Self::High`], and [`Self::XHigh`] covers `dpi <= 3.15x` for titles
+    /// (`<= 2.7x` for the largest 2.2x UI text) before upscaling.
     pub const fn em_px(self) -> f32 {
         match self {
             Self::Standard => 36.0,
@@ -158,12 +161,53 @@ fn charset() -> Vec<char> {
     chars
 }
 
+/// Advance widths per face in UI pixels, sorted by code point.
+///
+/// Bucket-independent: measuring text only needs pen advances, so it must
+/// never rasterize a glyph atlas.
+fn build_advances() -> [Face; 2] {
+    let charset = charset();
+    let mut faces = [Face { glyphs: Vec::new() }, Face { glyphs: Vec::new() }];
+    for (face_index, bytes) in [REGULAR_TTF, BOLD_TTF].into_iter().enumerate() {
+        let font = TrueTypeFont::parse(bytes).expect("embedded Figtree parses");
+        let upem = f32::from(font.units_per_em());
+        let line_units = font.line_units() as f32;
+        // Em size in UI pixels such that one line is exactly LINE_HEIGHT.
+        let em_ui = if line_units > 0.0 {
+            LINE_HEIGHT * upem / line_units
+        } else {
+            LINE_HEIGHT
+        };
+        let ui_scale = em_ui / upem;
+        for &ch in &charset {
+            let mut gid = font.glyph_index(ch);
+            if gid == 0 {
+                gid = font.glyph_index('?');
+            }
+            faces[face_index].glyphs.push((
+                ch as u32,
+                Glyph {
+                    advance: f32::from(font.advance_width(gid)) * ui_scale,
+                    ..Glyph::default()
+                },
+            ));
+        }
+    }
+    faces
+}
+
+fn advances() -> &'static [Face; 2] {
+    static ADVANCES: OnceLock<[Face; 2]> = OnceLock::new();
+    ADVANCES.get_or_init(build_advances)
+}
+
 fn build_atlas(bucket: AtlasBucket) -> Atlas {
     let em_px = bucket.em_px();
     let atlas_width = bucket.atlas_width();
     let regular_font = TrueTypeFont::parse(REGULAR_TTF).expect("embedded Figtree Regular parses");
     let bold_font = TrueTypeFont::parse(BOLD_TTF).expect("embedded Figtree Bold parses");
     let charset = charset();
+    let metrics = advances();
     let mut faces = [Face { glyphs: Vec::new() }, Face { glyphs: Vec::new() }];
     let mut pending: Vec<PendingGlyph> = Vec::new();
 
@@ -180,29 +224,25 @@ fn build_atlas(bucket: AtlasBucket) -> Atlas {
         // Baked pixels -> UI pixels.
         let ratio = em_ui / em_px;
         let ascent = f32::from(font.ascent()) * ui_scale;
+        faces[face_index].glyphs = metrics[face_index].glyphs.clone();
 
-        for &ch in &charset {
+        for (slot, &ch) in charset.iter().enumerate() {
             let mut gid = font.glyph_index(ch);
             if gid == 0 {
                 gid = font.glyph_index('?');
             }
-            let advance = f32::from(font.advance_width(gid)) * ui_scale;
-            let mut glyph = Glyph {
-                advance,
-                ..Glyph::default()
-            };
             if let Some(raster) = font.rasterize(gid, em_px) {
+                let glyph = &mut faces[face_index].glyphs[slot].1;
                 glyph.x_off = raster.left as f32 * ratio;
                 glyph.y_off = ascent - raster.top as f32 * ratio;
                 glyph.w = raster.width as f32 * ratio;
                 glyph.h = raster.height as f32 * ratio;
                 pending.push(PendingGlyph {
                     face: face_index,
-                    slot: faces[face_index].glyphs.len(),
+                    slot,
                     raster,
                 });
             }
-            faces[face_index].glyphs.push((ch as u32, glyph));
         }
         debug_assert!(faces[face_index]
             .glyphs
@@ -307,7 +347,7 @@ fn measure_text_impl(text: &str, scale: f32, bold: bool) -> f32 {
     if scale <= 0.0 {
         return 0.0;
     }
-    let face = atlas().face(bold);
+    let face = &advances()[if bold { 1 } else { 0 }];
     let mut widest: f32 = 0.0;
     let mut line: f32 = 0.0;
     for ch in text.chars() {
@@ -533,11 +573,31 @@ mod tests {
     }
 
     #[test]
-    fn density_buckets_cover_rendered_em_without_upscaling() {
+    fn advance_metrics_match_every_atlas_bucket() {
+        for bucket in [AtlasBucket::Standard, AtlasBucket::High, AtlasBucket::XHigh] {
+            let atlas = atlas_for_bucket(bucket);
+            for (index, bold) in [false, true].into_iter().enumerate() {
+                for &(code, glyph) in &advances()[index].glyphs {
+                    let ch = char::from_u32(code).unwrap();
+                    let atlas_glyph = atlas.face(bold).glyph(ch).unwrap();
+                    assert!(
+                        (atlas_glyph.advance - glyph.advance).abs() < 1e-4,
+                        "{bucket:?} {ch:?} bold={bold}: atlas {} vs metrics {}",
+                        atlas_glyph.advance,
+                        glyph.advance
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn density_buckets_cover_rendered_em_at_representative_densities() {
         let upem = 1000.0_f32;
         let line_units = 1200.0_f32;
         let em_ui = LINE_HEIGHT * upem / line_units;
-        // Title text is 1.9x logical scale; atlas em must be >= rendered physical em.
+        // Title text is 1.9x logical scale; at these densities the bucket's em
+        // must be >= the rendered physical em (minified, never upscaled).
         for (dpi, expected_bucket) in [
             (1.0, AtlasBucket::Standard),
             (1.35, AtlasBucket::Standard),
@@ -554,6 +614,10 @@ mod tests {
                 bucket.em_px()
             );
         }
+        // Documented XHigh ceiling from `em_px`'s contract: beyond it the
+        // clamped display density upscales the atlas slightly.
+        assert!(AtlasBucket::XHigh.em_px() >= em_ui * 1.9 * 3.15);
+        assert!(AtlasBucket::XHigh.em_px() < em_ui * 1.9 * 3.3);
         // Higher density bucket produces a strictly higher-resolution bitmap
         // for the same glyph (accounting for the 1 px AA pad on each side)
         // while keeping logical UI metrics consistent.
