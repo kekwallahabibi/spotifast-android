@@ -151,6 +151,9 @@ pub enum InputEvent {
         y: f32,
         time_ms: u64,
     },
+    /// The platform cancelled the gesture (e.g. Android `ACTION_CANCEL`):
+    /// end it without activating a tap.
+    PointerCancel,
     Scroll {
         delta_y: f32,
     },
@@ -379,6 +382,12 @@ struct TextureRegistry {
     failed: HashSet<String>,
     /// Texture ids free for reuse.
     free_ids: Vec<u32>,
+    /// Density bucket the currently queued/uploaded glyph atlas belongs to.
+    atlas_bucket: font::AtlasBucket,
+    /// Display density passed to [`Self::set_dpi`].
+    atlas_dpi: f32,
+    /// True until the current bucket's atlas is drained for upload.
+    atlas_dirty: bool,
     pending: Vec<(u32, RgbaImage)>,
     next_id: u32,
 }
@@ -391,8 +400,24 @@ impl TextureRegistry {
             in_flight: HashSet::new(),
             failed: HashSet::new(),
             free_ids: Vec::new(),
-            pending: vec![(font::ATLAS_TEXTURE_ID, font::atlas_image().clone())],
+            atlas_bucket: font::AtlasBucket::for_dpi(1.0),
+            atlas_dpi: 1.0,
+            // Deferred until drain/resize so a phone starting at 2.625x never
+            // wastes cold-start time building the unused 1.0x atlas first.
+            atlas_dirty: true,
+            pending: Vec::new(),
             next_id: 2,
+        }
+    }
+
+    /// Updates the display density; only flags the glyph atlas for upload
+    /// when the discrete density bucket actually changes.
+    fn set_dpi(&mut self, dpi: f32) {
+        self.atlas_dpi = dpi;
+        let bucket = font::AtlasBucket::for_dpi(dpi);
+        if bucket != self.atlas_bucket {
+            self.atlas_bucket = bucket;
+            self.atlas_dirty = true;
         }
     }
 
@@ -483,12 +508,22 @@ impl TextureRegistry {
         self.free_ids.clear();
         self.next_id = 2;
         self.pending.clear();
-        self.pending
-            .push((font::ATLAS_TEXTURE_ID, font::atlas_image().clone()));
+        self.atlas_dirty = true;
     }
 
     fn take_pending(&mut self) -> Vec<(u32, RgbaImage)> {
-        std::mem::take(&mut self.pending)
+        let mut out = std::mem::take(&mut self.pending);
+        if self.atlas_dirty {
+            self.atlas_dirty = false;
+            out.insert(
+                0,
+                (
+                    font::ATLAS_TEXTURE_ID,
+                    font::atlas_image_for_dpi(self.atlas_dpi).clone(),
+                ),
+            );
+        }
+        out
     }
 
     /// Forgets queued artwork requests: results of a retired session are
@@ -553,7 +588,44 @@ fn auth_error_text(err: &SpotifyError) -> String {
 // Layout constants (logical pixels at dpi-independent scale)
 // ---------------------------------------------------------------------------
 
-const HEADER_H: f32 = 52.0;
+/// Snug material padding between `insets.top` and header title cap-top (dp).
+const HEADER_TOP_PAD: f32 = 10.0;
+/// Text scale of header titles across every screen.
+const HEADER_TITLE_SCALE: f32 = 1.9;
+/// Left inset of the back chevron tap target from `insets.left`.
+const HEADER_BACK_LEFT: f32 = 8.0;
+/// Width of the back chevron tap target.
+const HEADER_BACK_SIZE: f32 = 32.0;
+/// Drawn size of the back chevron icon (matches title cap height ~17.7 dp).
+const HEADER_BACK_ICON_SIZE: f32 = 24.0;
+/// Horizontal gap from back chevron tap target right edge to title glyph start.
+const HEADER_BACK_GAP: f32 = 10.0;
+/// Drawn size of the Home settings gear icon.
+const HEADER_GEAR_ICON_SIZE: f32 = 24.0;
+/// Width of the Home settings gear tap target.
+const HEADER_GEAR_SIZE: f32 = 36.0;
+/// Total header height below `insets.top`: snug top pad + cap-height + bottom pad.
+const HEADER_H: f32 = 38.0;
+/// Top padding inside Now Playing content above the `REMOTE` label.
+const NP_REMOTE_TOP_PAD: f32 = 0.0;
+/// Empty-state and placeholder stack constants (shared rhythm).
+const EMPTY_ICON_SIZE: f32 = 40.0;
+const EMPTY_TITLE_SCALE: f32 = 1.8;
+const EMPTY_SUBTITLE_SCALE: f32 = 1.1;
+/// Visual gap from empty-state icon bottom to title cap-top (dp).
+const EMPTY_ICON_TO_TITLE_GAP: f32 = 16.0;
+/// Visual gap from title descender bottom to subtitle cap-top (dp).
+const EMPTY_TITLE_TO_SUBTITLE_GAP: f32 = 5.5;
+/// Visual gap from subtitle descender bottom to CTA button top (dp).
+const EMPTY_SUBTITLE_TO_BTN_GAP: f32 = 22.0;
+const EMPTY_BTN_W: f32 = 188.0;
+const EMPTY_BTN_H: f32 = 44.0;
+const EMPTY_BTN_TEXT_SCALE: f32 = 1.2;
+/// Optical vertical center inside an empty-state area (just above geometric 0.50).
+const EMPTY_OPTICAL_CENTER_RATIO: f32 = 0.46;
+/// `IconLibrary` stroke bounds inside its normalized `[-1, 1]` square.
+const LIBRARY_ICON_TOP_NORM: f32 = 0.115; // (1.0 - (0.68 + 0.09)) * 0.5
+const LIBRARY_ICON_BOTTOM_NORM: f32 = 0.885; // (1.0 + (0.68 + 0.09)) * 0.5
 const TAB_H: f32 = 56.0;
 const MINI_H: f32 = 58.0;
 const ROW_H: f32 = 56.0;
@@ -875,6 +947,7 @@ impl SpotifastApp {
         self.width = width.max(1);
         self.height = height.max(1);
         self.dpi = dpi_scale.clamp(0.5, 4.0);
+        self.textures.set_dpi(self.dpi);
         self.draw_list.reset(self.width, self.height);
         self.draw_list.clear_color = COLOR_BG;
         self.clip = 0;
@@ -970,6 +1043,11 @@ impl SpotifastApp {
                 self.pointer.travel = 0.0;
                 self.dirty = true;
             }
+            InputEvent::PointerCancel => {
+                self.pointer.down = false;
+                self.pointer.travel = 0.0;
+                self.dirty = true;
+            }
             InputEvent::Scroll { delta_y } => {
                 if self.is_scrollable() {
                     let max = self.max_scroll();
@@ -980,18 +1058,28 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::TextInput(ch) => {
-                if self.client_id_focused && ch.is_ascii_graphic() {
-                    // Persisted on focus loss, not per keystroke: an fsync per
-                    // character would block the event loop.
-                    self.spotify
-                        .update_settings(|settings| settings.client_id.push(ch));
-                    self.dirty = true;
-                } else if self.screen == Screen::Search {
-                    self.search_focused = true;
+                if self.client_id_focused {
                     if ch == '\n' || ch == '\r' {
-                        // Enter searches immediately instead of debouncing.
+                        // Enter/Done commits the Client ID and dismisses the IME.
+                        self.client_id_focused = false;
+                        self.persist_settings();
+                        actions.push(PlatformAction::HideSoftKeyboard);
+                        self.dirty = true;
+                    } else if ch.is_ascii_graphic() {
+                        // Persisted on focus loss, not per keystroke: an fsync per
+                        // character would block the event loop.
+                        self.spotify
+                            .update_settings(|settings| settings.client_id.push(ch));
+                        self.dirty = true;
+                    }
+                } else if self.screen == Screen::Search {
+                    if ch == '\n' || ch == '\r' {
+                        // Enter searches immediately and dismisses the IME.
+                        self.search_focused = false;
                         self.dispatch_live_search();
+                        actions.push(PlatformAction::HideSoftKeyboard);
                     } else {
+                        self.search_focused = true;
                         self.search_query.push(ch);
                         self.search_changed();
                     }
@@ -1009,6 +1097,11 @@ impl SpotifastApp {
                 } else if self.screen == Screen::Search && self.search_focused {
                     self.search_query.pop();
                     self.search_changed();
+                    if self.search_query.is_empty() {
+                        // Results are gone: reset the retained offset, as the
+                        // clear button does, or the field stays under the header.
+                        self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
+                    }
                     self.dirty = true;
                 }
             }
@@ -1660,6 +1753,12 @@ impl SpotifastApp {
         self.clear_remote_control();
         // The laid-out controls belong to the previous session or mode.
         self.tap_targets.clear();
+        // Scroll offsets were measured against the previous account's content;
+        // keeping them can push the next screen's header or empty state
+        // offscreen (e.g. a logged-out Search after scrolling results).
+        for state in &mut self.scroll {
+            *state = ScrollState::default();
+        }
     }
 
     /// Queues `kind` for the worker; reports a dead worker instead of
@@ -2313,7 +2412,7 @@ impl SpotifastApp {
             .as_ref()
             .is_some_and(|playback| playback.track.is_some());
         let devices = state.devices.len() as f32;
-        8.0 // top inset, same as the draw
+        NP_REMOTE_TOP_PAD // top inset, same as the draw
             + 26.0 // remote label
             + art
             + 14.0
@@ -2412,10 +2511,36 @@ impl SpotifastApp {
             .rev()
             .find(|target| target.rect.contains(x, y))
             .map(|target| (target.rect, target.action.clone()));
-        match hit {
-            Some((rect, action)) => self.perform_action(action, rect, x),
-            None => Vec::new(),
+        let mut actions = Vec::new();
+        // Tapping outside the focused text field unfocuses it, persists
+        // Settings edits, and dismisses the IME (Rule 2: shared across fields).
+        let keeping_client_id = matches!(
+            hit.as_ref().map(|(_, action)| action),
+            Some(TapAction::FocusClientId)
+        ) || (matches!(
+            hit.as_ref().map(|(_, action)| action),
+            Some(TapAction::AccountAction)
+        ) && !self.spotify.is_logged_in()
+            && self.spotify.client_id().trim().is_empty());
+        if self.client_id_focused && !keeping_client_id {
+            self.client_id_focused = false;
+            self.persist_settings();
+            actions.push(PlatformAction::HideSoftKeyboard);
+            self.dirty = true;
         }
+        let keeping_search = matches!(
+            hit.as_ref().map(|(_, action)| action),
+            Some(TapAction::FocusSearch | TapAction::ClearSearch)
+        );
+        if self.search_focused && !keeping_search {
+            self.search_focused = false;
+            actions.push(PlatformAction::HideSoftKeyboard);
+            self.dirty = true;
+        }
+        if let Some((rect, action)) = hit {
+            actions.extend(self.perform_action(action, rect, x));
+        }
+        actions
     }
 
     fn perform_action(&mut self, action: TapAction, rect: Rect, x: f32) -> Vec<PlatformAction> {
@@ -2579,6 +2704,9 @@ impl SpotifastApp {
                 self.live_search = None;
                 self.search_requested.clear();
                 self.search_due = None;
+                // Results are gone: a retained offset would leave the field
+                // behind the header with nothing left to scroll.
+                self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
             }
             TapAction::OpenAlbum(album_id) => self.set_screen(Screen::AlbumDetail(album_id)),
             TapAction::OpenArtist(artist_id) => self.set_screen(Screen::ArtistDetail(artist_id)),
@@ -2716,19 +2844,37 @@ impl SpotifastApp {
     }
 
     fn text(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32) {
-        font::push_text(&mut self.draw_list, x, y, text, scale, color, 0.0);
+        font::push_text_with_dpi(&mut self.draw_list, x, y, text, scale, color, 0.0, self.dpi);
     }
 
     fn text_max(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32, max_w: f32) {
-        font::push_text(&mut self.draw_list, x, y, text, scale, color, max_w);
+        font::push_text_with_dpi(
+            &mut self.draw_list,
+            x,
+            y,
+            text,
+            scale,
+            color,
+            max_w,
+            self.dpi,
+        );
     }
 
     fn text_bold(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32) {
-        font::push_text_bold(&mut self.draw_list, x, y, text, scale, color, 0.0);
+        font::push_text_bold_with_dpi(&mut self.draw_list, x, y, text, scale, color, 0.0, self.dpi);
     }
 
     fn text_max_bold(&mut self, x: f32, y: f32, text: &str, scale: f32, color: u32, max_w: f32) {
-        font::push_text_bold(&mut self.draw_list, x, y, text, scale, color, max_w);
+        font::push_text_bold_with_dpi(
+            &mut self.draw_list,
+            x,
+            y,
+            text,
+            scale,
+            color,
+            max_w,
+            self.dpi,
+        );
     }
 
     fn text_center_bold(&mut self, cx: f32, y: f32, text: &str, scale: f32, color: u32) {
@@ -2849,14 +2995,31 @@ impl SpotifastApp {
             COLOR_BG,
             0.0,
         );
+        // Align title cap-top snugly below insets.top and center icons on the
+        // title's cap-height center so chevron, title, and gear share one axis.
+        let cap_top = insets.top + HEADER_TOP_PAD;
+        let cap_h = font::cap_height(HEADER_TITLE_SCALE);
+        let cap_center_y = cap_top + cap_h * 0.5;
+        let title_y = cap_top - font::cap_top_offset(HEADER_TITLE_SCALE);
         let back = !matches!(
             &self.screen,
             Screen::Home | Screen::Search | Screen::Library | Screen::Settings
         );
         if back {
-            let button = Rect::new(8.0 + insets.left, 12.0 + insets.top, 32.0, 32.0);
-            self.icon(DrawKind::IconBack, button, COLOR_TEXT);
-            self.tap(button, TapAction::Back);
+            let tap_rect = Rect::new(
+                insets.left + HEADER_BACK_LEFT,
+                insets.top,
+                HEADER_BACK_SIZE,
+                HEADER_H,
+            );
+            let icon_rect = Rect::new(
+                tap_rect.center().0 - HEADER_BACK_ICON_SIZE * 0.5,
+                cap_center_y - HEADER_BACK_ICON_SIZE * 0.5,
+                HEADER_BACK_ICON_SIZE,
+                HEADER_BACK_ICON_SIZE,
+            );
+            self.icon(DrawKind::IconBack, icon_rect, COLOR_TEXT);
+            self.tap(tap_rect, TapAction::Back);
         }
         let title = match &self.screen {
             Screen::Home => "Spotifast".to_string(),
@@ -2871,12 +3034,46 @@ impl SpotifastApp {
             Screen::ArtistDetail(_) => "Artist".to_string(),
             Screen::AddToPlaylist(_) => "Add to playlist".to_string(),
         };
-        let title_x = if back { 48.0 } else { PAD } + insets.left;
-        self.text_bold(title_x, 18.0 + insets.top, &title, 1.9, COLOR_TEXT);
+        let title_x = insets.left
+            + if back {
+                HEADER_BACK_LEFT + HEADER_BACK_SIZE + HEADER_BACK_GAP
+            } else {
+                PAD
+            };
+        let right_reserved = if matches!(&self.screen, Screen::Home) {
+            PAD + HEADER_GEAR_ICON_SIZE + 8.0
+        } else {
+            PAD
+        };
+        let title_max_w = (width - insets.right - right_reserved - title_x).max(0.0);
+        // `max_width <= 0` means "unlimited" to the text helper, which would
+        // overlap the gear/back controls: skip the title when no width remains.
+        if title_max_w > 0.0 {
+            self.text_max_bold(
+                title_x,
+                title_y,
+                &title,
+                HEADER_TITLE_SCALE,
+                COLOR_TEXT,
+                title_max_w,
+            );
+        }
         if matches!(&self.screen, Screen::Home) {
-            let gear = Rect::new(width - 44.0 - insets.right, 12.0 + insets.top, 28.0, 28.0);
-            self.icon(DrawKind::IconSettings, gear, COLOR_TEXT_DIM);
-            self.tap(gear, TapAction::Tab(Screen::Settings));
+            let gear_pad = (HEADER_GEAR_SIZE - HEADER_GEAR_ICON_SIZE) * 0.5;
+            let tap_rect = Rect::new(
+                width - insets.right - PAD - HEADER_GEAR_ICON_SIZE - gear_pad,
+                insets.top,
+                HEADER_GEAR_SIZE,
+                HEADER_H,
+            );
+            let icon_rect = Rect::new(
+                width - insets.right - PAD - HEADER_GEAR_ICON_SIZE,
+                cap_center_y - HEADER_GEAR_ICON_SIZE * 0.5,
+                HEADER_GEAR_ICON_SIZE,
+                HEADER_GEAR_ICON_SIZE,
+            );
+            self.icon(DrawKind::IconSettings, icon_rect, COLOR_TEXT_DIM);
+            self.tap(tap_rect, TapAction::Tab(Screen::Settings));
         }
     }
 
@@ -3101,39 +3298,89 @@ impl SpotifastApp {
     /// Without Web API data there is nothing truthful to show: invented
     /// tracks must never masquerade as the user's library.
     fn draw_content_placeholder(&mut self) {
-        self.draw_empty_state("Sign in to Spotify", "Sign in under Settings");
+        let content = self.content_rect();
+        self.draw_empty_state_in(content, "Sign in to Spotify", "Sign in under Settings");
     }
 
-    /// Centered empty state with a Settings shortcut.
-    fn draw_empty_state(&mut self, title: &str, subtitle: &str) {
-        let content = self.content_rect();
-        let cx = content.x + content.w * 0.5;
-        let mut y = content.y + content.h * 0.30;
+    /// Centered empty state with a Settings shortcut, optically centered inside
+    /// `area` with consistent cap/descender-aware vertical rhythm.
+    fn draw_empty_state_in(&mut self, area: Rect, title: &str, subtitle: &str) {
+        let cx = area.x + area.w * 0.5;
+        let icon_vis_h = EMPTY_ICON_SIZE * (LIBRARY_ICON_BOTTOM_NORM - LIBRARY_ICON_TOP_NORM);
+        let title_cap_h = font::cap_height(EMPTY_TITLE_SCALE);
+        let title_desc = font::descent(EMPTY_TITLE_SCALE);
+        let sub_cap_h = font::cap_height(EMPTY_SUBTITLE_SCALE);
+        let sub_desc = font::descent(EMPTY_SUBTITLE_SCALE);
+        let stack_h = icon_vis_h
+            + EMPTY_ICON_TO_TITLE_GAP
+            + title_cap_h
+            + title_desc
+            + EMPTY_TITLE_TO_SUBTITLE_GAP
+            + sub_cap_h
+            + sub_desc
+            + EMPTY_SUBTITLE_TO_BTN_GAP
+            + EMPTY_BTN_H;
+        let max_top = (area.bottom() - stack_h).max(area.y);
+        let vis_top =
+            (area.y + area.h * EMPTY_OPTICAL_CENTER_RATIO - stack_h * 0.5).clamp(area.y, max_top);
+        let icon_y = vis_top - EMPTY_ICON_SIZE * LIBRARY_ICON_TOP_NORM;
         self.icon(
             DrawKind::IconLibrary,
-            Rect::new(cx - 18.0, y, 36.0, 36.0),
+            Rect::new(
+                cx - EMPTY_ICON_SIZE * 0.5,
+                icon_y,
+                EMPTY_ICON_SIZE,
+                EMPTY_ICON_SIZE,
+            ),
             COLOR_TEXT_FAINT,
         );
-        y += 52.0;
-        self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
-        y += 28.0;
-        self.text_center(cx, y, subtitle, 1.1, COLOR_TEXT_DIM);
-        let button = Rect::new(cx - 90.0, y + 24.0, 180.0, 40.0);
-        self.rect(button, COLOR_ACCENT, 20.0);
-        self.text_center_bold(cx, button.y + 12.0, "Open Settings", 1.2, 0xFF00_0000);
-        self.tap(button, TapAction::Tab(Screen::Settings));
+        let title_cap_top = vis_top + icon_vis_h + EMPTY_ICON_TO_TITLE_GAP;
+        let title_y = title_cap_top - font::cap_top_offset(EMPTY_TITLE_SCALE);
+        self.text_center_bold(cx, title_y, title, EMPTY_TITLE_SCALE, COLOR_TEXT);
+        let sub_cap_top = title_cap_top + title_cap_h + title_desc + EMPTY_TITLE_TO_SUBTITLE_GAP;
+        let sub_y = sub_cap_top - font::cap_top_offset(EMPTY_SUBTITLE_SCALE);
+        self.text_center(cx, sub_y, subtitle, EMPTY_SUBTITLE_SCALE, COLOR_TEXT_DIM);
+        let button_y = sub_cap_top + sub_cap_h + sub_desc + EMPTY_SUBTITLE_TO_BTN_GAP;
+        let button = Rect::new(cx - EMPTY_BTN_W * 0.5, button_y, EMPTY_BTN_W, EMPTY_BTN_H);
+        self.rect(button, COLOR_ACCENT, EMPTY_BTN_H * 0.5);
+        let btn_text_y = button.y + (button.h - font::cap_height(EMPTY_BTN_TEXT_SCALE)) * 0.5
+            - font::cap_top_offset(EMPTY_BTN_TEXT_SCALE);
+        self.text_center_bold(
+            cx,
+            btn_text_y,
+            "Open Settings",
+            EMPTY_BTN_TEXT_SCALE,
+            0xFF00_0000,
+        );
+        // Only an on-screen CTA is actionable: a short area (small viewport or
+        // an open IME) clips the draw, so it must not leave a live tap target.
+        if button.x >= area.x
+            && button.y >= area.y
+            && button.right() <= area.right()
+            && button.bottom() <= area.bottom()
+        {
+            self.tap(button, TapAction::Tab(Screen::Settings));
+        }
     }
 
     // -- live screens ------------------------------------------------------
 
-    /// Small centered hint without a navigation button (loading states).
+    /// Small centered hint without a navigation button (loading states),
+    /// sharing the empty-state typography rhythm and optical centering.
     fn draw_hint(&mut self, title: &str, subtitle: &str) {
         let content = self.content_rect();
         let cx = content.x + content.w * 0.5;
-        let mut y = content.y + content.h * 0.30;
-        self.text_center_bold(cx, y, title, 1.8, COLOR_TEXT);
-        y += 28.0;
-        self.text_center(cx, y, subtitle, 1.1, COLOR_TEXT_DIM);
+        let title_cap_h = font::cap_height(EMPTY_TITLE_SCALE);
+        let title_desc = font::descent(EMPTY_TITLE_SCALE);
+        let sub_cap_h = font::cap_height(EMPTY_SUBTITLE_SCALE);
+        let sub_desc = font::descent(EMPTY_SUBTITLE_SCALE);
+        let stack_h = title_cap_h + title_desc + EMPTY_TITLE_TO_SUBTITLE_GAP + sub_cap_h + sub_desc;
+        let title_cap_top = content.y + content.h * EMPTY_OPTICAL_CENTER_RATIO - stack_h * 0.5;
+        let title_y = title_cap_top - font::cap_top_offset(EMPTY_TITLE_SCALE);
+        self.text_center_bold(cx, title_y, title, EMPTY_TITLE_SCALE, COLOR_TEXT);
+        let sub_cap_top = title_cap_top + title_cap_h + title_desc + EMPTY_TITLE_TO_SUBTITLE_GAP;
+        let sub_y = sub_cap_top - font::cap_top_offset(EMPTY_SUBTITLE_SCALE);
+        self.text_center(cx, sub_y, subtitle, EMPTY_SUBTITLE_SCALE, COLOR_TEXT_DIM);
     }
 
     fn artist_action(&self, artist_id: &str) -> Option<TapAction> {
@@ -3428,22 +3675,51 @@ impl SpotifastApp {
     /// Search field of the live search screen.
     fn draw_search_field(&mut self, x: f32, y: f32, width: f32) {
         let field = Rect::new(x, y, width, SEARCH_FIELD_H);
+        // A scrolled field can sit behind the header: only the visible part is
+        // tappable, so clip both targets to the content area.
+        let content = self.content_rect();
+        let visible = |rect: Rect| {
+            let x0 = rect.x.max(content.x);
+            let y0 = rect.y.max(content.y);
+            let x1 = rect.right().min(content.right());
+            let y1 = rect.bottom().min(content.bottom());
+            Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+        };
         self.rect(field, COLOR_CARD, 12.0);
+        // Field tap first: the clear button (pushed later) must win the
+        // reverse hit-test inside the field.
+        let field_tap = visible(field);
+        if field_tap.w > 0.0 && field_tap.h > 0.0 {
+            self.tap(field_tap, TapAction::FocusSearch);
+        }
         self.icon(
             DrawKind::IconSearch,
             Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
             COLOR_TEXT_DIM,
         );
         if self.search_query.is_empty() {
+            let placeholder = if self.search_focused {
+                "|"
+            } else {
+                "Artists, songs, albums"
+            };
             self.text(
                 field.x + 46.0,
                 field.y + 16.0,
-                "Artists, songs, albums",
+                placeholder,
                 1.2,
-                COLOR_TEXT_FAINT,
+                if self.search_focused {
+                    COLOR_ACCENT
+                } else {
+                    COLOR_TEXT_FAINT
+                },
             );
         } else {
-            let query = self.search_query.clone();
+            let query = if self.search_focused {
+                format!("{}|", self.search_query)
+            } else {
+                self.search_query.clone()
+            };
             self.text_max(
                 field.x + 46.0,
                 field.y + 16.0,
@@ -3455,11 +3731,12 @@ impl SpotifastApp {
             let clear = Rect::new(field.right() - 36.0, field.y + 12.0, 24.0, 24.0);
             self.circle_center(clear.center().0, clear.center().1, 22.0, 0x33FF_FFFF);
             self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
-            self.tap(clear, TapAction::ClearSearch);
+            let clear_tap = visible(clear);
+            if clear_tap.w > 0.0 && clear_tap.h > 0.0 {
+                self.tap(clear_tap, TapAction::ClearSearch);
+            }
         }
-        self.tap(field, TapAction::FocusSearch);
     }
-
     fn draw_live_search(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[1].offset;
@@ -3469,7 +3746,8 @@ impl SpotifastApp {
         y += SEARCH_FIELD_H + 12.0;
 
         if !self.spotify.is_logged_in() {
-            self.draw_content_placeholder();
+            let below_search = Rect::new(content.x, y, content.w, (content.bottom() - y).max(0.0));
+            self.draw_empty_state_in(below_search, "Sign in to Spotify", "Sign in under Settings");
             return;
         }
         if self.search_query.trim().is_empty() {
@@ -4052,7 +4330,7 @@ impl SpotifastApp {
             )
         };
         let duration = self.playback_duration_ms();
-        let mut y = content.y + 8.0 - offset;
+        let mut y = content.y + NP_REMOTE_TOP_PAD - offset;
 
         let label = match &device {
             Some(device) => format!("REMOTE CONTROL · {}", device.label()),
@@ -4440,10 +4718,16 @@ impl SpotifastApp {
             COLOR_TEXT,
         );
         let (shown, color) = if client_id.is_empty() {
-            (
-                "Tap to enter Spotify Client ID".to_string(),
-                COLOR_TEXT_FAINT,
-            )
+            if focused {
+                ("|".to_string(), COLOR_ACCENT)
+            } else {
+                (
+                    "Tap to enter Spotify Client ID".to_string(),
+                    COLOR_TEXT_FAINT,
+                )
+            }
+        } else if focused {
+            (format!("{client_id}|"), COLOR_TEXT)
         } else {
             (client_id, COLOR_TEXT)
         };
@@ -5174,17 +5458,18 @@ mod tests {
         );
 
         let _ = app.tick_and_build_frame(0.016);
-        // Header gear tap sits below the status band, clear of the right edge.
+        // Header gear tap sits inside the header band below insets.top,
+        // clear of the right edge.
         let gear = app
             .tap_targets
             .iter()
             .find(|target| {
                 target.action == TapAction::Tab(Screen::Settings)
-                    && target.rect.y > insets.top
-                    && target.rect.bottom() < HEADER_H + insets.top + 8.0
+                    && target.rect.y >= insets.top
+                    && target.rect.bottom() <= HEADER_H + insets.top + 0.5
             })
             .expect("header gear tap target");
-        assert_eq!(gear.rect.y, 12.0 + insets.top);
+        assert_eq!(gear.rect.y, insets.top);
         assert!(gear.rect.right() <= app.vw() - insets.right);
         // Tab-bar taps end above the gesture/nav inset.
         let tabs: Vec<_> = app
@@ -5206,6 +5491,309 @@ mod tests {
             .tap_targets
             .iter()
             .all(|target| target.rect.y >= insets.top));
+    }
+
+    #[test]
+    fn header_is_snug_and_clear_across_screens_portrait_and_landscape() {
+        let (_dir, mut app) = seeded_app();
+        app.live_playlists = vec![Playlist {
+            id: "pl-1".into(),
+            name: "Élan Mix".into(),
+            ..Playlist::default()
+        }];
+        app.live_playlist_open = Some("pl-1".into());
+
+        let viewports = [
+            (
+                "portrait",
+                1080,
+                2424,
+                2.625,
+                Insets {
+                    left: 0.0,
+                    top: 57.5,
+                    right: 0.0,
+                    bottom: 24.0,
+                },
+            ),
+            (
+                "landscape",
+                2424,
+                1080,
+                2.625,
+                Insets {
+                    left: 57.5,
+                    top: 24.0,
+                    right: 24.0,
+                    bottom: 20.0,
+                },
+            ),
+        ];
+        let screens = [
+            Screen::Home,
+            Screen::Search,
+            Screen::Library,
+            Screen::NowPlaying,
+            Screen::Settings,
+            Screen::PlaylistDetail(0),
+            Screen::AlbumDetail("alb-1".into()),
+            Screen::ArtistDetail("art-1".into()),
+            Screen::AddToPlaylist("spotify:track:1".into()),
+        ];
+
+        for (label, w, h, dpi, insets) in viewports {
+            app.resize(w, h, dpi);
+            app.set_insets(insets);
+            for screen in &screens {
+                app.set_screen(screen.clone());
+                let cmds = app.tick_and_build_frame(0.016).0.cmds.clone();
+                let header_top = insets.top;
+                let header_bottom = insets.top + HEADER_H;
+                let title_glyphs: Vec<_> = cmds
+                    .iter()
+                    .filter(|cmd| {
+                        cmd.kind == DrawKind::GlyphRect.as_u32()
+                            && (cmd.y + cmd.h) / dpi <= header_bottom + 0.5
+                    })
+                    .collect();
+                assert!(
+                    !title_glyphs.is_empty(),
+                    "{label} {screen:?}: missing header title glyphs"
+                );
+                // Every glyph (even tall accented capitals like 'É') clears insets.top.
+                let min_glyph_top = title_glyphs
+                    .iter()
+                    .map(|cmd| cmd.y / dpi)
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_glyph_top >= header_top,
+                    "{label} {screen:?}: glyph top {min_glyph_top:.2} overlaps insets.top {header_top:.2}"
+                );
+                // The first capital glyph inside the header matches the snug cap-top.
+                let expected_cap_top = header_top + HEADER_TOP_PAD;
+                // Measure rendered cap glyph center from the title glyphs' bounding box
+                // (use the first glyph when it's an ASCII capital like S/Y/N/A).
+                if matches!(
+                    screen,
+                    Screen::Home
+                        | Screen::Search
+                        | Screen::Library
+                        | Screen::NowPlaying
+                        | Screen::Settings
+                        | Screen::AlbumDetail(_)
+                        | Screen::ArtistDetail(_)
+                        | Screen::AddToPlaylist(_)
+                ) {
+                    let first = title_glyphs
+                        .iter()
+                        .min_by(|a, b| a.x.total_cmp(&b.x))
+                        .unwrap();
+                    let first_top_dp = first.y / dpi;
+                    let first_bot_dp = (first.y + first.h) / dpi;
+                    let gap_dp = first_top_dp - header_top;
+                    assert!(
+                        (gap_dp - HEADER_TOP_PAD).abs() <= 2.5,
+                        "{label} {screen:?}: header title cap-top gap {gap_dp:.2} dp off HEADER_TOP_PAD {HEADER_TOP_PAD} (expected cap-top ~{expected_cap_top:.2})"
+                    );
+                    let title_center_dp = (first_top_dp + first_bot_dp) * 0.5;
+                    // Every back+title header aligns chevron & title center and keeps 8..=12 dp gap.
+                    if let Some(back_target) =
+                        app.tap_targets.iter().find(|t| t.action == TapAction::Back)
+                    {
+                        let back_icon = cmds
+                            .iter()
+                            .find(|cmd| cmd.kind == DrawKind::IconBack.as_u32())
+                            .expect("back chevron draw cmd");
+                        let chevron_center_dp = (back_icon.y + back_icon.h * 0.5) / dpi;
+                        assert!(
+                            (chevron_center_dp - title_center_dp).abs() <= 1.0,
+                            "{label} {screen:?}: chevron center {chevron_center_dp:.2} vs title center {title_center_dp:.2}"
+                        );
+                        let tap_to_title = first.x / dpi - back_target.rect.right();
+                        assert!(
+                            (8.0..=13.0).contains(&tap_to_title),
+                            "{label} {screen:?}: chevron tap-target to title gap {tap_to_title:.2} dp"
+                        );
+                        assert!(
+                            back_target.rect.x >= insets.left,
+                            "{label} {screen:?}: back target overlaps left inset"
+                        );
+                    }
+                    // Home gear shares the title center.
+                    if matches!(screen, Screen::Home) {
+                        let gear_icon = cmds
+                            .iter()
+                            .find(|cmd| cmd.kind == DrawKind::IconSettings.as_u32())
+                            .expect("home gear icon");
+                        let gear_center_dp = (gear_icon.y + gear_icon.h * 0.5) / dpi;
+                        assert!(
+                            (gear_center_dp - title_center_dp).abs() <= 1.0,
+                            "{label} Home: gear center {gear_center_dp:.2} vs title center {title_center_dp:.2}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_title_is_skipped_when_no_width_remains() {
+        let (_dir, mut app) = test_app();
+        // Insets/controls leave no room for the title at this width.
+        app.resize(60, 800, 1.0);
+        let cmds = app.tick_and_build_frame(0.016).0.cmds.clone();
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| cmd.kind == DrawKind::GlyphRect.as_u32() && cmd.y + cmd.h <= HEADER_H),
+            "header title glyph drawn without horizontal room"
+        );
+    }
+
+    #[test]
+    fn empty_state_stack_has_breathing_room_and_optical_centering() {
+        let (_dir, mut app) = test_app();
+        app.resize(1080, 2424, 2.625);
+        app.set_insets(Insets {
+            left: 0.0,
+            top: 57.5,
+            right: 0.0,
+            bottom: 24.0,
+        });
+        let dpi = app.dpi;
+        let content = app.content_rect();
+        app.set_screen(Screen::Home);
+        let cmds = app.tick_and_build_frame(0.016).0.cmds.clone();
+
+        let icon = cmds
+            .iter()
+            .find(|cmd| cmd.kind == DrawKind::IconLibrary.as_u32() && cmd.y / dpi > content.y)
+            .expect("empty state icon");
+        let btn_target = app
+            .tap_targets
+            .iter()
+            .find(|t| {
+                t.action == TapAction::Tab(Screen::Settings)
+                    && t.rect.y > content.y
+                    && t.rect.bottom() < content.bottom()
+            })
+            .expect("Open Settings button");
+
+        // Visual icon bottom to button bottom gives the stack span.
+        let icon_vis_top = icon.y / dpi + (icon.h / dpi) * LIBRARY_ICON_TOP_NORM;
+        let icon_vis_bot = icon.y / dpi + (icon.h / dpi) * LIBRARY_ICON_BOTTOM_NORM;
+        let stack_center = (icon_vis_top + btn_target.rect.bottom()) * 0.5;
+        let optical_center = content.y + content.h * EMPTY_OPTICAL_CENTER_RATIO;
+        assert!(
+            (stack_center - optical_center).abs() <= 4.0,
+            "empty state center {stack_center:.1} dp far from optical center {optical_center:.1} dp"
+        );
+        // Elements inside the stack never crowd each other.
+        let content_glyphs: Vec<_> = cmds
+            .iter()
+            .filter(|cmd| {
+                cmd.kind == DrawKind::GlyphRect.as_u32()
+                    && cmd.y / dpi > content.y
+                    && cmd.y / dpi < btn_target.rect.y
+            })
+            .collect();
+        let title_top = content_glyphs
+            .iter()
+            .map(|c| c.y / dpi)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            title_top - icon_vis_bot >= 12.0,
+            "icon-to-title gap {:.2} dp too tight",
+            title_top - icon_vis_bot
+        );
+        let max_glyph_bottom = content_glyphs
+            .iter()
+            .map(|c| (c.y + c.h) / dpi)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            btn_target.rect.y - max_glyph_bottom >= 16.0,
+            "subtitle-to-button gap {:.2} dp too tight",
+            btn_target.rect.y - max_glyph_bottom
+        );
+    }
+
+    #[test]
+    fn empty_state_cta_never_leaves_a_tap_target_past_content() {
+        let dir = TestDir::new("empty-cta-clip");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        let cta = |app: &SpotifastApp| {
+            app.tap_targets
+                .iter()
+                .filter(|t| {
+                    t.action == TapAction::Tab(Screen::Settings)
+                        && (t.rect.h - EMPTY_BTN_H).abs() < 0.5
+                })
+                .map(|t| t.rect)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cta(&app).len(), 1, "tall viewport must expose the CTA");
+
+        // Short viewport plus an open IME leaves no room for the stack.
+        app.resize(1080, 1200, 2.625);
+        app.set_insets(Insets {
+            left: 0.0,
+            top: 57.5,
+            right: 0.0,
+            bottom: 320.0,
+        });
+        let _ = app.tick_and_build_frame(0.016);
+        let content = app.content_rect();
+        for rect in cta(&app) {
+            assert!(
+                rect.y >= content.y && rect.bottom() <= content.bottom(),
+                "CTA {rect:?} outside content {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_live_data_resets_scroll_offsets() {
+        let (_dir, mut app) = seeded_app();
+        app.scroll[1].offset = 120.0;
+        app.scroll[1].velocity = 400.0;
+        app.clear_live_data();
+        assert!(app
+            .scroll
+            .iter()
+            .all(|state| state.offset == 0.0 && state.velocity == 0.0));
+    }
+
+    #[test]
+    fn atlas_upload_tracks_density_bucket_without_per_frame_rebuilds() {
+        let (_dir, mut app) = test_app();
+        // Before any drain, switching to Pixel-like 2.625x queues only XHigh.
+        app.resize(1080, 2424, 2.625);
+        let uploads = app.take_pending_texture_uploads();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].0, font::ATLAS_TEXTURE_ID);
+        let xhigh = font::atlas_image_for_dpi(2.625);
+        assert_eq!(
+            (uploads[0].1.width, uploads[0].1.height),
+            (xhigh.width, xhigh.height)
+        );
+        assert!(uploads[0].1.width > font::atlas_image().width);
+
+        // Same bucket (rotation, repeated frames) does NOT re-upload.
+        app.resize(2424, 1080, 2.625);
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(app.take_pending_texture_uploads().is_empty());
+
+        // Switching to a different density bucket queues that bucket's atlas once.
+        app.resize(540, 1200, 1.35);
+        let uploads = app.take_pending_texture_uploads();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(
+            (uploads[0].1.width, uploads[0].1.height),
+            (font::atlas_image().width, font::atlas_image().height)
+        );
     }
 
     /// Every tap target stays inside the horizontal system/cutout insets.
@@ -5410,6 +5998,175 @@ mod tests {
             &restarted.account_status,
             AccountStatus::LoggedOut
         ));
+    }
+
+    #[test]
+    fn text_fields_unfocus_persist_and_hide_keyboard_on_enter_and_tap_away() {
+        let dir = TestDir::new("text-input-dismiss");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Focus Client ID -> ShowSoftKeyboard (input events carry physical px).
+        let dpi = app.dpi;
+        let phys = |r: Rect| Rect::new(r.x * dpi, r.y * dpi, r.w * dpi, r.h * dpi);
+        let row = phys(find_target(&app, &TapAction::FocusClientId));
+        assert_eq!(
+            tap_rect(&mut app, row),
+            vec![PlatformAction::ShowSoftKeyboard]
+        );
+        assert!(app.client_id_focused);
+        // IME bottom inset leaves the Client ID row completely visible above the keyboard.
+        app.set_insets(Insets {
+            left: 0.0,
+            top: 57.5,
+            right: 0.0,
+            bottom: 320.0,
+        });
+        let _ = app.tick_and_build_frame(0.016);
+        let row_with_ime = find_target(&app, &TapAction::FocusClientId);
+        assert!(
+            row_with_ime.bottom() <= app.content_rect().bottom(),
+            "Client ID row bottom {} obscured by IME content bottom {}",
+            row_with_ime.bottom(),
+            app.content_rect().bottom()
+        );
+
+        // Typing + Enter persists and dismisses keyboard.
+        for ch in "abc123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        assert_eq!(
+            app.handle_input(InputEvent::TextInput('\n')),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc123");
+
+        // Re-focus Client ID then tap empty space below rows -> unfocus + hide.
+        app.set_insets(Insets::default());
+        let _ = app.tick_and_build_frame(0.016);
+        let row = phys(find_target(&app, &TapAction::FocusClientId));
+        assert_eq!(
+            tap_rect(&mut app, row),
+            vec![PlatformAction::ShowSoftKeyboard]
+        );
+        assert!(app.client_id_focused);
+        app.handle_input(InputEvent::TextInput('z'));
+        let away = phys(Rect::new(50.0, 600.0, 10.0, 10.0));
+        assert_eq!(
+            tap_rect(&mut app, away),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc123z");
+
+        // Search field shares focus/unfocus + Enter dismiss behavior.
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        let search = phys(find_target(&app, &TapAction::FocusSearch));
+        assert_eq!(
+            tap_rect(&mut app, search),
+            vec![PlatformAction::ShowSoftKeyboard]
+        );
+        assert!(app.search_focused);
+        app.handle_input(InputEvent::TextInput('a'));
+        assert_eq!(app.search_query, "a");
+        assert_eq!(
+            app.handle_input(InputEvent::TextInput('\n')),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        assert!(!app.search_focused);
+    }
+
+    #[test]
+    fn backspacing_search_to_empty_resets_scroll() {
+        let dir = TestDir::new("search-backspace-scroll");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        app.handle_input(InputEvent::TextInput('a'));
+        assert_eq!(app.search_query, "a");
+        app.scroll[1].offset = 30.0;
+        app.handle_input(InputEvent::Backspace);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.scroll[1].offset, 0.0);
+    }
+
+    #[test]
+    fn cancelled_gesture_does_not_commit_focused_client_id() {
+        let dir = TestDir::new("pointer-cancel");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let dpi = app.dpi;
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(
+            &mut app,
+            Rect::new(row.x * dpi, row.y * dpi, row.w * dpi, row.h * dpi),
+        );
+        assert!(app.client_id_focused);
+        app.handle_input(InputEvent::TextInput('q'));
+
+        // An interrupted gesture over blank space is not a tap: no commit,
+        // no unfocus, and nothing reaches the settings file.
+        let (x, y) = (50.0 * dpi, 600.0 * dpi);
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        let _ = app.handle_input(InputEvent::PointerCancel);
+        assert!(app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn search_clear_button_clears_query_and_keeps_focus() {
+        let dir = TestDir::new("search-clear");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Focus the field and type, so the clear button is laid out.
+        let dpi = app.dpi;
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let _ = tap_rect(
+            &mut app,
+            Rect::new(field.x * dpi, field.y * dpi, field.w * dpi, field.h * dpi),
+        );
+        app.handle_input(InputEvent::TextInput('a'));
+        app.handle_input(InputEvent::TextInput('b'));
+        assert_eq!(app.search_query, "ab");
+        let _ = app.tick_and_build_frame(0.016);
+
+        // The clear button sits inside the field and must win the hit test.
+        let clear = find_target(&app, &TapAction::ClearSearch);
+        assert!(field.contains(clear.x + 1.0, clear.y + 1.0));
+
+        // A scrolled field must not leave hidden tap targets: with a large
+        // offset the clear button sits entirely under the header and is inert.
+        app.scroll[1].offset = 100.0;
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(
+            !app.tap_targets
+                .iter()
+                .any(|t| t.action == TapAction::ClearSearch),
+            "clipped clear button must not stay tappable"
+        );
+
+        // Clearing results also resets the retained scroll offset.
+        app.scroll[1].offset = 20.0;
+        let _ = app.tick_and_build_frame(0.016);
+        let clear = find_target(&app, &TapAction::ClearSearch);
+        let actions = tap_rect(
+            &mut app,
+            Rect::new(clear.x * dpi, clear.y * dpi, clear.w * dpi, clear.h * dpi),
+        );
+        assert!(actions.is_empty());
+        assert!(app.search_query.is_empty());
+        assert!(app.search_focused, "clearing keeps the field focused");
+        assert_eq!(app.scroll[1].offset, 0.0);
     }
 
     #[test]

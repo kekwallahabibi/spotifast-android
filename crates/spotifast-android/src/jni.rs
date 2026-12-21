@@ -27,6 +27,21 @@ pub const URI_CLASS: &str = "android/net/Uri";
 pub const INTENT_INIT_SIG: &str = "(Ljava/lang/String;Landroid/net/Uri;)V";
 /// `Uri.parse(String)` signature.
 pub const URI_PARSE_SIG: &str = "(Ljava/lang/String;)Landroid/net/Uri;";
+/// `InputMethodManager.showSoftInput(View, int)` signature.
+pub const SHOW_SOFT_INPUT_VIEW_SIG: &str = "(Landroid/view/View;I)Z";
+/// `InputMethodManager.hideSoftInputFromWindow(IBinder, int)` signature.
+pub const HIDE_SOFT_INPUT_FROM_WINDOW_SIG: &str = "(Landroid/os/IBinder;I)Z";
+/// `WindowInsetsController.show(int)` / `.hide(int)` signature.
+pub const WINDOW_INSETS_CONTROLLER_SIG: &str = "(I)V";
+/// `WindowInsets.getInsets(int)` signature (API 30+).
+pub const WINDOW_INSETS_GET_INSETS_SIG: &str = "(I)Landroid/graphics/Insets;";
+
+/// Platform seam for showing/hiding the soft keyboard (allows unit tests on
+/// Linux to assert focus/unfocus/enter dispatch without an Android JVM).
+pub trait SoftKeyboardSeam {
+    fn show_soft_keyboard(&mut self);
+    fn hide_soft_keyboard(&mut self);
+}
 
 /// Window insets in physical pixels, clamped to be non-negative per side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -632,9 +647,10 @@ pub unsafe fn open_browser(env: *mut JEnv, activity: JObject, url: &str) -> bool
     }
 }
 
-/// Shows the soft keyboard via `ANativeActivity_showSoftInput` (primary,
-/// thread-safe: posts to the main thread). Returns false for a null
-/// activity.
+/// Shows the soft keyboard via `ANativeActivity_showSoftInput` with flag `0`
+/// (an explicit user request; `SHOW_IMPLICIT` lets the fullscreen IME policy
+/// reject it in landscape and `SHOW_FORCED` is deprecated on API 33+).
+/// Returns false for a null activity.
 ///
 /// # Safety
 /// `activity` must be a valid `ANativeActivity*` (or null).
@@ -645,7 +661,7 @@ pub unsafe fn show_soft_keyboard(activity: *mut ANativeActivity) -> bool {
         if activity.is_null() {
             return false;
         }
-        ANativeActivity_showSoftInput(activity, SHOW_SOFT_INPUT_FORCED);
+        ANativeActivity_showSoftInput(activity, 0);
         true
     }
     #[cfg(not(target_os = "android"))]
@@ -655,8 +671,9 @@ pub unsafe fn show_soft_keyboard(activity: *mut ANativeActivity) -> bool {
     }
 }
 
-/// Hides the soft keyboard via `ANativeActivity_hideSoftInput` (primary,
-/// thread-safe). Returns false for a null activity.
+/// Hides the soft keyboard via `ANativeActivity_hideSoftInput` with flag `0`
+/// (primary, thread-safe): `HIDE_IMPLICIT_ONLY` would refuse to hide input the
+/// user explicitly requested. Returns false for a null activity.
 ///
 /// # Safety
 /// `activity` must be a valid `ANativeActivity*` (or null).
@@ -667,7 +684,7 @@ pub unsafe fn hide_soft_keyboard(activity: *mut ANativeActivity) -> bool {
         if activity.is_null() {
             return false;
         }
-        ANativeActivity_hideSoftInput(activity, HIDE_SOFT_INPUT_IMPLICIT_ONLY);
+        ANativeActivity_hideSoftInput(activity, 0);
         true
     }
     #[cfg(not(target_os = "android"))]
@@ -677,16 +694,24 @@ pub unsafe fn hide_soft_keyboard(activity: *mut ANativeActivity) -> bool {
     }
 }
 
-/// JNI fallback for the soft keyboard via the activity's
-/// `InputMethodManager` (used only when the `ANativeActivity_*` call is
-/// unavailable). Best effort; returns false on any JNI failure.
+/// Shows or hides the soft keyboard via JNI on the **main UI thread**.
+///
+/// On API 30+ (including targetSdk 35 / Pixel 9a), requests focus on the decor
+/// view and prefers `Window.getInsetsController().show/hide(Type.ime())`,
+/// falling back to `InputMethodManager.showSoftInput(View, int)` /
+/// `hideSoftInputFromWindow(IBinder, int)` with their real Android signatures.
 ///
 /// # Safety
-/// `env` must be valid for the calling thread and `activity` a live ref
-/// to the `NativeActivity` instance usable from that thread.
+/// `env` must be valid for the calling **main** thread and `activity` a live
+/// ref to the `NativeActivity` instance usable from it.
 #[cfg(target_os = "android")]
-pub unsafe fn set_soft_keyboard_visible_jni(env: *mut JEnv, activity: JObject, show: bool) -> bool {
-    // SAFETY: env/activity validity is the caller's contract.
+pub unsafe fn set_soft_keyboard_visible_jni(
+    env: *mut JEnv,
+    activity: JObject,
+    sdk_version: i32,
+    show: bool,
+) -> bool {
+    // SAFETY: env/activity validity on the main thread is the caller's contract.
     unsafe {
         let mut locals: Vec<JObject> = Vec::new();
         let result = (|| -> bool {
@@ -722,16 +747,76 @@ pub unsafe fn set_soft_keyboard_visible_jni(env: *mut JEnv, activity: JObject, s
                 return false;
             }
             locals.push(decor_class);
-            let token = call_object_method_a(
-                env,
-                decor_view,
-                get_method_id(env, decor_class, "getWindowToken", "()Landroid/os/IBinder;"),
-                &[],
-            );
-            if token.is_null() {
-                return false;
+
+            if show {
+                // NativeActivity has no EditText; make the decor view focusable
+                // and request focus so InputMethodManager accepts the IME target.
+                let set_focusable = get_method_id(env, decor_class, "setFocusable", "(Z)V");
+                let _ =
+                    call_void_method_a(env, decor_view, set_focusable, &[JValue { z: JNI_TRUE }]);
+                let set_touch_focus =
+                    get_method_id(env, decor_class, "setFocusableInTouchMode", "(Z)V");
+                let _ =
+                    call_void_method_a(env, decor_view, set_touch_focus, &[JValue { z: JNI_TRUE }]);
+                let req_focus = get_method_id(env, decor_class, "requestFocus", "()Z");
+                let _ = call_boolean_method_a(env, decor_view, req_focus, &[]);
             }
-            locals.push(token);
+
+            // Modern path (API 30+): WindowInsetsController.show/hide(Type.ime()).
+            if sdk_version >= 30 {
+                let get_ctrl = get_method_id(
+                    env,
+                    window_class,
+                    "getInsetsController",
+                    "()Landroid/view/WindowInsetsController;",
+                );
+                let controller = call_object_method_a(env, window, get_ctrl, &[]);
+                if !controller.is_null() {
+                    locals.push(controller);
+                    let ctrl_class = get_object_class(env, controller);
+                    if !ctrl_class.is_null() {
+                        locals.push(ctrl_class);
+                    }
+                    let type_class = find_class(env, "android/view/WindowInsets$Type");
+                    if !type_class.is_null() {
+                        locals.push(type_class);
+                    }
+                    if !ctrl_class.is_null() && !type_class.is_null() {
+                        let ime_fn = get_static_method_id(env, type_class, "ime", "()I");
+                        let ime_mask = if !ime_fn.is_null() {
+                            table(env)
+                                .and_then(|t| t.call_static_int_method_a)
+                                .map(|f| f(env, type_class, ime_fn, std::ptr::null()))
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if exception_pending(env) {
+                            clear_pending_exception(env);
+                        } else if ime_mask != 0 {
+                            let op_name = if show { "show" } else { "hide" };
+                            let op = get_method_id(
+                                env,
+                                ctrl_class,
+                                op_name,
+                                WINDOW_INSETS_CONTROLLER_SIG,
+                            );
+                            if !op.is_null()
+                                && call_void_method_a(
+                                    env,
+                                    controller,
+                                    op,
+                                    &[JValue { i: ime_mask }],
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback path: InputMethodManager with correct Android signatures.
             let service_name = new_string_utf(env, "input_method");
             if service_name.is_null() {
                 return false;
@@ -758,21 +843,33 @@ pub unsafe fn set_soft_keyboard_visible_jni(env: *mut JEnv, activity: JObject, s
             }
             locals.push(imm_class);
             if show {
-                // InputMethodManager.showSoftInput(IBinder, int) with
-                // SHOW_FORCED = 1.
                 call_boolean_method_a(
                     env,
                     imm,
-                    get_method_id(env, imm_class, "showSoftInput", "(Landroid/os/IBinder;I)Z"),
-                    &[JValue { l: token }, JValue { i: 1 }],
+                    get_method_id(env, imm_class, "showSoftInput", SHOW_SOFT_INPUT_VIEW_SIG),
+                    &[JValue { l: decor_view }, JValue { i: 0 }],
                 )
             } else {
-                // InputMethodManager.hideSoftInput(IBinder) -> boolean.
+                let token = call_object_method_a(
+                    env,
+                    decor_view,
+                    get_method_id(env, decor_class, "getWindowToken", "()Landroid/os/IBinder;"),
+                    &[],
+                );
+                if token.is_null() {
+                    return false;
+                }
+                locals.push(token);
                 call_boolean_method_a(
                     env,
                     imm,
-                    get_method_id(env, imm_class, "hideSoftInput", "(Landroid/os/IBinder;)Z"),
-                    &[JValue { l: token }],
+                    get_method_id(
+                        env,
+                        imm_class,
+                        "hideSoftInputFromWindow",
+                        HIDE_SOFT_INPUT_FROM_WINDOW_SIG,
+                    ),
+                    &[JValue { l: token }, JValue { i: 0 }],
                 )
             }
         })();
@@ -1035,6 +1132,81 @@ pub unsafe fn get_window_insets(
                 right: read_system("getSystemWindowInsetRight")?.max(0),
                 bottom: read_system("getSystemWindowInsetBottom")?.max(0),
             };
+            // On API 30+ (targetSdk 35 edge-to-edge), poll systemBars() |
+            // displayCutout() | ime() so the soft keyboard height is included
+            // in the bottom inset (zero Java, no WindowInsetsListener).
+            if sdk_version >= 30 {
+                let type_class = find_class(env, "android/view/WindowInsets$Type");
+                if !type_class.is_null() {
+                    locals.push(type_class);
+                    let static_int = |name: &str| -> i32 {
+                        let method = get_static_method_id(env, type_class, name, "()I");
+                        if method.is_null() {
+                            return 0;
+                        }
+                        let val = table(env)
+                            .and_then(|t| t.call_static_int_method_a)
+                            .map(|f| f(env, type_class, method, std::ptr::null()))
+                            .unwrap_or(0);
+                        if exception_pending(env) {
+                            clear_pending_exception(env);
+                            0
+                        } else {
+                            val
+                        }
+                    };
+                    let mask =
+                        static_int("systemBars") | static_int("displayCutout") | static_int("ime");
+                    let get_insets =
+                        get_method_id(env, insets_class, "getInsets", WINDOW_INSETS_GET_INSETS_SIG);
+                    if mask != 0 && !get_insets.is_null() {
+                        let rect = call_object_method_a(
+                            env,
+                            root_insets,
+                            get_insets,
+                            &[JValue { i: mask }],
+                        );
+                        if !rect.is_null() {
+                            locals.push(rect);
+                            let rect_class = get_object_class(env, rect);
+                            if !rect_class.is_null() {
+                                locals.push(rect_class);
+                                let read_field = |name: &str| -> Option<i32> {
+                                    let t = table(env)?;
+                                    let fid = (t.get_field_id?)(
+                                        env,
+                                        rect_class,
+                                        to_cstring(name).ok()?.as_ptr(),
+                                        to_cstring("I").ok()?.as_ptr(),
+                                    );
+                                    if fid.is_null() || exception_pending(env) {
+                                        clear_pending_exception(env);
+                                        return None;
+                                    }
+                                    let val = (t.get_int_field?)(env, rect, fid);
+                                    if exception_pending(env) {
+                                        clear_pending_exception(env);
+                                        return None;
+                                    }
+                                    Some(val.max(0))
+                                };
+                                if let Some(v) = read_field("left") {
+                                    insets.left = insets.left.max(v);
+                                }
+                                if let Some(v) = read_field("top") {
+                                    insets.top = insets.top.max(v);
+                                }
+                                if let Some(v) = read_field("right") {
+                                    insets.right = insets.right.max(v);
+                                }
+                                if let Some(v) = read_field("bottom") {
+                                    insets.bottom = insets.bottom.max(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if sdk_version >= 28 {
                 let cutout = call_object_method_a(
                     env,
@@ -1091,6 +1263,15 @@ mod tests {
         assert_eq!(INTENT_CLASS, "android/content/Intent");
         assert_eq!(URI_CLASS, "android/net/Uri");
         assert!(INTENT_INIT_SIG.contains("Landroid/net/Uri;"));
+    }
+
+    #[test]
+    fn ime_and_insets_jni_signatures_match_android_sdk() {
+        // Guards against the previous broken IBinder/hideSoftInput signatures.
+        assert_eq!(SHOW_SOFT_INPUT_VIEW_SIG, "(Landroid/view/View;I)Z");
+        assert_eq!(HIDE_SOFT_INPUT_FROM_WINDOW_SIG, "(Landroid/os/IBinder;I)Z");
+        assert_eq!(WINDOW_INSETS_CONTROLLER_SIG, "(I)V");
+        assert_eq!(WINDOW_INSETS_GET_INSETS_SIG, "(I)Landroid/graphics/Insets;");
     }
 
     #[test]

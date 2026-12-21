@@ -299,6 +299,8 @@ pub const AKEYCODE_TAB: c_int = 61;
 pub const AKEYCODE_SPACE: c_int = 62;
 /// `AKEYCODE_ENTER`.
 pub const AKEYCODE_ENTER: c_int = 66;
+/// `AKEYCODE_NUMPAD_ENTER`.
+pub const AKEYCODE_NUMPAD_ENTER: c_int = 160;
 /// `AKEYCODE_DEL` (backspace).
 pub const AKEYCODE_DEL: c_int = 67;
 /// `AKEYCODE_ESCAPE`.
@@ -436,6 +438,8 @@ pub type JniCallVoidMethodA = unsafe extern "C" fn(*mut JEnv, JObject, JMethodId
 /// `GetFieldID` slot (+0x2f0, index 94).
 pub type JniGetFieldId =
     unsafe extern "C" fn(*mut JEnv, JClass, *const c_char, *const c_char) -> JFieldId;
+/// `GetIntField` slot (+0x320, index 100).
+pub type JniGetIntField = unsafe extern "C" fn(*mut JEnv, JObject, JFieldId) -> c_int;
 /// `GetFloatField` slot (+0x330, index 102).
 pub type JniGetFloatField = unsafe extern "C" fn(*mut JEnv, JObject, JFieldId) -> f32;
 /// `GetStaticMethodID` slot (+0x388, index 113).
@@ -444,6 +448,9 @@ pub type JniGetStaticMethodId =
 /// `CallStaticObjectMethodA` slot (+0x3a0, index 116).
 pub type JniCallStaticObjectMethodA =
     unsafe extern "C" fn(*mut JEnv, JClass, JMethodId, *const JValue) -> JObject;
+/// `CallStaticIntMethodA` slot (+0x418, index 131).
+pub type JniCallStaticIntMethodA =
+    unsafe extern "C" fn(*mut JEnv, JClass, JMethodId, *const JValue) -> c_int;
 /// `NewStringUTF` slot (+0x538).
 pub type JniNewStringUtf = unsafe extern "C" fn(*mut JEnv, *const c_char) -> JString;
 /// `GetStringUTFChars` slot (+0x548).
@@ -522,8 +529,12 @@ pub struct JNINativeInterface {
     pub reserved_64_93: [*mut c_void; 30],
     /// Slot 94, +0x2f0.
     pub get_field_id: Option<JniGetFieldId>,
-    /// Slots 95..=101 (reserved).
-    pub reserved_95_101: [*mut c_void; 7],
+    /// Slots 95..=99 (reserved).
+    pub reserved_95_99: [*mut c_void; 5],
+    /// Slot 100, +0x320.
+    pub get_int_field: Option<JniGetIntField>,
+    /// Slot 101 (reserved).
+    pub reserved_101: [*mut c_void; 1],
     /// Slot 102, +0x330.
     pub get_float_field: Option<JniGetFloatField>,
     /// Slots 103..=112 (reserved).
@@ -534,8 +545,12 @@ pub struct JNINativeInterface {
     pub reserved_114_115: [*mut c_void; 2],
     /// Slot 116, +0x3a0.
     pub call_static_object_method_a: Option<JniCallStaticObjectMethodA>,
-    /// Slots 117..=166 (reserved).
-    pub reserved_117_166: [*mut c_void; 50],
+    /// Slots 117..=130 (reserved).
+    pub reserved_117_130: [*mut c_void; 14],
+    /// Slot 131, +0x418.
+    pub call_static_int_method_a: Option<JniCallStaticIntMethodA>,
+    /// Slots 132..=166 (reserved).
+    pub reserved_132_166: [*mut c_void; 35],
     /// Slot 167, +0x538.
     pub new_string_utf: Option<JniNewStringUtf>,
     /// Slot 168 (reserved).
@@ -1377,9 +1392,11 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_v) == 0x1f0);
     assert!(std::mem::offset_of!(JNINativeInterface, call_void_method_a) == 0x1f8);
     assert!(std::mem::offset_of!(JNINativeInterface, get_field_id) == 0x2f0);
+    assert!(std::mem::offset_of!(JNINativeInterface, get_int_field) == 0x320);
     assert!(std::mem::offset_of!(JNINativeInterface, get_float_field) == 0x330);
     assert!(std::mem::offset_of!(JNINativeInterface, get_static_method_id) == 0x388);
     assert!(std::mem::offset_of!(JNINativeInterface, call_static_object_method_a) == 0x3a0);
+    assert!(std::mem::offset_of!(JNINativeInterface, call_static_int_method_a) == 0x418);
     assert!(std::mem::offset_of!(JNINativeInterface, new_string_utf) == 0x538);
     assert!(std::mem::offset_of!(JNINativeInterface, get_string_utf_chars) == 0x548);
     assert!(std::mem::offset_of!(JNINativeInterface, release_string_utf_chars) == 0x550);
