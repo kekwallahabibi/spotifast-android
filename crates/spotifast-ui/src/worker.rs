@@ -130,26 +130,42 @@ impl WorkError {
     /// Maps an OAuth completion error onto a fixed, token-free UI message
     /// (R-UI-1). Auth details (redirect URI, `error_description`, tokens)
     /// never reach the screen or a log (R-SEC-4).
+    ///
+    /// Classification matches the *structured prefix* of the messages this
+    /// workspace generates, never a substring of the whole text: the OAuth
+    /// error message embeds the server's `error_description`, which is
+    /// attacker-chosen and must not be able to select another branch.
     pub fn from_login(err: &SpotifyError) -> Self {
+        let fixed = |text: &str| Self::fixed(text, false, WorkErrorKind::Other);
         match err {
             SpotifyError::Auth(message) => {
-                let text = if message.contains("no pending PKCE") {
-                    "Login session expired. Tap Log in again."
-                } else if message.contains("state mismatch") {
-                    "Login state mismatch. Tap Log in again."
-                } else if message.contains("redirect URI mismatch") {
-                    "Redirect URI mismatch. Use spotifast://callback."
-                } else if message.contains("missing the authorization code") {
-                    "Spotify returned no login code. Try again."
-                } else if message.contains("client id") {
-                    "Set your Spotify Client ID in Settings."
-                } else if message.contains("access_denied") {
-                    "Spotify login was cancelled. Tap Log in to retry."
+                if message.starts_with("no pending PKCE")
+                    || message.starts_with("pending login changed")
+                {
+                    fixed("Login session expired. Tap Log in again.")
+                } else if message.starts_with("OAuth state mismatch") {
+                    fixed("Login state mismatch. Tap Log in again.")
+                } else if message.starts_with("OAuth redirect URI mismatch") {
+                    fixed("Redirect URI mismatch. Use spotifast://callback.")
+                } else if message.starts_with("OAuth redirect is missing the authorization code") {
+                    fixed("Spotify returned no login code. Try again.")
+                } else if message.starts_with("access_denied") {
+                    fixed("Spotify login was cancelled. Tap Log in to retry.")
                 } else {
-                    "Login failed. Check Client ID and redirect URI."
-                };
-                Self::fixed(text, false, WorkErrorKind::Other)
+                    // Token-endpoint payload problems and other auth
+                    // failures: retrying the login is the only remedy.
+                    fixed("Login failed. Tap Log in again.")
+                }
             }
+            // A dead code at the token endpoint is a failed login, not an
+            // expired session: there was no session yet (R-AUTH-4 applies to
+            // a stored grant, not to the login exchange).
+            SpotifyError::InvalidGrant(_) => fixed("Login failed. Tap Log in again."),
+            // The token endpoint rejects a wrong Client ID or redirect with
+            // 400/401: name both, since the code exchange reached the server.
+            SpotifyError::Api {
+                status: 400 | 401, ..
+            } => fixed("Login failed. Check Client ID and redirect URI."),
             other => Self::from_spotify(other),
         }
     }
@@ -854,6 +870,24 @@ mod tests {
                 // `error_description` is attacker-chosen text.
                 SpotifyError::Auth("access_denied: User denied access".into()),
                 "Spotify login was cancelled. Tap Log in to retry.",
+            ),
+            (
+                // A description cannot select another branch: only the
+                // structured prefix does.
+                SpotifyError::Auth("server_error: state mismatch".into()),
+                "Login failed. Tap Log in again.",
+            ),
+            (
+                // A dead code is a failed login, not an expired session.
+                SpotifyError::InvalidGrant("code already used".into()),
+                "Login failed. Tap Log in again.",
+            ),
+            (
+                SpotifyError::Api {
+                    status: 400,
+                    message: "Invalid client id".into(),
+                },
+                "Login failed. Check Client ID and redirect URI.",
             ),
         ];
         for (error, message) in cases {

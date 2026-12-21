@@ -458,26 +458,24 @@ impl SpotifyClient {
     ) -> Result<UserProfile, SpotifyError> {
         let config = self.oauth_config();
         // 1. Validate against the newest pending attempt before consuming it.
-        //    The persisted file is the shared newest attempt; a stale local
-        //    copy must never let an older callback consume a newer verifier.
-        let local = self.lock(&self.pkce).clone();
+        //    The persisted file is the shared newest attempt; a local copy
+        //    without its persisted record was already consumed (or deleted)
+        //    by another instance and must never be replayed (R-AUTH-3).
         let persisted_peek = auth::load_pending_pkce(&self.data_dir)?;
-        let newest = persisted_peek
-            .clone()
-            .or(local)
-            .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
+        let newest = match persisted_peek.clone() {
+            Some(newest) => newest,
+            None => {
+                let _ = self.lock(&self.pkce).take();
+                return Err(SpotifyError::Auth("no pending PKCE challenge".into()));
+            }
+        };
         let code = auth::parse_oauth_redirect(uri, &config.redirect_uri, &newest.state)?;
 
         // 2. Claim exactly once, then confirm the claim is the validated one.
         let persisted = auth::take_pending_pkce(&self.data_dir)?;
-        let local = self.lock(&self.pkce).take();
-        // Never fall back to an older in-memory verifier when the persisted
-        // (newest) attempt was expected but lost the claim.
-        let pkce = match persisted_peek {
-            Some(_) => persisted,
-            None => local,
-        }
-        .ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
+        let _ = self.lock(&self.pkce).take();
+        let pkce =
+            persisted.ok_or_else(|| SpotifyError::Auth("no pending PKCE challenge".into()))?;
         if pkce.state != newest.state {
             return Err(SpotifyError::Auth(
                 "pending login changed while completing it".into(),
@@ -1292,6 +1290,33 @@ mod tests {
         assert!(matches!(err, SpotifyError::Auth(_)), "{err}");
         // The newer attempt is untouched and can still complete.
         assert_eq!(auth::take_pending_pkce(dir.path()).unwrap(), Some(newer));
+    }
+
+    #[test]
+    fn consumed_persisted_attempt_cannot_be_replayed_from_a_stale_local_copy() {
+        let dir = TempDir::new("client-pkce-replay");
+        let first = client(&dir);
+        let attempt = PkceChallenge::generate().unwrap();
+        *first.lock(&first.pkce) = Some(attempt.clone());
+        auth::save_pending_pkce(dir.path(), &attempt).unwrap();
+        // Another instance claims the shared attempt first.
+        assert_eq!(
+            auth::take_pending_pkce(dir.path()).unwrap(),
+            Some(attempt.clone())
+        );
+
+        // The stale local copy must not redeem the same code again.
+        let redirect = format!("spotifast://callback?code=c&state={}", attempt.state);
+        let err = first
+            .handle_oauth_redirect_at(
+                "http://127.0.0.1:9/api/token",
+                "http://127.0.0.1:9/v1",
+                &redirect,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SpotifyError::Auth(_)), "{err}");
+        // The unusable local verifier is dropped, not kept for a later try.
+        assert!(first.lock(&first.pkce).is_none());
     }
 
     #[test]

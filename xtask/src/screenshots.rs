@@ -297,6 +297,11 @@ pub fn run() -> Result<(), String> {
     };
     assert_text_within_content(ime_list, WIDTH, HEIGHT, DPI_SCALE, ime_insets)
         .map_err(|e| format!("11-search-ime-login-error.png: {e}"))?;
+    // The comment above claims the login error is visible: assert the notice
+    // strip was actually drawn, not only that the glyphs fit.
+    if !ime_list.cmds.iter().any(|cmd| cmd.color0 == 0xE624_2424) {
+        return Err("11-search-ime-login-error.png: login notice was not drawn".to_string());
+    }
     let ime_img = renderer.render(ime_list);
     let ime_png = encode_png(&ime_img);
     let ime_path = out_dir.join("11-search-ime-login-error.png");

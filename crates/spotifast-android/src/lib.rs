@@ -26,10 +26,10 @@ use ffi::{
     AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
     AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET,
     AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
-    AKEY_EVENT_ACTION_MULTIPLE, AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
-    AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
-    AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
-    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
+    AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
+    AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
+    AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -94,7 +94,10 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 /// [`InputEvent::PasteRequest`], printable keycodes →
 /// [`InputEvent::TextInput`]. Key-up events produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
-    if action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_MULTIPLE {
+    // Only a real key press is interpreted. `ACTION_MULTIPLE` carries IME
+    // `commitText` bursts whose characters the NDK does not expose
+    // (R-AND-9): never guess them from keycodes.
+    if action != AKEY_EVENT_ACTION_DOWN {
         return None;
     }
     let shift = meta_state & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON) != 0;
@@ -306,7 +309,7 @@ pub fn is_oauth_callback_uri(uri: &str) -> bool {
 }
 
 /// Classification of an activity intent data URI for OAuth handling.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CallbackIntent {
     /// Exactly the registered redirect URI (query/fragment allowed).
     Accepted(String),
@@ -316,6 +319,17 @@ pub enum CallbackIntent {
     Rejected,
     /// Unrelated VIEW intent: ignored.
     Unrelated,
+}
+
+impl std::fmt::Debug for CallbackIntent {
+    /// Redacted: `Accepted` carries the OAuth code and state (R-SEC-3).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accepted(_) => f.write_str("Accepted([REDACTED])"),
+            Self::Rejected => f.write_str("Rejected"),
+            Self::Unrelated => f.write_str("Unrelated"),
+        }
+    }
 }
 
 /// Classifies an intent data URI without ever echoing it to logs or UI.
@@ -2038,10 +2052,10 @@ mod platform {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_PASTE, AKEYCODE_SPACE, AKEYCODE_V,
-        AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_UP, AMETA_CTRL_ON, AMETA_SHIFT_ON,
-        AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MOVE,
-        AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
+        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_PASTE, AKEYCODE_SPACE,
+        AKEYCODE_V, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP,
+        AMETA_CTRL_ON, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+        AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
     };
     use spotifast_ui::app::AuthorizeUrl;
 
@@ -2113,6 +2127,14 @@ mod tests {
             key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_V, AMETA_CTRL_ON),
             None
         );
+        // IME commitText bursts (ACTION_MULTIPLE) expose no characters: the
+        // NDK cannot read them, so nothing is guessed from their keycodes.
+        for keycode in [AKEYCODE_A, AKEYCODE_PASTE, AKEYCODE_V] {
+            assert_eq!(
+                key_event_to_input(AKEY_EVENT_ACTION_MULTIPLE, keycode, AMETA_CTRL_ON),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2163,6 +2185,10 @@ mod tests {
             classify_callback_intent("https://example.com/callback"),
             CallbackIntent::Unrelated
         );
+        // Debug never prints the code or state.
+        let accepted = classify_callback_intent("spotifast://callback?code=secret-code&state=s");
+        assert!(!format!("{accepted:?}").contains("secret-code"));
+        assert!(!format!("{accepted:?}").contains("state=s"));
     }
 
     #[test]

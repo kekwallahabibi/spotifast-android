@@ -621,6 +621,30 @@ pub fn decode_modified_utf8(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Moves `end` back off an incomplete CESU-8 surrogate pair.
+///
+/// A cap between the two halves of a supplementary character would leave a
+/// trailing high surrogate, which decodes to `U+FFFD`. `end` must already be
+/// on a MUTF-8 sequence boundary.
+pub fn trim_incomplete_surrogate(bytes: &[u8], mut end: usize) -> usize {
+    while end >= 3 {
+        let seq = &bytes[end - 3..end];
+        let is_three_byte = seq[0] & 0xF0 == 0xE0 && seq[1] & 0xC0 == 0x80 && seq[2] & 0xC0 == 0x80;
+        if !is_three_byte {
+            break;
+        }
+        let unit = (((seq[0] & 0x0F) as u16) << 12)
+            | (((seq[1] & 0x3F) as u16) << 6)
+            | (seq[2] & 0x3F) as u16;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            end -= 3;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 /// [`jstring_to_string`] copying at most `max_bytes` out of the JNI buffer
 /// (on a modified-UTF-8 sequence boundary), so a huge Java string cannot
 /// allocate an equally huge Rust string.
@@ -655,6 +679,8 @@ pub unsafe fn jstring_to_string_capped(
         while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
             end -= 1;
         }
+        // And never split a surrogate pair: its trailing half is useless.
+        end = trim_incomplete_surrogate(bytes, end);
         let copied = decode_modified_utf8(&bytes[..end]);
         release(env, string, ptr);
         Some(copied)
@@ -1754,6 +1780,20 @@ mod tests {
         // Invalid bytes become the replacement character, never a panic.
         assert_eq!(decode_modified_utf8(&[0xFF, 0x61]), "\u{FFFD}a");
         assert_eq!(decode_modified_utf8(&[]), "");
+    }
+
+    #[test]
+    fn surrogate_cap_never_splits_a_pair() {
+        // "😀" = high surrogate D83D then low DE00, 3 MUTF-8 bytes each.
+        let emoji = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
+        // A cap between the halves drops the high surrogate instead of
+        // decoding it to U+FFFD.
+        assert_eq!(trim_incomplete_surrogate(&emoji, 3), 0);
+        assert_eq!(trim_incomplete_surrogate(&emoji, 6), 6);
+        // A complete BMP character (é = U+00E9) is kept.
+        let e_acute = [0xC3, 0xA9];
+        assert_eq!(trim_incomplete_surrogate(&e_acute, 2), 2);
+        assert_eq!(trim_incomplete_surrogate(&[], 0), 0);
     }
 
     #[test]

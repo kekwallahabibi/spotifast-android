@@ -3211,29 +3211,32 @@ impl SpotifastApp {
 
     /// The one notice drawn above the tab bar, visible on every screen.
     ///
-    /// The newest feedback wins: a live action result supersedes the
-    /// persistent account notice until it clears, otherwise an old login
-    /// error would hide every later message forever (R-UI-7). Without live
-    /// feedback, an account error or an in-flight browser round-trip is shown
-    /// on every screen, because it is the user's most important unresolved
-    /// feedback and must not be hidden outside Settings. Settings itself
-    /// already renders both in its feedback row, so the floating strip is
-    /// suppressed there.
+    /// Account state and live feedback can both matter, so they share the
+    /// strip instead of one hiding the other: an account error or an
+    /// in-flight browser round-trip stays first and tappable (R-UI-5), and
+    /// the newest live action result follows on the wrapped second line
+    /// (R-UI-7). Settings already renders both in its feedback row, so the
+    /// floating strip is suppressed there except for live feedback.
     fn notice(&self) -> Option<(String, u32, bool)> {
-        if let Some(status) = self.live_status.clone() {
-            return Some((status, COLOR_TEXT_DIM, false));
-        }
+        let live = self.live_status.clone();
         if self.screen == Screen::Settings {
-            return None;
+            return live.map(|status| (status, COLOR_TEXT_DIM, false));
         }
-        match &self.account_status {
-            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR, true)),
+        let account = match &self.account_status {
+            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
             AccountStatus::AuthInProgress => Some((
                 "Waiting for browser callback...".to_string(),
                 COLOR_TEXT_DIM,
-                true,
             )),
             AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => None,
+        };
+        match (account, live) {
+            (Some((account, color)), Some(live)) => {
+                Some((format!("{account} | {live}"), color, true))
+            }
+            (Some((account, color)), None) => Some((account, color, true)),
+            (None, Some(live)) => Some((live, COLOR_TEXT_DIM, false)),
+            (None, None) => None,
         }
     }
 
@@ -6450,14 +6453,18 @@ mod tests {
                 Screen::Settings,
                 "notice tap retries in Settings"
             );
-            // ...and newer live feedback wins until it clears (R-UI-7), so a
-            // later action error is never hidden by the old login error.
+            // ...and newer live feedback shares the strip instead of being
+            // hidden (R-UI-7): the account notice stays first and tappable.
             app.set_screen(screen);
             let _ = app.tick_and_build_frame(0.016);
             app.live_status = Some("Playlist created".to_string());
             assert_eq!(
                 app.notice(),
-                Some(("Playlist created".to_string(), COLOR_TEXT_DIM, false))
+                Some((
+                    "Login failed. Try again. | Playlist created".to_string(),
+                    COLOR_ERROR,
+                    true
+                ))
             );
             app.live_status = None;
             let _ = app.tick_and_build_frame(0.016);
