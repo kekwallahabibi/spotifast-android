@@ -23,6 +23,13 @@
         android:extractNativeLibs="false"
         android:usesCleartextTraffic="false">
 
+        <!-- Keep launchMode="standard" (R-AND-1): AOSP Activity.onNewIntent()
+             is empty and NativeActivity never calls setIntent(), so with
+             singleTask/singleTop the callback would reach an instance whose
+             getIntent() still returns the launcher intent and the deep link
+             would be lost. Standard mode creates a callback instance whose
+             onCreate intent carries the redirect; the pending PKCE is
+             persisted, so that instance can finish the login. -->
         <activity
             android:name="android.app.NativeActivity"
             android:label="Spotifast"

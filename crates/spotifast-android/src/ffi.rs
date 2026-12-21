@@ -291,6 +291,14 @@ pub const AMETA_SHIFT_ON: c_int = 0x01;
 pub const AMETA_SHIFT_LEFT_ON: c_int = 0x40;
 /// Meta state: right shift on.
 pub const AMETA_SHIFT_RIGHT_ON: c_int = 0x80;
+/// Meta state: ctrl on (either side; verified against `android.jar`).
+pub const AMETA_CTRL_ON: c_int = 0x1000;
+/// Meta state: left ctrl on.
+pub const AMETA_CTRL_LEFT_ON: c_int = 0x2000;
+/// Meta state: right ctrl on.
+pub const AMETA_CTRL_RIGHT_ON: c_int = 0x4000;
+/// Meta state: any ctrl flag (`ON | LEFT_ON | RIGHT_ON`).
+pub const AMETA_CTRL_MASK: c_int = AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON;
 
 /// `AKEYCODE_BACK`.
 pub const AKEYCODE_BACK: c_int = 4;
@@ -310,6 +318,10 @@ pub const AKEYCODE_ESCAPE: c_int = 111;
 pub const AKEYCODE_0: c_int = 7;
 /// `AKEYCODE_A` (letters run A-Z = codes 29..=54).
 pub const AKEYCODE_A: c_int = 29;
+/// `AKEYCODE_V` (verified against `android.jar`).
+pub const AKEYCODE_V: c_int = 50;
+/// `AKEYCODE_PASTE` (verified against `android.jar`).
+pub const AKEYCODE_PASTE: c_int = 279;
 /// `AKEYCODE_GRAVE` (backtick).
 pub const AKEYCODE_GRAVE: c_int = 68;
 /// `AKEYCODE_MINUS`.
@@ -1576,6 +1588,12 @@ mod tests {
         assert_eq!(AMOTION_EVENT_ACTION_MASK, 0xff);
         assert_eq!(AMOTION_EVENT_ACTION_SCROLL, 8);
         assert_eq!(AMOTION_EVENT_AXIS_VSCROLL, 9);
+        assert_eq!(AKEYCODE_V, 50);
+        assert_eq!(AKEYCODE_PASTE, 279);
+        assert_eq!(AMETA_CTRL_ON, 0x1000);
+        assert_eq!(AMETA_CTRL_LEFT_ON, 0x2000);
+        assert_eq!(AMETA_CTRL_RIGHT_ON, 0x4000);
+        assert_eq!(AMETA_CTRL_MASK, 0x7000);
         assert_eq!(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS, 1);
         assert_eq!(ALOOPER_POLL_WAKE, -1);
         assert_eq!(EGL_OPENGL_ES3_BIT, 0x0040);

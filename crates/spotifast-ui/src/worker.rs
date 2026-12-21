@@ -127,6 +127,33 @@ impl WorkError {
         error
     }
 
+    /// Maps an OAuth completion error onto a fixed, token-free UI message
+    /// (R-UI-1). Auth details (redirect URI, `error_description`, tokens)
+    /// never reach the screen or a log (R-SEC-4).
+    pub fn from_login(err: &SpotifyError) -> Self {
+        match err {
+            SpotifyError::Auth(message) => {
+                let text = if message.contains("no pending PKCE") {
+                    "Login session expired. Tap Log in again."
+                } else if message.contains("state mismatch") {
+                    "Login state mismatch. Tap Log in again."
+                } else if message.contains("redirect URI mismatch") {
+                    "Redirect URI mismatch. Use spotifast://callback."
+                } else if message.contains("missing the authorization code") {
+                    "Spotify returned no login code. Try again."
+                } else if message.contains("client id") {
+                    "Set your Spotify Client ID in Settings."
+                } else if message.contains("access_denied") {
+                    "Spotify login was cancelled. Tap Log in to retry."
+                } else {
+                    "Login failed. Check Client ID and redirect URI."
+                };
+                Self::fixed(text, false, WorkErrorKind::Other)
+            }
+            other => Self::from_spotify(other),
+        }
+    }
+
     /// Maps a remote-control error onto the P2 messages (R-UI-1).
     ///
     /// A `404` means no device is active, a `403` usually means the account
@@ -611,7 +638,7 @@ fn execute(client: &SpotifyClient, gen: u64, kind: WorkKind) -> WorkResult {
         WorkKind::CompleteLogin(uri) => {
             let result = client
                 .handle_oauth_redirect(&uri)
-                .map_err(|err| WorkError::from_spotify(&err));
+                .map_err(|err| WorkError::from_login(&err));
             WorkResult::LoginCompleted { gen, result }
         }
         WorkKind::LoadDevices => {
@@ -796,6 +823,53 @@ mod tests {
         })
         .message
         .contains("secret"));
+    }
+
+    #[test]
+    fn login_errors_map_to_actionable_fixed_messages() {
+        let cases = [
+            (
+                SpotifyError::Auth("no pending PKCE challenge".into()),
+                "Login session expired. Tap Log in again.",
+            ),
+            (
+                SpotifyError::Auth("OAuth state mismatch".into()),
+                "Login state mismatch. Tap Log in again.",
+            ),
+            (
+                // The raw message embeds the received URI: it must never
+                // reach the screen (R-UI-1).
+                SpotifyError::Auth(
+                    "OAuth redirect URI mismatch: expected 'spotifast://callback', \
+                     got 'spotifast://callbackevil'"
+                        .into(),
+                ),
+                "Redirect URI mismatch. Use spotifast://callback.",
+            ),
+            (
+                SpotifyError::Auth("OAuth redirect is missing the authorization code".into()),
+                "Spotify returned no login code. Try again.",
+            ),
+            (
+                // `error_description` is attacker-chosen text.
+                SpotifyError::Auth("access_denied: User denied access".into()),
+                "Spotify login was cancelled. Tap Log in to retry.",
+            ),
+        ];
+        for (error, message) in cases {
+            let mapped = WorkError::from_login(&error);
+            assert_eq!(mapped.message, message);
+            assert!(!mapped.message.contains("callbackevil"));
+            assert!(!mapped.message.contains("User denied"));
+            assert!(!mapped.session_expired);
+        }
+        // Non-auth failures keep the generic mapping (rate-limit data etc.).
+        let limited = WorkError::from_login(&SpotifyError::RateLimited {
+            retry_after_secs: Some(5),
+            quota_exceeded: false,
+        });
+        assert_eq!(limited.message, "Rate limited. Wait 5s");
+        assert_eq!(limited.retry_after_secs, Some(5));
     }
 
     #[test]
