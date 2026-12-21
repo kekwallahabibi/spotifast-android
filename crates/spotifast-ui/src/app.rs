@@ -1135,18 +1135,18 @@ impl SpotifastApp {
     }
 
     /// The area of the window a press must land in to be acted on: inside the
-    /// side/top insets and above the tab bar (plus mini player).
+    /// side insets, below the header, and above the tab bar (plus mini player).
     ///
     /// Tap targets are registered unclipped, so a row scrolled out of view or
-    /// hidden behind the chrome still has its rect on screen coordinates.
+    /// hidden under the chrome still has its rect on screen coordinates.
     fn visible_content_rect(&self) -> Rect {
         let insets = self.effective_insets();
+        let top = insets.top + HEADER_H;
         Rect::new(
             insets.left,
-            insets.top,
+            top,
             (self.vw() - insets.left - insets.right).max(0.0),
-            (self.vh() - insets.top - insets.bottom - self.tab_height() - self.mini_height())
-                .max(0.0),
+            (self.vh() - top - insets.bottom - self.tab_height() - self.mini_height()).max(0.0),
         )
     }
 
@@ -3297,11 +3297,16 @@ impl SpotifastApp {
         let insets = self.effective_insets();
         let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
         let (first, wrapped) = wrap_notice(&notice_text.text, width - 24.0);
-        let second = notice_text
-            .detail
-            .clone()
-            .or_else(|| (!wrapped.is_empty()).then_some(wrapped));
-        let notice_h = if second.is_none() { 40.0 } else { 56.0 };
+        // Every message keeps its own line and color: a wrapped account error
+        // is never dropped just because live feedback also exists.
+        let mut lines = vec![(first, notice_text.color)];
+        if !wrapped.is_empty() {
+            lines.push((wrapped, notice_text.color));
+        }
+        if let Some(detail) = notice_text.detail.clone() {
+            lines.push((detail, COLOR_TEXT_DIM));
+        }
+        let notice_h = 40.0 + 19.0 * (lines.len().saturating_sub(1)) as f32;
         let notice = Rect::new(
             PAD + insets.left,
             self.vh() - insets.bottom - self.tab_height() - self.mini_height() - notice_h - 12.0,
@@ -3309,26 +3314,13 @@ impl SpotifastApp {
             notice_h,
         );
         self.rect(notice, 0xE624_2424, 10.0);
-        self.text_max(
-            notice.x + 12.0,
-            notice.y + 12.0,
-            &first,
-            1.0,
-            notice_text.color,
-            notice.w - 24.0,
-        );
-        if let Some(second) = second {
-            let color = if notice_text.detail.is_some() {
-                COLOR_TEXT_DIM
-            } else {
-                notice_text.color
-            };
+        for (index, (line, color)) in lines.iter().enumerate() {
             self.text_max(
                 notice.x + 12.0,
-                notice.y + 31.0,
-                &second,
+                notice.y + 12.0 + 19.0 * index as f32,
+                line,
                 1.0,
-                color,
+                *color,
                 notice.w - 24.0,
             );
         }
