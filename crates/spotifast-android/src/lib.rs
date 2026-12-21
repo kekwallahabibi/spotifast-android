@@ -141,17 +141,18 @@ fn coalesce_ime_bytes(bytes: &[u8]) -> Option<bool> {
 }
 
 /// Converts a (masked) motion action plus pointer position into a UI input
-/// event. `CANCEL` maps to [`InputEvent::PointerUp`] because the app has no
-/// cancel variant and the gesture stream is over either way.
+/// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
+/// but it was not a completed tap.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
     match action & AMOTION_EVENT_ACTION_MASK {
         AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
             Some(InputEvent::PointerDown { x, y, time_ms })
         }
         AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
-        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP | AMOTION_EVENT_ACTION_CANCEL => {
+        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP => {
             Some(InputEvent::PointerUp { x, y, time_ms })
         }
+        AMOTION_EVENT_ACTION_CANCEL => Some(InputEvent::PointerCancel),
         _ => None,
     }
 }
@@ -1670,14 +1671,10 @@ mod tests {
                 time_ms: 7
             })
         );
-        // CANCEL ends the gesture exactly like UP.
+        // CANCEL ends the gesture without activating a tap.
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_CANCEL, 5.0, 6.0, 7),
-            Some(InputEvent::PointerUp {
-                x: 5.0,
-                y: 6.0,
-                time_ms: 7
-            })
+            Some(InputEvent::PointerCancel)
         );
         // Pointer-index bits are masked off the action.
         let pointer_down_second = AMOTION_EVENT_ACTION_DOWN | (1 << 8) | 5; // POINTER_DOWN with index 1

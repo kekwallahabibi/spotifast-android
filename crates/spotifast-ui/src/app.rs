@@ -151,6 +151,9 @@ pub enum InputEvent {
         y: f32,
         time_ms: u64,
     },
+    /// The platform cancelled the gesture (e.g. Android `ACTION_CANCEL`):
+    /// end it without activating a tap.
+    PointerCancel,
     Scroll {
         delta_y: f32,
     },
@@ -1036,6 +1039,11 @@ impl SpotifastApp {
                 if self.pointer.down && self.pointer.travel < 8.0 {
                     actions = self.tap_at(x, y);
                 }
+                self.pointer.down = false;
+                self.pointer.travel = 0.0;
+                self.dirty = true;
+            }
+            InputEvent::PointerCancel => {
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
                 self.dirty = true;
@@ -6085,6 +6093,31 @@ mod tests {
         app.handle_input(InputEvent::Backspace);
         assert!(app.search_query.is_empty());
         assert_eq!(app.scroll[1].offset, 0.0);
+    }
+
+    #[test]
+    fn cancelled_gesture_does_not_commit_focused_client_id() {
+        let dir = TestDir::new("pointer-cancel");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let dpi = app.dpi;
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(
+            &mut app,
+            Rect::new(row.x * dpi, row.y * dpi, row.w * dpi, row.h * dpi),
+        );
+        assert!(app.client_id_focused);
+        app.handle_input(InputEvent::TextInput('q'));
+
+        // An interrupted gesture over blank space is not a tap: no commit,
+        // no unfocus, and nothing reaches the settings file.
+        let (x, y) = (50.0 * dpi, 600.0 * dpi);
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        let _ = app.handle_input(InputEvent::PointerCancel);
+        assert!(app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
     }
 
     #[test]
