@@ -1,7 +1,7 @@
 //! Raw, zero-dependency Android NDK FFI definitions.
 //!
 //! Every `#[repr(C)]` layout below is verified byte-for-byte against the
-//! NDK 27.2.12479018 sysroot headers (see
+//! NDK 28.2.13676358 sysroot headers (see
 //! `/tmp/spotifast-orch/run-001/001-ndk-abi.md`) by the compile-time
 //! assertions and `offset_of!` tests at the bottom of this file. The module
 //! compiles on the Linux host as well so the layout tests run everywhere;

@@ -4,7 +4,7 @@
 
 A **100% pure Rust, zero-external-crate, zero-Java/Kotlin/Gradle** Spotify client for Android built from scratch for speed.
 
-- **Zero crates.io dependencies** — only Rust `std`/`core` plus direct Android NDK 27 C ABI links (`libandroid`, `libaaudio`, `libEGL`, `libGLESv3`, `liblog`).
+- **Zero crates.io dependencies** — only Rust `std`/`core` plus direct Android NDK 28 C ABI links (`libandroid`, `libaaudio`, `libEGL`, `libGLESv3`, `liblog`).
 - **Zero Java / Kotlin / Gradle / `classes.dex`** — runs directly on `android.app.NativeActivity` (`android:hasCode="false"`), packaged with `aapt2` + a self-written Rust ZIP injector + `zipalign -P 16 4` + `apksigner`.
 - **Signed dual-ABI APK** (`arm64-v8a` + `x86_64`); size, cold start and UI frame times pending re-measurement after sample-content removal.
 
@@ -19,7 +19,7 @@ A **100% pure Rust, zero-external-crate, zero-Java/Kotlin/Gradle** Spotify clien
 | `spotifast-spotify` | OAuth 2.0 PKCE, live `apresolve.spotify.com`, 768-bit DH + Shannon AP session, AudioKey, AES-128-CTR CDN range fetcher + prefetch, cached Web API v1 | Forbidden |
 | `spotifast-audio` | Lock-free SPSC ring buffer, CRC-verified Ogg demuxer, Vorbis I decoder (419× RT vs `ffmpeg libvorbis`), WAV, resampler, RT-safe `AudioEngine` | `ringbuf.rs` only |
 | `spotifast-ui` | Platform-agnostic SDF `DrawList`, embedded bitmap font atlas, 9 screens, virtualized liked-track list with fling physics, software renderer | Forbidden |
-| `spotifast-android` | NDK 27 ABI FFI (`ANativeActivity`, `ALooper_pollOnce`, `AInputQueue`, `AAudio`, raw JNI), single-pass GLES 3.0 SDF shader, RT-safe `AAudioSink` | FFI boundary only |
+| `spotifast-android` | NDK 28 ABI FFI (`ANativeActivity`, `ALooper_pollOnce`, `AInputQueue`, `AAudio`, raw JNI), single-pass GLES 3.0 SDF shader, RT-safe `AAudioSink` | FFI boundary only |
 | `xtask` | `verify`, `build-apk` (with pure-Rust ZIP injector), `bench`, `screenshots` | Forbidden |
 
 ## Benchmarks (Release, SCHWARBAER2)
