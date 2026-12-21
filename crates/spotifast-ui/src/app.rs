@@ -1193,10 +1193,7 @@ impl SpotifastApp {
                     && matches!(self.account_status, AccountStatus::AuthInProgress)
                     && !self.login_in_flight
                 {
-                    self.pending_authorize_url = None;
-                    if let Some(state) = self.pending_login_state.take() {
-                        self.spotify.cancel_pending_login(&state);
-                    }
+                    self.retire_browser_attempt();
                     self.client_id_hint = false;
                     self.account_status = AccountStatus::AuthError(
                         "Could not open the browser. Check that one is installed.".to_string(),
@@ -1377,6 +1374,16 @@ impl SpotifastApp {
         }
     }
 
+    /// Ends a browser attempt that produced no session: cancels its pending
+    /// PKCE record and forgets its authorize URL, so no verifier outlives the
+    /// attempt and a late failure cannot match it (R-AUTH-16).
+    fn retire_browser_attempt(&mut self) {
+        if let Some(state) = self.pending_login_state.take() {
+            self.spotify.cancel_pending_login(&state);
+        }
+        self.pending_authorize_url = None;
+    }
+
     /// Re-syncs the account state when the activity resumes.
     ///
     /// With `launchMode="standard"` an OAuth callback runs in a new activity
@@ -1411,10 +1418,7 @@ impl SpotifastApp {
                     // verifier on disk. While the worker is still exchanging
                     // the code, the in-progress state is correct and its
                     // result resolves it.
-                    if let Some(state) = self.pending_login_state.take() {
-                        self.spotify.cancel_pending_login(&state);
-                    }
-                    self.pending_authorize_url = None;
+                    self.retire_browser_attempt();
                     self.account_status =
                         AccountStatus::AuthError("Login was not completed. Try again.".to_string());
                 } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
@@ -1432,6 +1436,13 @@ impl SpotifastApp {
                         Some(format!("Could not verify the saved session: {err}"));
                     self.profile_warning = false;
                 } else {
+                    // The failed check says nothing about an outstanding
+                    // browser attempt: it still ends without a session.
+                    if matches!(self.account_status, AccountStatus::AuthInProgress)
+                        && !self.login_in_flight
+                    {
+                        self.retire_browser_attempt();
+                    }
                     self.account_status = AccountStatus::AuthError(format!(
                         "Saved session could not be loaded: {err}"
                     ));
@@ -6312,6 +6323,17 @@ mod tests {
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
         assert!(app.spotify.pending_pkce().is_none());
         assert!(app.pending_login_state.is_none());
+        assert!(app.pending_authorize_url.is_none());
+
+        // The same retirement happens when the disk check itself fails.
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url);
+        app.account_status = AccountStatus::AuthInProgress;
+        std::fs::write(empty.path().join("tokens.bin"), b"corrupt").unwrap();
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        assert!(app.spotify.pending_pkce().is_none());
         assert!(app.pending_authorize_url.is_none());
     }
 
