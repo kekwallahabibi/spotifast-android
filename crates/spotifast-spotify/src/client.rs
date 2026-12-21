@@ -462,7 +462,7 @@ impl SpotifyClient {
         //    without its persisted record was already consumed (or deleted)
         //    by another instance and must never be replayed (R-AUTH-3).
         let persisted_peek = auth::load_pending_pkce(&self.data_dir)?;
-        let newest = match persisted_peek.clone() {
+        let newest = match persisted_peek {
             Some(newest) => newest,
             None => {
                 let _ = self.lock(&self.pkce).take();

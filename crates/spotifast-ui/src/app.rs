@@ -322,6 +322,27 @@ struct PointerState {
     paste_fired: bool,
 }
 
+/// One notice-strip message: primary text and color, an optional second line
+/// (live feedback, always neutral), and whether the strip leads to Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Notice {
+    text: String,
+    color: u32,
+    detail: Option<String>,
+    tap_settings: bool,
+}
+
+impl Notice {
+    fn new(text: String, color: u32) -> Self {
+        Self {
+            text,
+            color,
+            detail: None,
+            tap_settings: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum TapAction {
     Tab(Screen),
@@ -1113,6 +1134,22 @@ impl SpotifastApp {
         insets
     }
 
+    /// The area of the window a press must land in to be acted on: inside the
+    /// side/top insets and above the tab bar (plus mini player).
+    ///
+    /// Tap targets are registered unclipped, so a row scrolled out of view or
+    /// hidden behind the chrome still has its rect on screen coordinates.
+    fn visible_content_rect(&self) -> Rect {
+        let insets = self.effective_insets();
+        Rect::new(
+            insets.left,
+            insets.top,
+            (self.vw() - insets.left - insets.right).max(0.0),
+            (self.vh() - insets.top - insets.bottom - self.tab_height() - self.mini_height())
+                .max(0.0),
+        )
+    }
+
     /// Handles one input event, returning platform actions to perform.
     pub fn handle_input(&mut self, ev: InputEvent) -> Vec<PlatformAction> {
         let mut actions = Vec::new();
@@ -1230,16 +1267,17 @@ impl SpotifastApp {
                         }
                         self.dirty = true;
                     }
-                } else if self.screen == Screen::Search {
+                } else if self.screen == Screen::Search && self.search_focused {
                     // The search field is single-line: drop line breaks and
                     // other control characters from multi-line clipboards.
+                    // Require the field's focus: a paste after Back or Enter
+                    // must not re-focus it behind the user's back.
                     let accepted: String = text
                         .as_str()
                         .chars()
                         .filter(|ch| !ch.is_control())
                         .collect();
                     if !accepted.is_empty() {
-                        self.search_focused = true;
                         self.search_query.push_str(&accepted);
                         self.search_changed();
                         self.dirty = true;
@@ -1376,6 +1414,11 @@ impl SpotifastApp {
             return Vec::new();
         }
         let (x, y) = (self.pointer.last_x, self.pointer.last_y);
+        // Unclipped targets may be scrolled out of view or under the chrome:
+        // only a press inside the visible content counts.
+        if !self.visible_content_rect().contains(x, y) {
+            return Vec::new();
+        }
         let on_text_field = self
             .tap_targets
             .iter()
@@ -3214,13 +3257,14 @@ impl SpotifastApp {
     /// Account state and live feedback can both matter, so they share the
     /// strip instead of one hiding the other: an account error or an
     /// in-flight browser round-trip stays first and tappable (R-UI-5), and
-    /// the newest live action result follows on the wrapped second line
-    /// (R-UI-7). Settings already renders both in its feedback row, so the
-    /// floating strip is suppressed there except for live feedback.
-    fn notice(&self) -> Option<(String, u32, bool)> {
+    /// the newest live action result follows on the second line with its own
+    /// neutral color (R-UI-7). Settings already renders both in its feedback
+    /// row, so the floating strip is suppressed there except for live
+    /// feedback.
+    fn notice(&self) -> Option<Notice> {
         let live = self.live_status.clone();
         if self.screen == Screen::Settings {
-            return live.map(|status| (status, COLOR_TEXT_DIM, false));
+            return live.map(|status| Notice::new(status, COLOR_TEXT_DIM));
         }
         let account = match &self.account_status {
             AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
@@ -3231,24 +3275,33 @@ impl SpotifastApp {
             AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => None,
         };
         match (account, live) {
-            (Some((account, color)), Some(live)) => {
-                Some((format!("{account} | {live}"), color, true))
-            }
-            (Some((account, color)), None) => Some((account, color, true)),
-            (None, Some(live)) => Some((live, COLOR_TEXT_DIM, false)),
+            (Some((text, color)), Some(detail)) => Some(Notice {
+                detail: Some(detail),
+                tap_settings: true,
+                ..Notice::new(text, color)
+            }),
+            (Some((text, color)), None) => Some(Notice {
+                tap_settings: true,
+                ..Notice::new(text, color)
+            }),
+            (None, Some(live)) => Some(Notice::new(live, COLOR_TEXT_DIM)),
             (None, None) => None,
         }
     }
 
-    /// Fixed one-line feedback for live actions, above the tab bar.
+    /// Fixed feedback for live actions, above the tab bar.
     fn draw_live_notice(&mut self) {
-        let Some((status, color, account)) = self.notice() else {
+        let Some(notice_text) = self.notice() else {
             return;
         };
         let insets = self.effective_insets();
         let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
-        let (first, second) = wrap_notice(&status, width - 24.0);
-        let notice_h = if second.is_empty() { 40.0 } else { 56.0 };
+        let (first, wrapped) = wrap_notice(&notice_text.text, width - 24.0);
+        let second = notice_text
+            .detail
+            .clone()
+            .or_else(|| (!wrapped.is_empty()).then_some(wrapped));
+        let notice_h = if second.is_none() { 40.0 } else { 56.0 };
         let notice = Rect::new(
             PAD + insets.left,
             self.vh() - insets.bottom - self.tab_height() - self.mini_height() - notice_h - 12.0,
@@ -3261,10 +3314,15 @@ impl SpotifastApp {
             notice.y + 12.0,
             &first,
             1.0,
-            color,
+            notice_text.color,
             notice.w - 24.0,
         );
-        if !second.is_empty() {
+        if let Some(second) = second {
+            let color = if notice_text.detail.is_some() {
+                COLOR_TEXT_DIM
+            } else {
+                notice_text.color
+            };
             self.text_max(
                 notice.x + 12.0,
                 notice.y + 31.0,
@@ -3274,7 +3332,7 @@ impl SpotifastApp {
                 notice.w - 24.0,
             );
         }
-        if account {
+        if notice_text.tap_settings {
             // Retry lives in Settings (Client ID + Sign in): make the notice
             // lead there instead of being a dead message.
             self.tap(notice, TapAction::Tab(Screen::Settings));
@@ -6346,13 +6404,17 @@ mod tests {
         app.handle_input(InputEvent::PasteRequest);
         assert_eq!(app.spotify.client_id(), "ab-cd12");
 
-        // Search shares the atomic insertion and drops control characters.
+        // Search inserts only while its field is focused: a paste after
+        // Back or Enter must not re-focus it behind the user's back.
         app.set_screen(Screen::Search);
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("ignored")));
+        assert!(app.search_query.is_empty());
+        assert!(!app.search_focused);
+        app.search_focused = true;
         app.handle_input(InputEvent::PasteText(ClipboardText::new(
             "hello world\nsecond",
         )));
         assert_eq!(app.search_query, "hello worldsecond");
-        assert!(app.search_focused);
 
         // The clipboard may hold a password: Debug never prints it.
         let pasted = InputEvent::PasteText(ClipboardText::new("secret-token"));
@@ -6410,11 +6472,13 @@ mod tests {
         app.handle_input(InputEvent::LoginCallbackRejected);
         assert_eq!(
             app.notice(),
-            Some((
-                "Redirect URI mismatch. Use spotifast://callback.".to_string(),
-                COLOR_ERROR,
-                true
-            ))
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Redirect URI mismatch. Use spotifast://callback.".to_string(),
+                    COLOR_ERROR
+                )
+            })
         );
         // A resume does not silently clear the retryable error.
         app.on_resume();
@@ -6438,7 +6502,10 @@ mod tests {
             // The account error is drawn when nothing newer exists...
             assert_eq!(
                 app.notice(),
-                Some(("Login failed. Try again.".to_string(), COLOR_ERROR, true))
+                Some(Notice {
+                    tap_settings: true,
+                    ..Notice::new("Login failed. Try again.".to_string(), COLOR_ERROR)
+                })
             );
             let notice = app
                 .draw_list
@@ -6460,11 +6527,11 @@ mod tests {
             app.live_status = Some("Playlist created".to_string());
             assert_eq!(
                 app.notice(),
-                Some((
-                    "Login failed. Try again. | Playlist created".to_string(),
-                    COLOR_ERROR,
-                    true
-                ))
+                Some(Notice {
+                    detail: Some("Playlist created".to_string()),
+                    tap_settings: true,
+                    ..Notice::new("Login failed. Try again.".to_string(), COLOR_ERROR)
+                })
             );
             app.live_status = None;
             let _ = app.tick_and_build_frame(0.016);
@@ -6476,11 +6543,13 @@ mod tests {
         app.account_status = AccountStatus::AuthInProgress;
         assert_eq!(
             app.notice(),
-            Some((
-                "Waiting for browser callback...".to_string(),
-                COLOR_TEXT_DIM,
-                true
-            ))
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Waiting for browser callback...".to_string(),
+                    COLOR_TEXT_DIM
+                )
+            })
         );
         app.set_screen(Screen::Settings);
         assert_eq!(app.notice(), None);
@@ -6489,7 +6558,7 @@ mod tests {
         app.live_status = Some("Playlist created".to_string());
         assert_eq!(
             app.notice(),
-            Some(("Playlist created".to_string(), COLOR_TEXT_DIM, false))
+            Some(Notice::new("Playlist created".to_string(), COLOR_TEXT_DIM))
         );
     }
 
@@ -6947,11 +7016,13 @@ mod tests {
         app.set_screen(Screen::Home);
         assert_eq!(
             app.notice(),
-            Some((
-                "Login state mismatch. Tap Log in again.".to_string(),
-                COLOR_ERROR,
-                true
-            ))
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Login state mismatch. Tap Log in again.".to_string(),
+                    COLOR_ERROR
+                )
+            })
         );
     }
 

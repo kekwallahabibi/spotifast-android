@@ -1909,6 +1909,20 @@ mod platform {
                             destroyed = true;
                         }
                         Command::Input(event) => {
+                            // A new press starts a new long-press window, and a
+                            // release/cancel ends it, even when one batch
+                            // carries the whole gesture (tap-tap sequences).
+                            match &event {
+                                InputEvent::PointerDown { .. } => {
+                                    press_since = Some(now);
+                                    press_pasted = false;
+                                }
+                                InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+                                    press_since = None;
+                                    press_pasted = false;
+                                }
+                                _ => {}
+                            }
                             actions.extend(app.handle_input(event));
                         }
                         Command::DeepLink(uri) => {

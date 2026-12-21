@@ -43,9 +43,8 @@ pub const CLIPBOARD_SERVICE: &str = "clipboard";
 pub const CLIPBOARD_GET_PRIMARY_CLIP_SIG: &str = "()Landroid/content/ClipData;";
 /// `ClipData.getItemAt(int)` signature.
 pub const CLIPDATA_GET_ITEM_AT_SIG: &str = "(I)Landroid/content/ClipData$Item;";
-/// `ClipData.Item.coerceToText(Context)` signature.
-pub const CLIPDATA_ITEM_COERCE_TO_TEXT_SIG: &str =
-    "(Landroid/content/Context;)Ljava/lang/CharSequence;";
+/// `ClipData.Item.getText()` signature.
+pub const CLIPDATA_ITEM_GET_TEXT_SIG: &str = "()Ljava/lang/CharSequence;";
 /// Upper bound on clipboard text bytes copied into Rust from JNI (Rule 5).
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
@@ -1276,29 +1275,28 @@ pub unsafe fn read_clipboard_text(env: *mut JEnv, activity: JObject) -> Option<S
                 return None;
             }
             locals.push(item_class);
-            let coerced = call_object_method_a(
+            // Only the item's plain text is read. `coerceToText` would open a
+            // content provider for a URI/Intent item on the main thread
+            // (blocking, and a paste is never worth an ANR); such items
+            // simply paste nothing.
+            let text_seq = call_object_method_a(
                 env,
                 item,
-                get_method_id(
-                    env,
-                    item_class,
-                    "coerceToText",
-                    CLIPDATA_ITEM_COERCE_TO_TEXT_SIG,
-                ),
-                &[JValue { l: activity }],
+                get_method_id(env, item_class, "getText", CLIPDATA_ITEM_GET_TEXT_SIG),
+                &[],
             );
-            if coerced.is_null() {
+            if text_seq.is_null() {
                 return None;
             }
-            locals.push(coerced);
-            let seq_class = get_object_class(env, coerced);
+            locals.push(text_seq);
+            let seq_class = get_object_class(env, text_seq);
             if seq_class.is_null() {
                 return None;
             }
             locals.push(seq_class);
             let text_obj = call_object_method_a(
                 env,
-                coerced,
+                text_seq,
                 get_method_id(env, seq_class, "toString", "()Ljava/lang/String;"),
                 &[],
             );
@@ -1762,10 +1760,7 @@ mod tests {
             CLIPDATA_GET_ITEM_AT_SIG,
             "(I)Landroid/content/ClipData$Item;"
         );
-        assert_eq!(
-            CLIPDATA_ITEM_COERCE_TO_TEXT_SIG,
-            "(Landroid/content/Context;)Ljava/lang/CharSequence;"
-        );
+        assert_eq!(CLIPDATA_ITEM_GET_TEXT_SIG, "()Ljava/lang/CharSequence;");
     }
 
     #[test]
