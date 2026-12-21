@@ -2678,6 +2678,13 @@ impl SpotifastApp {
                                 AccountStatus::AuthError(format!("Log out incomplete: {err}"));
                         }
                     }
+                } else if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                    // One OAuth attempt at a time: a second browser launch
+                    // would give the two attempts the same failure channel,
+                    // so a late failure of the first could cancel the second.
+                    // The outstanding round-trip resolves this state (the
+                    // browser callback, a launch failure, or on_resume).
+                    self.client_id_hint = false;
                 } else if self.spotify.client_id().trim().is_empty() {
                     if self.screen != Screen::Settings {
                         self.set_screen(Screen::Settings);
@@ -6289,6 +6296,35 @@ mod tests {
         // A late BrowserOpenFailed must not clobber an in-flight DeepLink exchange.
         app.login_in_flight = true;
         app.handle_input(InputEvent::BrowserOpenFailed);
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+    }
+
+    #[test]
+    fn sign_in_while_auth_in_progress_does_not_start_a_second_attempt() {
+        let (_dir, mut app) = test_app();
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
+        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        let state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_login_state = state.clone();
+        app.account_status = AccountStatus::AuthInProgress;
+
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+
+        // No second browser launch and no replacement PKCE: one outstanding
+        // attempt keeps its failures unambiguous.
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+        assert_eq!(
+            app.spotify.pending_pkce().map(|pending| pending.state),
+            state
+        );
+        assert_eq!(app.pending_login_state, state);
         assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
     }
 

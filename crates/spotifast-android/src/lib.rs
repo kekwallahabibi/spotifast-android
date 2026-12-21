@@ -337,6 +337,16 @@ mod platform {
         urls: VecDeque<(u64, String)>,
     }
 
+    /// Drops queued browser launches: once a deep link starts an OAuth
+    /// exchange, launching the old authorize URL would be stale (and a
+    /// second consent page for an already-consumed state).
+    fn discard_pending_browser_urls(pending: &Arc<Mutex<PendingBrowserQueue>>) {
+        match pending.lock() {
+            Ok(mut queue) => queue.urls.clear(),
+            Err(_) => log_error("discard browser urls failed: stage=queue_lock_poisoned"),
+        }
+    }
+
     struct AppState {
         act: *mut ANativeActivity,
         activity_global: JObject,
@@ -1556,6 +1566,7 @@ mod platform {
                             // (standard launch mode) is only visible here.
                             let intent_uri = read_intent_data_uri(vm, activity_global);
                             if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
+                                discard_pending_browser_urls(&pending_browser_urls);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                             // The activity underneath a callback instance must
@@ -1570,6 +1581,7 @@ mod platform {
                         }
                         Command::DeepLink(uri) => {
                             if deep_links.accept(&uri) {
+                                discard_pending_browser_urls(&pending_browser_urls);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
