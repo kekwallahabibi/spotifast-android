@@ -241,9 +241,11 @@ impl Default for ImeInsetWatch {
     }
 }
 
-/// Converts a (masked) motion action plus pointer position into a UI input
-/// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
-/// but it was not a completed tap.
+/// Converts a raw `AMotionEvent_getAction` value plus pointer position into a
+/// UI input event. The action is masked internally and the pointer-index bits
+/// select which finger the gesture follows. `CANCEL` maps to
+/// [`InputEvent::PointerCancel`]: the gesture is over but it was not a
+/// completed tap.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
     let masked = action & AMOTION_EVENT_ACTION_MASK;
     let index = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
