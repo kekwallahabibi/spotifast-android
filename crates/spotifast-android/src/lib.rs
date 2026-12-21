@@ -347,6 +347,13 @@ mod platform {
         }
     }
 
+    /// Drops browser launches still buffered in `actions`: they were produced
+    /// earlier in the same command batch and are not enqueued yet, so clearing
+    /// [`PendingBrowserQueue`] alone would not retire them.
+    fn retire_buffered_browser_actions(actions: &mut Vec<PlatformAction>) {
+        actions.retain(|action| !matches!(action, PlatformAction::OpenBrowser(_)));
+    }
+
     struct AppState {
         act: *mut ANativeActivity,
         activity_global: JObject,
@@ -1581,6 +1588,7 @@ mod platform {
                             let intent_uri = read_intent_data_uri(vm, activity_global);
                             if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
                                 discard_pending_browser_urls(&pending_browser_urls);
+                                retire_buffered_browser_actions(&mut actions);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                             // The activity underneath a callback instance must
@@ -1596,6 +1604,7 @@ mod platform {
                         Command::DeepLink(uri) => {
                             if deep_links.accept(&uri) {
                                 discard_pending_browser_urls(&pending_browser_urls);
+                                retire_buffered_browser_actions(&mut actions);
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }

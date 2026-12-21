@@ -1405,10 +1405,16 @@ impl SpotifastApp {
                 } else if matches!(self.account_status, AccountStatus::AuthInProgress)
                     && !self.login_in_flight
                 {
-                    // A browser round-trip that produced no session (denied
-                    // or malformed callback) must not leave the UI waiting.
-                    // While the worker is still exchanging the code, the
-                    // in-progress state is correct and its result resolves it.
+                    // A browser round-trip that produced no session (denied,
+                    // malformed callback, or a launch whose failure has not
+                    // arrived yet) must not leave the UI waiting nor its
+                    // verifier on disk. While the worker is still exchanging
+                    // the code, the in-progress state is correct and its
+                    // result resolves it.
+                    if let Some(state) = self.pending_login_state.take() {
+                        self.spotify.cancel_pending_login(&state);
+                    }
+                    self.pending_authorize_url = None;
                     self.account_status =
                         AccountStatus::AuthError("Login was not completed. Try again.".to_string());
                 } else if matches!(self.account_status, AccountStatus::LoggedIn(_)) {
@@ -6295,10 +6301,18 @@ mod tests {
         assert!(matches!(app.account_status, AccountStatus::LoggedOut));
 
         // A browser round-trip that produced no session must not leave the
-        // UI waiting forever.
+        // UI waiting forever, nor its pending verifier on disk.
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url);
         app.account_status = AccountStatus::AuthInProgress;
         app.on_resume();
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        assert!(app.spotify.pending_pkce().is_none());
+        assert!(app.pending_login_state.is_none());
+        assert!(app.pending_authorize_url.is_none());
     }
 
     #[test]
