@@ -131,6 +131,29 @@ enum PlaylistOrigin {
 
 /// Input events delivered by the platform layer.
 ///
+/// Authorize URL of an OAuth browser attempt.
+///
+/// `Debug` is redacted: the URL carries the OAuth `state` and
+/// `code_challenge` (R-SEC-4), and events/actions are debuggable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthorizeUrl(String);
+
+impl AuthorizeUrl {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self(url.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AuthorizeUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthorizeUrl([REDACTED])")
+    }
+}
+
 /// Pointer coordinates are in physical surface pixels; the app converts them
 /// to logical units using the DPI scale passed to
 /// [`SpotifastApp::resize`].
@@ -162,8 +185,10 @@ pub enum InputEvent {
     BackKey,
     /// OAuth redirect URI delivered by an Android intent.
     DeepLink(String),
-    /// The platform could not open the browser for an OAuth login.
-    BrowserOpenFailed,
+    /// The platform could not open the browser for an OAuth login. Carries
+    /// the authorize URL of the failed attempt so a late failure of an older
+    /// attempt cannot cancel a newer one.
+    BrowserOpenFailed(AuthorizeUrl),
 }
 
 /// Login state of the Spotify account backing the UI.
@@ -182,7 +207,7 @@ pub enum AccountStatus {
 /// Requests the platform layer must fulfill after an input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformAction {
-    OpenBrowser(String),
+    OpenBrowser(AuthorizeUrl),
     ShowSoftKeyboard,
     HideSoftKeyboard,
     RequestExit,
@@ -781,6 +806,9 @@ pub struct SpotifastApp {
     /// State of the PKCE attempt whose browser launch is outstanding, so a
     /// launch failure cancels exactly that attempt.
     pending_login_state: Option<String>,
+    /// Authorize URL of the outstanding browser launch: a failure event names
+    /// its URL so a late failure of an older attempt is ignored.
+    pending_authorize_url: Option<AuthorizeUrl>,
     /// A `CompleteLogin` request is queued or running on the worker: resume
     /// must not downgrade its `AuthInProgress` state to a failure.
     login_in_flight: bool,
@@ -900,6 +928,7 @@ impl SpotifastApp {
             session_warning: None,
             profile_warning: false,
             pending_login_state: None,
+            pending_authorize_url: None,
             login_in_flight: false,
             audio,
             remote: RemoteControlState::default(),
@@ -1157,10 +1186,14 @@ impl SpotifastApp {
                 }
                 self.dirty = true;
             }
-            InputEvent::BrowserOpenFailed => {
-                if matches!(self.account_status, AccountStatus::AuthInProgress)
+            InputEvent::BrowserOpenFailed(url) => {
+                // Only the outstanding attempt may be cancelled: a failure of
+                // an older attempt can arrive after a retry started.
+                if self.pending_authorize_url.as_ref() == Some(&url)
+                    && matches!(self.account_status, AccountStatus::AuthInProgress)
                     && !self.login_in_flight
                 {
+                    self.pending_authorize_url = None;
                     if let Some(state) = self.pending_login_state.take() {
                         self.spotify.cancel_pending_login(&state);
                     }
@@ -1304,6 +1337,7 @@ impl SpotifastApp {
     /// callback or token text never reaches the screen (R-UI-1).
     fn apply_login_result(&mut self, result: Result<UserProfile, WorkError>) {
         self.pending_login_state = None;
+        self.pending_authorize_url = None;
         self.login_in_flight = false;
         match result {
             Ok(profile) => {
@@ -1447,6 +1481,7 @@ impl SpotifastApp {
         // A pending login belongs to the retired generation: its result will
         // be discarded, so the UI must stop waiting for it.
         self.login_in_flight = false;
+        self.pending_authorize_url = None;
     }
 
     /// Applies every completed worker result of the current generation.
@@ -2689,6 +2724,11 @@ impl SpotifastApp {
                     if self.screen != Screen::Settings {
                         self.set_screen(Screen::Settings);
                     }
+                    // An explicit request for guidance supersedes a stale
+                    // login error; a persistent error stays otherwise.
+                    if matches!(self.account_status, AccountStatus::AuthError(_)) {
+                        self.account_status = AccountStatus::LoggedOut;
+                    }
                     self.client_id_focused = true;
                     self.client_id_hint = true;
                     self.dirty = true;
@@ -2706,6 +2746,8 @@ impl SpotifastApp {
                                 self.account_status = AccountStatus::AuthInProgress;
                                 self.pending_login_state =
                                     self.spotify.pending_pkce().map(|pending| pending.state);
+                                let url = AuthorizeUrl::new(url);
+                                self.pending_authorize_url = Some(url.clone());
                                 actions.push(PlatformAction::OpenBrowser(url));
                             }
                             Err(err) => {
@@ -6264,11 +6306,12 @@ mod tests {
         let (_dir, mut app) = test_app();
         app.spotify
             .update_settings(|settings| settings.client_id = "client-abc".into());
-        let _ = app.spotify.try_begin_oauth_url().expect("configured");
+        let url = AuthorizeUrl::new(app.spotify.try_begin_oauth_url().expect("configured"));
         app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(url.clone());
         app.account_status = AccountStatus::AuthInProgress;
 
-        app.handle_input(InputEvent::BrowserOpenFailed);
+        app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
 
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
         // The error renders visibly in Settings feedback (not only a transient notice).
@@ -6293,9 +6336,16 @@ mod tests {
             .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
         assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
 
-        // A late BrowserOpenFailed must not clobber an in-flight DeepLink exchange.
+        // A late failure of the earlier attempt must not cancel the retry,
+        // even though its exchange is not in flight yet.
+        app.handle_input(InputEvent::BrowserOpenFailed(url));
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+
+        // A failure of the current attempt while its exchange runs is also
+        // ignored: the exchange owns the outcome.
         app.login_in_flight = true;
-        app.handle_input(InputEvent::BrowserOpenFailed);
+        let current = app.pending_authorize_url.clone().expect("retry pending");
+        app.handle_input(InputEvent::BrowserOpenFailed(current));
         assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
     }
 
@@ -6402,6 +6452,21 @@ mod tests {
             .iter()
             .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
 
+        // An earlier login error must not mask the instruction: the explicit
+        // empty-ID request supersedes the stale error.
+        app.account_status = AccountStatus::AuthError(
+            "Could not open the browser. Check that one is installed.".to_string(),
+        );
+        let account = find_target(&app, &TapAction::AccountAction);
+        let _ = tap_rect(&mut app, account);
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Enter your Client ID above, then Sign in".to_string(),
+                COLOR_TEXT_DIM
+            ))
+        );
+
         // Configured client id: hint clears and browser opens the PKCE URL.
         for ch in "client-abc".chars() {
             app.handle_input(InputEvent::TextInput(ch));
@@ -6417,8 +6482,8 @@ mod tests {
                 _ => None,
             })
             .expect("login must open the browser");
-        assert!(url.contains("code_challenge="), "{url}");
-        assert!(url.contains("state="), "{url}");
+        assert!(url.as_str().contains("code_challenge="), "{url:?}");
+        assert!(url.as_str().contains("state="), "{url:?}");
         assert!(!app.spotify.is_logged_in());
         assert!(matches!(&app.account_status, AccountStatus::AuthInProgress));
     }

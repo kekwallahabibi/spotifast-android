@@ -126,7 +126,7 @@ pub fn dispatch_browser_action(
     seam: &mut impl jni::BrowserOpenSeam,
 ) -> Option<bool> {
     match action {
-        PlatformAction::OpenBrowser(url) => Some(seam.open_browser(url)),
+        PlatformAction::OpenBrowser(url) => Some(seam.open_browser(url.as_str())),
         _ => None,
     }
 }
@@ -269,7 +269,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 
 #[cfg(target_os = "android")]
 mod platform {
-    use spotifast_ui::app::{InputEvent, Insets, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{AuthorizeUrl, InputEvent, Insets, PlatformAction, SpotifastApp};
     use std::collections::VecDeque;
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
@@ -420,6 +420,10 @@ mod platform {
                     };
                     queue.next_id = queue.next_id.wrapping_add(1);
                     let id = queue.next_id;
+                    // Only the newest authorize URL may launch: starting this
+                    // attempt replaced the older one's PKCE, so a late consent
+                    // page for the old URL could only fail its callback.
+                    queue.urls.clear();
                     queue.urls.push_back((id, url.to_string()));
                     id
                 };
@@ -1019,14 +1023,18 @@ mod platform {
             // cb_on_destroy clears the slot before dropping AppState.
             unsafe {
                 let state = &*state;
-                let urls: Vec<String> = match state.pending_browser_urls.lock() {
-                    Ok(mut queue) => queue.urls.drain(..).map(|(_, url)| url).collect(),
-                    Err(_) => {
+                let mut queue = match state.pending_browser_urls.lock() {
+                    Ok(queue) => queue,
+                    Err(poisoned) => {
+                        // The queue survives a panicking holder; recovering it
+                        // keeps each failed launch tied to its own URL instead
+                        // of a blind cancellation of the current attempt.
                         log_error("open_browser failed: stage=queue_lock_poisoned");
-                        state.send(Command::Input(InputEvent::BrowserOpenFailed));
-                        Vec::new()
+                        poisoned.into_inner()
                     }
                 };
+                let urls: Vec<String> = queue.urls.drain(..).map(|(_, url)| url).collect();
+                drop(queue);
                 let act = state.act;
                 let env = if act.is_null() {
                     std::ptr::null_mut()
@@ -1039,7 +1047,9 @@ mod platform {
                         Err(failure) => {
                             // Log stage + exception class only; never the URL (R-SEC-4).
                             log_error(&format!("open_browser failed: {failure}"));
-                            state.send(Command::Input(InputEvent::BrowserOpenFailed));
+                            state.send(Command::Input(InputEvent::BrowserOpenFailed(
+                                AuthorizeUrl::new(url),
+                            )));
                         }
                     }
                 }
@@ -1191,8 +1201,12 @@ mod platform {
             if let Some(dispatched) = crate::dispatch_browser_action(action, &mut browser) {
                 if !dispatched {
                     // Tell the UI so a pending login is not left waiting for
-                    // a browser request that could not be dispatched.
-                    let _ = app.handle_input(InputEvent::BrowserOpenFailed);
+                    // a browser request that could not be dispatched. The URL
+                    // identifies the attempt, so a late failure of an older
+                    // one cannot cancel a newer login.
+                    if let PlatformAction::OpenBrowser(url) = action {
+                        let _ = app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
+                    }
                 }
                 continue;
             }
@@ -1688,6 +1702,7 @@ mod tests {
         AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL,
         AMOTION_EVENT_ACTION_UP,
     };
+    use spotifast_ui::app::AuthorizeUrl;
 
     #[test]
     fn keycode_to_char_maps_letters_digits_and_punct() {
@@ -1809,7 +1824,9 @@ mod tests {
         );
         assert_eq!(
             dispatch_browser_action(
-                &PlatformAction::OpenBrowser("https://accounts.spotify.com/authorize".to_string()),
+                &PlatformAction::OpenBrowser(AuthorizeUrl::new(
+                    "https://accounts.spotify.com/authorize"
+                )),
                 &mut ok_seam
             ),
             Some(true)
@@ -1825,7 +1842,9 @@ mod tests {
         };
         assert_eq!(
             dispatch_browser_action(
-                &PlatformAction::OpenBrowser("https://accounts.spotify.com/authorize".to_string()),
+                &PlatformAction::OpenBrowser(AuthorizeUrl::new(
+                    "https://accounts.spotify.com/authorize"
+                )),
                 &mut fail_seam
             ),
             Some(false)
