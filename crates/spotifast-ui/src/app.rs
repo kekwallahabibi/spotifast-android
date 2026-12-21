@@ -1089,6 +1089,11 @@ impl SpotifastApp {
                 } else if self.screen == Screen::Search && self.search_focused {
                     self.search_query.pop();
                     self.search_changed();
+                    if self.search_query.is_empty() {
+                        // Results are gone: reset the retained offset, as the
+                        // clear button does, or the field stays under the header.
+                        self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
+                    }
                     self.dirty = true;
                 }
             }
@@ -6047,6 +6052,21 @@ mod tests {
             vec![PlatformAction::HideSoftKeyboard]
         );
         assert!(!app.search_focused);
+    }
+
+    #[test]
+    fn backspacing_search_to_empty_resets_scroll() {
+        let dir = TestDir::new("search-backspace-scroll");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(1080, 2424, 2.625);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        app.handle_input(InputEvent::TextInput('a'));
+        assert_eq!(app.search_query, "a");
+        app.scroll[1].offset = 30.0;
+        app.handle_input(InputEvent::Backspace);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.scroll[1].offset, 0.0);
     }
 
     #[test]
