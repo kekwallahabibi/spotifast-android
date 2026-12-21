@@ -589,6 +589,38 @@ pub unsafe fn jstring_to_string(env: *mut JEnv, string: JString) -> Option<Strin
     unsafe { jstring_to_string_capped(env, string, usize::MAX) }
 }
 
+/// Decodes JNI modified UTF-8 (MUTF-8) into a Rust string.
+///
+/// `GetStringUTFChars` returns MUTF-8, not standard UTF-8: NUL is `C0 80`
+/// and supplementary characters are CESU-8 surrogate pairs. Decoding through
+/// UTF-16 keeps both intact (an unpaired surrogate becomes `U+FFFD`).
+pub fn decode_modified_utf8(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let cont = |k: usize| bytes.get(i + k).is_some_and(|b| b & 0xC0 == 0x80);
+        if b & 0x80 == 0 {
+            units.push(b as u16);
+            i += 1;
+        } else if b & 0xE0 == 0xC0 && cont(1) {
+            units.push((((b & 0x1F) as u16) << 6) | (bytes[i + 1] & 0x3F) as u16);
+            i += 2;
+        } else if b & 0xF0 == 0xE0 && cont(1) && cont(2) {
+            units.push(
+                (((b & 0x0F) as u16) << 12)
+                    | (((bytes[i + 1] & 0x3F) as u16) << 6)
+                    | (bytes[i + 2] & 0x3F) as u16,
+            );
+            i += 3;
+        } else {
+            units.push(0xFFFD);
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
 /// [`jstring_to_string`] copying at most `max_bytes` out of the JNI buffer
 /// (on a modified-UTF-8 sequence boundary), so a huge Java string cannot
 /// allocate an equally huge Rust string.
@@ -623,7 +655,7 @@ pub unsafe fn jstring_to_string_capped(
         while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
             end -= 1;
         }
-        let copied = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        let copied = decode_modified_utf8(&bytes[..end]);
         release(env, string, ptr);
         Some(copied)
     }
@@ -1708,6 +1740,20 @@ mod tests {
             CLIPDATA_ITEM_COERCE_TO_TEXT_SIG,
             "(Landroid/content/Context;)Ljava/lang/CharSequence;"
         );
+    }
+
+    #[test]
+    fn modified_utf8_decoding_keeps_nul_and_non_bmp_chars() {
+        // "a\0b": JNI encodes NUL as C0 80, not a raw zero byte.
+        assert_eq!(decode_modified_utf8(&[0x61, 0xC0, 0x80, 0x62]), "a\0b");
+        // U+1F600 is the CESU-8 surrogate pair D83D DE00.
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]),
+            "\u{1F600}"
+        );
+        // Invalid bytes become the replacement character, never a panic.
+        assert_eq!(decode_modified_utf8(&[0xFF, 0x61]), "\u{FFFD}a");
+        assert_eq!(decode_modified_utf8(&[]), "");
     }
 
     #[test]

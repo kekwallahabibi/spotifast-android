@@ -168,6 +168,10 @@ const IME_CMD_OPEN_BROWSER: u8 = b'B';
 /// insets (delayed retry after an IME animation).
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_INSETS: u8 = b'I';
+/// Byte command for the main-thread self-pipe: read the primary clipboard
+/// (explicit paste gesture only) and deliver it as `PasteText`.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_PASTE: u8 = b'P';
 
 /// Collapses a drained batch of IME pipe bytes to the last request
 /// (`None` when the batch held no command).
@@ -409,7 +413,7 @@ mod platform {
         classify_callback_intent, coalesce_ime_bytes, key_event_to_input, motion_action_to_input,
         nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent, DeepLinkDedup,
         ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS, IME_CMD_OPEN_BROWSER,
-        IME_CMD_SHOW,
+        IME_CMD_PASTE, IME_CMD_SHOW,
     };
 
     /// Self-pipe looper ident ('SWAK').
@@ -421,6 +425,10 @@ mod platform {
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
+    /// Hold time (ms) that turns a still press on a text field into the paste
+    /// gesture (the phone affordance; the IME's own menu is unreadable via
+    /// the NDK, R-AND-9).
+    const LONG_PRESS_PASTE_MS: u64 = 500;
     /// Delays (ms) of the extra inset queries after an IME show/hide request:
     /// the keyboard animation settles well after the immediate query.
     const IME_INSETS_RETRY_DELAYS_MS: [u64; 2] = [120, 400];
@@ -1169,6 +1177,7 @@ mod platform {
         let mut latest: Option<bool> = None;
         let mut drain_browser = false;
         let mut query_insets = false;
+        let mut read_clipboard = false;
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1186,6 +1195,9 @@ mod platform {
             }
             if chunk.contains(&IME_CMD_INSETS) {
                 query_insets = true;
+            }
+            if chunk.contains(&IME_CMD_PASTE) {
+                read_clipboard = true;
             }
         }
         if drain_browser {
@@ -1262,6 +1274,28 @@ mod platform {
                 let state = &*state;
                 if !state.act.is_null() {
                     send_insets_query(state.act, state);
+                }
+            }
+        }
+        if read_clipboard {
+            // Explicit paste gesture: the clipboard is read here, on the main
+            // UI thread, and the bounded text is handed to the event thread as
+            // one atomic insertion. Contents are never logged (R-AND-9).
+            // SAFETY: same contract as the block above.
+            unsafe {
+                let state = &*state;
+                let act = state.act;
+                let env = if act.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    (*act).env
+                };
+                let mut clipboard = MainThreadClipboard {
+                    env,
+                    activity: state.activity_global,
+                };
+                if let Some(input) = resolve_paste(&mut clipboard) {
+                    state.send(Command::Input(input));
                 }
             }
         }
@@ -1411,6 +1445,24 @@ mod platform {
                 PlatformAction::OpenBrowser(_)
                 | PlatformAction::ShowSoftKeyboard
                 | PlatformAction::HideSoftKeyboard => {}
+                PlatformAction::ReadClipboard => {
+                    if ime_write >= 0 {
+                        let byte = [IME_CMD_PASTE];
+                        // SAFETY: ime_write is our O_NONBLOCK pipe write end,
+                        // kept open until cb_on_destroy joins this thread.
+                        let written =
+                            unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
+                        if written != 1 {
+                            log_error("paste request write failed");
+                        }
+                    } else {
+                        // No self-pipe: the main thread cannot be poked. The
+                        // user can still paste with hardware Ctrl+V (read in
+                        // the input callback) and the IME inset recovers on
+                        // the next lifecycle callback (R-AND-6).
+                        log_error("paste request dropped: IME pipe unavailable");
+                    }
+                }
                 PlatformAction::RequestExit => {
                     // SAFETY: act is the framework activity recorded at onCreate.
                     unsafe {
@@ -1718,11 +1770,15 @@ mod platform {
             // Safety net for a system-initiated IME hide that delivers no
             // callback: re-query once per second while the IME was visible.
             let mut ime_watch = ImeInsetWatch::new();
+            // Long-press paste: timing of the current press (the app owns the
+            // pointer state, this loop owns the clock).
+            let mut press_since: Option<Instant> = None;
+            let mut press_pasted = false;
 
             while !destroyed {
                 let now = Instant::now();
                 if ime_write >= 0 && !insets_retry.is_empty() {
-                    insets_retry.retain(|deadline| {
+                    insets_retry.retain_mut(|deadline| {
                         if *deadline > now {
                             return true;
                         }
@@ -1731,7 +1787,11 @@ mod platform {
                         // kept open until cb_on_destroy joins this thread.
                         let written = write(ime_write, byte.as_ptr() as *const c_void, 1);
                         if written != 1 {
+                            // A congested pipe must not silently drop the
+                            // post-animation re-query: retry shortly.
                             log_error("IME inset retry write failed");
+                            *deadline = now + Duration::from_millis(120);
+                            return true;
                         }
                         false
                     });
@@ -1850,6 +1910,21 @@ mod platform {
                             }
                         }
                     }
+                }
+
+                // Long-press paste (R-AND-9): a still press on a text field
+                // held past the threshold asks for the clipboard once.
+                if app.long_press_ready() {
+                    let start = *press_since.get_or_insert(now);
+                    if !press_pasted
+                        && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
+                    {
+                        press_pasted = true;
+                        actions.extend(app.long_press_paste());
+                    }
+                } else {
+                    press_since = None;
+                    press_pasted = false;
                 }
 
                 if !actions.is_empty() {
@@ -2140,6 +2215,12 @@ mod tests {
         );
         // Inset-retry bytes likewise only request a re-query.
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_INSETS]), None);
+        // A paste request never changes the show/hide coalescing.
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_PASTE]), None);
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_PASTE]),
+            Some(true)
+        );
         assert_eq!(
             coalesce_ime_bytes(&[IME_CMD_HIDE, IME_CMD_INSETS]),
             Some(false)

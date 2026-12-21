@@ -249,6 +249,7 @@ pub fn run() -> Result<(), String> {
                 spotifast_ui::app::PlatformAction::OpenBrowser(_) => "OpenBrowser",
                 spotifast_ui::app::PlatformAction::ShowSoftKeyboard => "ShowSoftKeyboard",
                 spotifast_ui::app::PlatformAction::HideSoftKeyboard => "HideSoftKeyboard",
+                spotifast_ui::app::PlatformAction::ReadClipboard => "ReadClipboard",
                 spotifast_ui::app::PlatformAction::RequestExit => "RequestExit",
             })
             .collect();

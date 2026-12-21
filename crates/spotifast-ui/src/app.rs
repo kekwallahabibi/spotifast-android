@@ -243,6 +243,10 @@ pub enum PlatformAction {
     OpenBrowser(AuthorizeUrl),
     ShowSoftKeyboard,
     HideSoftKeyboard,
+    /// Read the primary clipboard on the platform's UI thread and deliver it
+    /// back as [`InputEvent::PasteText`]. Emitted only for an explicit user
+    /// gesture (long-press on a text field, Ctrl+V / `KEYCODE_PASTE`).
+    ReadClipboard,
     RequestExit,
 }
 
@@ -303,6 +307,9 @@ struct ScrollState {
     velocity: f32,
 }
 
+/// Pointer travel (logical px) still counted as a tap, not a scroll/drag.
+const TAP_SLOP: f32 = 8.0;
+
 #[derive(Clone, Copy, Default)]
 struct PointerState {
     down: bool,
@@ -310,6 +317,9 @@ struct PointerState {
     last_y: f32,
     last_time_ms: u64,
     travel: f32,
+    /// A long-press paste already ran for this press: the release must not
+    /// also run the tap action (it would re-focus and re-open the IME).
+    paste_fired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1115,6 +1125,7 @@ impl SpotifastApp {
                     last_y: y,
                     last_time_ms: time_ms,
                     travel: 0.0,
+                    paste_fired: false,
                 };
                 self.scroll_mut().velocity = 0.0;
                 self.dirty = true;
@@ -1142,16 +1153,19 @@ impl SpotifastApp {
             }
             InputEvent::PointerUp { x, y, .. } => {
                 let (x, y) = self.to_logical(x, y);
-                if self.pointer.down && self.pointer.travel < 8.0 {
+                if self.pointer.down && self.pointer.travel < TAP_SLOP && !self.pointer.paste_fired
+                {
                     actions = self.tap_at(x, y);
                 }
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
+                self.pointer.paste_fired = false;
                 self.dirty = true;
             }
             InputEvent::PointerCancel => {
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
+                self.pointer.paste_fired = false;
                 self.dirty = true;
             }
             InputEvent::Scroll { delta_y } => {
@@ -1337,6 +1351,49 @@ impl SpotifastApp {
         {
             self.set_ime_inset(0.0);
         }
+        actions
+    }
+
+    /// True while a press is still a candidate for the long-press paste
+    /// gesture: the pointer is down and has not travelled past [`TAP_SLOP`].
+    ///
+    /// The platform host owns the timing (it knows the elapsed wall time) and
+    /// calls [`Self::long_press_paste`] once the hold threshold is reached.
+    pub fn long_press_ready(&self) -> bool {
+        self.pointer.down && self.pointer.travel < TAP_SLOP
+    }
+
+    /// Runs the long-press paste gesture on the text field under the pointer:
+    /// focuses it (reusing the tap action, so the IME opens) and asks the
+    /// platform for the clipboard. Returns no action when the press is not on
+    /// a text field, or when the gesture is no longer a still press.
+    ///
+    /// This is the phone affordance: an IME's own paste menu commits text
+    /// through `commitText`, whose characters the NDK does not expose
+    /// (R-AND-9), so the app provides the gesture itself.
+    pub fn long_press_paste(&mut self) -> Vec<PlatformAction> {
+        if !self.long_press_ready() {
+            return Vec::new();
+        }
+        let (x, y) = (self.pointer.last_x, self.pointer.last_y);
+        let on_text_field = self
+            .tap_targets
+            .iter()
+            .rev()
+            .find(|target| target.rect.contains(x, y))
+            .is_some_and(|target| {
+                matches!(
+                    target.action,
+                    TapAction::FocusClientId | TapAction::FocusSearch
+                )
+            });
+        if !on_text_field {
+            return Vec::new();
+        }
+        self.pointer.paste_fired = true;
+        let mut actions = self.tap_at(x, y);
+        actions.push(PlatformAction::ReadClipboard);
+        self.dirty = true;
         actions
     }
 
@@ -3154,31 +3211,30 @@ impl SpotifastApp {
 
     /// The one notice drawn above the tab bar, visible on every screen.
     ///
-    /// Account state comes first: a login error or an in-flight browser
-    /// round-trip is the user's most important unresolved feedback, and it
-    /// must not be hidden on a screen other than Settings. Settings itself
-    /// already renders the same text in its feedback row, so the floating
-    /// strip is suppressed there; transient live feedback fills it instead.
+    /// The newest feedback wins: a live action result supersedes the
+    /// persistent account notice until it clears, otherwise an old login
+    /// error would hide every later message forever (R-UI-7). Without live
+    /// feedback, an account error or an in-flight browser round-trip is shown
+    /// on every screen, because it is the user's most important unresolved
+    /// feedback and must not be hidden outside Settings. Settings itself
+    /// already renders both in its feedback row, so the floating strip is
+    /// suppressed there.
     fn notice(&self) -> Option<(String, u32, bool)> {
-        let account = match &self.account_status {
-            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
+        if let Some(status) = self.live_status.clone() {
+            return Some((status, COLOR_TEXT_DIM, false));
+        }
+        if self.screen == Screen::Settings {
+            return None;
+        }
+        match &self.account_status {
+            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR, true)),
             AccountStatus::AuthInProgress => Some((
                 "Waiting for browser callback...".to_string(),
                 COLOR_TEXT_DIM,
+                true,
             )),
             AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => None,
-        };
-        let live = || {
-            self.live_status
-                .clone()
-                .map(|status| (status, COLOR_TEXT_DIM, false))
-        };
-        if self.screen == Screen::Settings {
-            return live();
         }
-        account
-            .map(|(text, color)| (text, color, true))
-            .or_else(live)
     }
 
     /// Fixed one-line feedback for live actions, above the tab bar.
@@ -6301,6 +6357,51 @@ mod tests {
     }
 
     #[test]
+    fn long_press_on_a_text_field_requests_the_clipboard_once() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let (x, y) = row.center();
+
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        assert!(app.long_press_ready());
+        let actions = app.long_press_paste();
+        assert!(actions.contains(&PlatformAction::ReadClipboard));
+        assert!(app.client_id_focused);
+        // The release is consumed: no second tap action on top of the paste.
+        assert!(app
+            .handle_input(InputEvent::PointerUp { x, y, time_ms: 600 })
+            .is_empty());
+        // The resolved clipboard text lands in the focused field atomically.
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("pasted-id")));
+        assert_eq!(app.spotify.client_id(), "pasted-id");
+
+        // A drag is not a long press and must not paste.
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        app.handle_input(InputEvent::PointerMove {
+            x: x + 40.0,
+            y,
+            time_ms: 20,
+        });
+        assert!(!app.long_press_ready());
+        assert!(app.long_press_paste().is_empty());
+        app.handle_input(InputEvent::PointerCancel);
+
+        // A still press on a non-text area never asks for the clipboard.
+        let tab = find_target(&app, &TapAction::Tab(Screen::Home));
+        let (tx, ty) = tab.center();
+        app.handle_input(InputEvent::PointerDown {
+            x: tx,
+            y: ty,
+            time_ms: 0,
+        });
+        assert!(app.long_press_paste().is_empty());
+        app.handle_input(InputEvent::PointerCancel);
+    }
+
+    #[test]
     fn rejected_callback_reports_a_visible_error_only_without_a_session() {
         let (_dir, mut app) = test_app();
         app.handle_input(InputEvent::LoginCallbackRejected);
@@ -6329,15 +6430,13 @@ mod tests {
         app.resize(540, 960, 1.0);
         app.account_status = AccountStatus::AuthError("Login failed. Try again.".to_string());
         for screen in [Screen::Home, Screen::Search, Screen::Library] {
-            app.set_screen(screen);
+            app.set_screen(screen.clone());
             let _ = app.tick_and_build_frame(0.016);
-            // The account error wins over transient live feedback...
-            app.live_status = Some("Playlist created".to_string());
+            // The account error is drawn when nothing newer exists...
             assert_eq!(
                 app.notice(),
                 Some(("Login failed. Try again.".to_string(), COLOR_ERROR, true))
             );
-            // ...and is actually drawn as the notice strip on this screen.
             let notice = app
                 .draw_list
                 .cmds
@@ -6350,6 +6449,15 @@ mod tests {
                 app.screen(),
                 Screen::Settings,
                 "notice tap retries in Settings"
+            );
+            // ...and newer live feedback wins until it clears (R-UI-7), so a
+            // later action error is never hidden by the old login error.
+            app.set_screen(screen);
+            let _ = app.tick_and_build_frame(0.016);
+            app.live_status = Some("Playlist created".to_string());
+            assert_eq!(
+                app.notice(),
+                Some(("Playlist created".to_string(), COLOR_TEXT_DIM, false))
             );
             app.live_status = None;
             let _ = app.tick_and_build_frame(0.016);
