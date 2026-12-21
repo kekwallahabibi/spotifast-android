@@ -8,6 +8,27 @@ A **100% pure Rust, zero-external-crate, zero-Java/Kotlin/Gradle** Spotify clien
 - **Zero Java / Kotlin / Gradle / `classes.dex`** — runs directly on `android.app.NativeActivity` (`android:hasCode="false"`), packaged with `aapt2` + a self-written Rust ZIP injector + `zipalign -P 16 4` + `apksigner`.
 - **Signed dual-ABI APK** (`arm64-v8a` + `x86_64`); size, cold start and UI frame times pending re-measurement after sample-content removal.
 
+## Spotify app setup (once, ~2 minutes)
+
+Spotify has no generic third-party login, so Spotifast signs in through **your own** Spotify developer app. You need a Spotify account with **Premium** on the account that registers the app.
+
+1. Open <https://developer.spotify.com/dashboard> while signed in and choose **Create app**.
+2. **App name:** anything the dashboard accepts. It must **not** start with `Spot` and must **not** contain `Spotify` (the validator rejects those). The name is arbitrary and private — it only appears on Spotify's consent screen. Use a neutral placeholder such as `Wavefast`, or any compliant name; you can rename it later in the dashboard. The product, repo and package stay named **Spotifast**; only this developer-app registration needs a different name.
+3. **Description:** anything.
+4. **Redirect URIs:** add exactly `spotifast://callback` — byte-for-byte, no trailing slash.
+5. Tick **Web API**, accept the terms, and **Save**.
+6. On the app page copy the **Client ID**. In Spotifast open **Settings**, paste or type it into the **Client ID** field, then **Sign in with Spotify** and approve once in the browser.
+
+Tokens are stored on-device only and refresh automatically; you only re-consent if a refresh token expires (Spotify refresh tokens last roughly 6 months).
+
+**Personal tier reality:** a Personal-tier app is usable only by the registering owner plus up to 5 allowlisted users (dashboard **User Management**). Premium is required to control playback (Connect). There is no public distribution on Personal tier.
+
+Troubleshooting:
+
+- `invalid redirect URI` → the registered URI differs from `spotifast://callback` by a character (case, trailing slash, whitespace).
+- Consent succeeds but the app does not log in → confirm the redirect URI is registered exactly as above and update to the latest build.
+- "Account not allowed"-style errors → sign in with the registering account or one of its allowlisted users.
+
 ## Architecture (9 Workspace Crates)
 
 | Crate | Purpose | `unsafe` |
