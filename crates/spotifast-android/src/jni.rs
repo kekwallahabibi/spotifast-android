@@ -647,8 +647,9 @@ pub unsafe fn open_browser(env: *mut JEnv, activity: JObject, url: &str) -> bool
     }
 }
 
-/// Shows the soft keyboard via `ANativeActivity_showSoftInput` using
-/// `SHOW_SOFT_INPUT_IMPLICIT` (`SHOW_FORCED` is deprecated on API 33+).
+/// Shows the soft keyboard via `ANativeActivity_showSoftInput` with flag `0`
+/// (an explicit user request; `SHOW_IMPLICIT` lets the fullscreen IME policy
+/// reject it in landscape and `SHOW_FORCED` is deprecated on API 33+).
 /// Returns false for a null activity.
 ///
 /// # Safety
@@ -660,7 +661,7 @@ pub unsafe fn show_soft_keyboard(activity: *mut ANativeActivity) -> bool {
         if activity.is_null() {
             return false;
         }
-        ANativeActivity_showSoftInput(activity, SHOW_SOFT_INPUT_IMPLICIT);
+        ANativeActivity_showSoftInput(activity, 0);
         true
     }
     #[cfg(not(target_os = "android"))]
@@ -670,8 +671,9 @@ pub unsafe fn show_soft_keyboard(activity: *mut ANativeActivity) -> bool {
     }
 }
 
-/// Hides the soft keyboard via `ANativeActivity_hideSoftInput` (primary,
-/// thread-safe). Returns false for a null activity.
+/// Hides the soft keyboard via `ANativeActivity_hideSoftInput` with flag `0`
+/// (primary, thread-safe): `HIDE_IMPLICIT_ONLY` would refuse to hide input the
+/// user explicitly requested. Returns false for a null activity.
 ///
 /// # Safety
 /// `activity` must be a valid `ANativeActivity*` (or null).
@@ -682,7 +684,7 @@ pub unsafe fn hide_soft_keyboard(activity: *mut ANativeActivity) -> bool {
         if activity.is_null() {
             return false;
         }
-        ANativeActivity_hideSoftInput(activity, HIDE_SOFT_INPUT_IMPLICIT_ONLY);
+        ANativeActivity_hideSoftInput(activity, 0);
         true
     }
     #[cfg(not(target_os = "android"))]
@@ -845,12 +847,7 @@ pub unsafe fn set_soft_keyboard_visible_jni(
                     env,
                     imm,
                     get_method_id(env, imm_class, "showSoftInput", SHOW_SOFT_INPUT_VIEW_SIG),
-                    &[
-                        JValue { l: decor_view },
-                        JValue {
-                            i: SHOW_SOFT_INPUT_IMPLICIT as i32,
-                        },
-                    ],
+                    &[JValue { l: decor_view }, JValue { i: 0 }],
                 )
             } else {
                 let token = call_object_method_a(

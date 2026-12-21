@@ -2691,6 +2691,9 @@ impl SpotifastApp {
                 self.live_search = None;
                 self.search_requested.clear();
                 self.search_due = None;
+                // Results are gone: a retained offset would leave the field
+                // behind the header with nothing left to scroll.
+                self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
             }
             TapAction::OpenAlbum(album_id) => self.set_screen(Screen::AlbumDetail(album_id)),
             TapAction::OpenArtist(artist_id) => self.set_screen(Screen::ArtistDetail(artist_id)),
@@ -3353,7 +3356,8 @@ impl SpotifastApp {
         let title_cap_h = font::cap_height(EMPTY_TITLE_SCALE);
         let title_desc = font::descent(EMPTY_TITLE_SCALE);
         let sub_cap_h = font::cap_height(EMPTY_SUBTITLE_SCALE);
-        let stack_h = title_cap_h + title_desc + EMPTY_TITLE_TO_SUBTITLE_GAP + sub_cap_h;
+        let sub_desc = font::descent(EMPTY_SUBTITLE_SCALE);
+        let stack_h = title_cap_h + title_desc + EMPTY_TITLE_TO_SUBTITLE_GAP + sub_cap_h + sub_desc;
         let title_cap_top = content.y + content.h * EMPTY_OPTICAL_CENTER_RATIO - stack_h * 0.5;
         let title_y = title_cap_top - font::cap_top_offset(EMPTY_TITLE_SCALE);
         self.text_center_bold(cx, title_y, title, EMPTY_TITLE_SCALE, COLOR_TEXT);
@@ -3654,10 +3658,23 @@ impl SpotifastApp {
     /// Search field of the live search screen.
     fn draw_search_field(&mut self, x: f32, y: f32, width: f32) {
         let field = Rect::new(x, y, width, SEARCH_FIELD_H);
+        // A scrolled field can sit behind the header: only the visible part is
+        // tappable, so clip both targets to the content area.
+        let content = self.content_rect();
+        let visible = |rect: Rect| {
+            let x0 = rect.x.max(content.x);
+            let y0 = rect.y.max(content.y);
+            let x1 = rect.right().min(content.right());
+            let y1 = rect.bottom().min(content.bottom());
+            Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+        };
         self.rect(field, COLOR_CARD, 12.0);
         // Field tap first: the clear button (pushed later) must win the
         // reverse hit-test inside the field.
-        self.tap(field, TapAction::FocusSearch);
+        let field_tap = visible(field);
+        if field_tap.w > 0.0 && field_tap.h > 0.0 {
+            self.tap(field_tap, TapAction::FocusSearch);
+        }
         self.icon(
             DrawKind::IconSearch,
             Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
@@ -3697,10 +3714,12 @@ impl SpotifastApp {
             let clear = Rect::new(field.right() - 36.0, field.y + 12.0, 24.0, 24.0);
             self.circle_center(clear.center().0, clear.center().1, 22.0, 0x33FF_FFFF);
             self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
-            self.tap(clear, TapAction::ClearSearch);
+            let clear_tap = visible(clear);
+            if clear_tap.w > 0.0 && clear_tap.h > 0.0 {
+                self.tap(clear_tap, TapAction::ClearSearch);
+            }
         }
     }
-
     fn draw_live_search(&mut self) {
         let content = self.content_rect();
         let offset = self.scroll[1].offset;
@@ -6053,6 +6072,22 @@ mod tests {
         // The clear button sits inside the field and must win the hit test.
         let clear = find_target(&app, &TapAction::ClearSearch);
         assert!(field.contains(clear.x + 1.0, clear.y + 1.0));
+
+        // A scrolled field must not leave hidden tap targets: with a large
+        // offset the clear button sits entirely under the header and is inert.
+        app.scroll[1].offset = 100.0;
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(
+            !app.tap_targets
+                .iter()
+                .any(|t| t.action == TapAction::ClearSearch),
+            "clipped clear button must not stay tappable"
+        );
+
+        // Clearing results also resets the retained scroll offset.
+        app.scroll[1].offset = 20.0;
+        let _ = app.tick_and_build_frame(0.016);
+        let clear = find_target(&app, &TapAction::ClearSearch);
         let actions = tap_rect(
             &mut app,
             Rect::new(clear.x * dpi, clear.y * dpi, clear.w * dpi, clear.h * dpi),
@@ -6060,6 +6095,7 @@ mod tests {
         assert!(actions.is_empty());
         assert!(app.search_query.is_empty());
         assert!(app.search_focused, "clearing keeps the field focused");
+        assert_eq!(app.scroll[1].offset, 0.0);
     }
 
     #[test]
