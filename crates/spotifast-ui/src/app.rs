@@ -3038,14 +3038,18 @@ impl SpotifastApp {
             PAD
         };
         let title_max_w = (width - insets.right - right_reserved - title_x).max(0.0);
-        self.text_max_bold(
-            title_x,
-            title_y,
-            &title,
-            HEADER_TITLE_SCALE,
-            COLOR_TEXT,
-            title_max_w,
-        );
+        // `max_width <= 0` means "unlimited" to the text helper, which would
+        // overlap the gear/back controls: skip the title when no width remains.
+        if title_max_w > 0.0 {
+            self.text_max_bold(
+                title_x,
+                title_y,
+                &title,
+                HEADER_TITLE_SCALE,
+                COLOR_TEXT,
+                title_max_w,
+            );
+        }
         if matches!(&self.screen, Screen::Home) {
             let gear_pad = (HEADER_GEAR_SIZE - HEADER_GEAR_ICON_SIZE) * 0.5;
             let tap_rect = Rect::new(
@@ -5622,6 +5626,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn header_title_is_skipped_when_no_width_remains() {
+        let (_dir, mut app) = test_app();
+        // Insets/controls leave no room for the title at this width.
+        app.resize(60, 800, 1.0);
+        let cmds = app.tick_and_build_frame(0.016).0.cmds.clone();
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| cmd.kind == DrawKind::GlyphRect.as_u32() && cmd.y + cmd.h <= HEADER_H),
+            "header title glyph drawn without horizontal room"
+        );
     }
 
     #[test]
