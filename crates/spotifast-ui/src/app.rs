@@ -1191,7 +1191,13 @@ impl SpotifastApp {
                 // an older attempt can arrive after a retry started. A resume
                 // may already have shown a generic error; the identified
                 // failure replaces it with the browser-specific one.
-                if self.pending_authorize_url.as_ref() == Some(&url) && !self.login_in_flight {
+                if self.pending_authorize_url.as_ref() == Some(&url)
+                    && !self.login_in_flight
+                    && matches!(
+                        self.account_status,
+                        AccountStatus::AuthInProgress | AccountStatus::AuthError(_)
+                    )
+                {
                     self.retire_browser_attempt();
                     self.client_id_hint = false;
                     self.account_status = AccountStatus::AuthError(
@@ -1406,6 +1412,10 @@ impl SpotifastApp {
                     self.remote_mut().poll_blocked = false;
                 }
                 if self.spotify.is_logged_in() {
+                    // A session exists: any outstanding browser attempt is
+                    // moot, and its late failure must not overwrite it.
+                    self.pending_login_state = None;
+                    self.pending_authorize_url = None;
                     self.account_status =
                         AccountStatus::LoggedIn(self.spotify.profile().unwrap_or_default());
                 } else if matches!(self.account_status, AccountStatus::AuthInProgress)
@@ -6294,6 +6304,17 @@ mod tests {
         app.session_warning = Some("stale".to_string());
         app.on_resume();
         assert!(app.session_warning.is_none());
+
+        // A session adopted on resume makes an outstanding browser attempt
+        // moot: a late launch failure must not overwrite the valid account.
+        let url = AuthorizeUrl::new("https://accounts.spotify.com/authorize?state=old");
+        app.pending_authorize_url = Some(url.clone());
+        app.pending_login_state = Some("old".to_string());
+        app.handle_input(InputEvent::BrowserOpenFailed(url.clone()));
+        assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
+        app.pending_authorize_url = Some(url);
+        app.on_resume();
+        assert!(app.pending_authorize_url.is_none());
 
         // A resume with no persisted session changes nothing.
         let empty = TestDir::new("resume-empty");
