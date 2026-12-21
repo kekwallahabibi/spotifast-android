@@ -1,12 +1,15 @@
-//! Embedded Figtree (Regular & Bold) baked from TrueType outlines into one
-//! anti-aliased glyph atlas at startup (zero disk I/O, zero external crates).
+//! Embedded Figtree (Regular & Bold) baked from TrueType outlines into
+//! per-DPI anti-aliased glyph atlases on demand (zero disk I/O, zero external
+//! crates).
 //!
-//! Both faces are rasterized by [`crate::ttf`] at a high em resolution and
-//! packed into a single RGBA atlas texture ([`ATLAS_TEXTURE_ID`], id 1) with
-//! at least 2 px padding between cells so bilinear filtering never bleeds
-//! neighbours. Glyph quads are emitted as
-//! [`DrawKind::GlyphRect`](crate::draw_list::DrawKind::GlyphRect) commands and
-//! tinted with the command color by both renderers.
+//! Each density bucket ([`AtlasBucket`]) rasterizes both faces at an em height
+//! large enough that UI text up through titles is minified rather than
+//! upscaled at that density, packing glyphs into one RGBA texture
+//! ([`ATLAS_TEXTURE_ID`], id 1) with at least 2 px padding between cells so
+//! bilinear filtering never bleeds neighbours. Only the bucket matching the
+//! active display density is built, and each bucket is cached once in a
+//! `OnceLock`. Glyph metrics stay in logical UI pixels (scale 1.0) across all
+//! buckets, so layout never shifts when density changes.
 
 use std::sync::OnceLock;
 
@@ -19,14 +22,68 @@ use crate::ttf::{self, TrueTypeFont};
 pub const ATLAS_TEXTURE_ID: u32 = 1;
 /// Line height at scale 1.0.
 pub const LINE_HEIGHT: f32 = 16.0;
+/// Figtree `OS/2.sCapHeight` (700/1000 em) mapped into `LINE_HEIGHT` (1200 units):
+/// `700 / 1200 * 16.0`. Shared by header/empty-state vertical alignment.
+const CAP_HEIGHT_UI: f32 = 9.333_333;
+/// Blank space from the line box top to cap-top for Figtree (`(950 - 700) / 1200 * 16.0`).
+const CAP_TOP_OFFSET_UI: f32 = 3.333_333;
+/// Distance from baseline to descender bottom for Figtree (`250 / 1200 * 16.0`).
+const DESCENT_UI: f32 = 3.333_333;
 
-/// Width and height of the square glyph atlas, in texels.
-const ATLAS_SIZE: u32 = 1024;
-/// Em height the outlines are rasterized at before being filtered down to UI
-/// sizes; larger than any UI text so glyphs are always minified, never blurry.
-const EM_PX: f32 = 32.0;
+/// Maximum atlas height allowed for any bucket (GLES 2.0/3.0 safe minimum).
+const MAX_ATLAS_HEIGHT: u32 = 2048;
 /// Transparent gutter between packed glyphs, in texels.
 const PADDING: u32 = 2;
+
+/// Discrete density buckets for glyph atlas rasterization.
+///
+/// Picking a bucket instead of a continuous key prevents per-frame or
+/// jitter-triggered regeneration while keeping text sharp at phone densities
+/// (e.g. Pixel 9a ~2.625x) without allocating huge textures on low-DPI hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtlasBucket {
+    /// `dpi <= 1.5` (headless 1.35x, mdpi/hdpi): 36 px em in a 1024-wide atlas.
+    Standard,
+    /// `1.5 < dpi <= 2.25` (xhdpi / 2x): 56 px em in a 1024-wide atlas.
+    High,
+    /// `dpi > 2.25` (xxhdpi / Pixel 9a 2.625x / xxxhdpi): 80 px em in a 2048-wide atlas.
+    XHigh,
+}
+
+impl AtlasBucket {
+    /// Chooses the atlas bucket for a display density scale factor.
+    pub fn for_dpi(dpi: f32) -> Self {
+        let dpi = if dpi.is_finite() { dpi } else { 1.0 };
+        if dpi <= 1.5 {
+            Self::Standard
+        } else if dpi <= 2.25 {
+            Self::High
+        } else {
+            Self::XHigh
+        }
+    }
+
+    /// Rasterized em height in texels for this bucket.
+    ///
+    /// Sized so title text (`scale = 1.9`, `em_ui = 13.33 dp`) stays at or
+    /// below 1:1 texel-to-pixel ratio for the bucket's target density.
+    pub const fn em_px(self) -> f32 {
+        match self {
+            Self::Standard => 36.0,
+            Self::High => 56.0,
+            Self::XHigh => 80.0,
+        }
+    }
+
+    /// Atlas texture width in texels for this bucket.
+    const fn atlas_width(self) -> u32 {
+        match self {
+            Self::Standard => 1024,
+            Self::High => 1024,
+            Self::XHigh => 2048,
+        }
+    }
+}
 
 const REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Figtree-Regular.ttf");
 const BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Figtree-Bold.ttf");
@@ -101,7 +158,9 @@ fn charset() -> Vec<char> {
     chars
 }
 
-fn build_atlas() -> Atlas {
+fn build_atlas(bucket: AtlasBucket) -> Atlas {
+    let em_px = bucket.em_px();
+    let atlas_width = bucket.atlas_width();
     let regular_font = TrueTypeFont::parse(REGULAR_TTF).expect("embedded Figtree Regular parses");
     let bold_font = TrueTypeFont::parse(BOLD_TTF).expect("embedded Figtree Bold parses");
     let charset = charset();
@@ -119,7 +178,7 @@ fn build_atlas() -> Atlas {
         };
         let ui_scale = em_ui / upem;
         // Baked pixels -> UI pixels.
-        let ratio = em_ui / EM_PX;
+        let ratio = em_ui / em_px;
         let ascent = f32::from(font.ascent()) * ui_scale;
 
         for &ch in &charset {
@@ -132,7 +191,7 @@ fn build_atlas() -> Atlas {
                 advance,
                 ..Glyph::default()
             };
-            if let Some(raster) = font.rasterize(gid, EM_PX) {
+            if let Some(raster) = font.rasterize(gid, em_px) {
                 glyph.x_off = raster.left as f32 * ratio;
                 glyph.y_off = ascent - raster.top as f32 * ratio;
                 glyph.w = raster.width as f32 * ratio;
@@ -152,48 +211,62 @@ fn build_atlas() -> Atlas {
     }
 
     // Shelf-pack tallest first; RGB stays 255 everywhere so only alpha matters.
+    // Assign positions first so we can allocate only the height actually used
+    // (trimmed to a 16 px boundary) instead of wasting GPU/RAM on empty rows.
     pending.sort_by(|a, b| {
         b.raster
             .height
             .cmp(&a.raster.height)
             .then(b.raster.width.cmp(&a.raster.width))
     });
-    let mut image = RgbaImage::new(ATLAS_SIZE, ATLAS_SIZE);
-    for pixel in image.pixels.as_chunks_mut::<4>().0 {
-        pixel[0] = 255;
-        pixel[1] = 255;
-        pixel[2] = 255;
-    }
+    let mut positions: Vec<(u32, u32)> = Vec::with_capacity(pending.len());
     let (mut pen_x, mut pen_y, mut row_height) = (0u32, 0u32, 0u32);
     for item in &pending {
         let (gw, gh) = (item.raster.width, item.raster.height);
-        if pen_x + gw > ATLAS_SIZE {
+        if pen_x + gw > atlas_width {
             pen_x = 0;
             pen_y += row_height + PADDING;
             row_height = 0;
         }
         assert!(
-            pen_y + gh <= ATLAS_SIZE,
-            "Figtree glyph atlas exceeds {ATLAS_SIZE}x{ATLAS_SIZE}"
+            pen_y + gh <= MAX_ATLAS_HEIGHT,
+            "Figtree glyph atlas ({bucket:?}) exceeds {atlas_width}x{MAX_ATLAS_HEIGHT}"
         );
+        positions.push((pen_x, pen_y));
+        pen_x += gw + PADDING;
+        row_height = row_height.max(gh);
+    }
+    let used_height = (pen_y + row_height + PADDING).max(16);
+    let atlas_height = used_height.div_ceil(16) * 16;
+    assert!(
+        atlas_height <= MAX_ATLAS_HEIGHT,
+        "Figtree glyph atlas ({bucket:?}) height {atlas_height} exceeds {MAX_ATLAS_HEIGHT}"
+    );
+
+    let mut image = RgbaImage::new(atlas_width, atlas_height);
+    for pixel in image.pixels.as_chunks_mut::<4>().0 {
+        pixel[0] = 255;
+        pixel[1] = 255;
+        pixel[2] = 255;
+    }
+    for (item, &(dst_x, dst_y)) in pending.iter().zip(positions.iter()) {
+        let (gw, gh) = (item.raster.width, item.raster.height);
         for row in 0..gh {
             for col in 0..gw {
                 let coverage = item.raster.coverage[(row * gw + col) as usize];
                 if coverage == 0 {
                     continue;
                 }
-                let index = (((pen_y + row) * ATLAS_SIZE + pen_x + col) * 4) as usize;
+                let index = (((dst_y + row) * atlas_width + dst_x + col) * 4) as usize;
                 image.pixels[index + 3] = coverage;
             }
         }
         faces[item.face].glyphs[item.slot].1.uv = (
-            pen_x as f32 / ATLAS_SIZE as f32,
-            pen_y as f32 / ATLAS_SIZE as f32,
-            gw as f32 / ATLAS_SIZE as f32,
-            gh as f32 / ATLAS_SIZE as f32,
+            dst_x as f32 / atlas_width as f32,
+            dst_y as f32 / atlas_height as f32,
+            gw as f32 / atlas_width as f32,
+            gh as f32 / atlas_height as f32,
         );
-        pen_x += gw + PADDING;
-        row_height = row_height.max(gh);
     }
 
     let [regular, bold] = faces;
@@ -204,14 +277,30 @@ fn build_atlas() -> Atlas {
     }
 }
 
-fn atlas() -> &'static Atlas {
-    static ATLAS: OnceLock<Atlas> = OnceLock::new();
-    ATLAS.get_or_init(build_atlas)
+fn atlas_for_bucket(bucket: AtlasBucket) -> &'static Atlas {
+    static STANDARD: OnceLock<Atlas> = OnceLock::new();
+    static HIGH: OnceLock<Atlas> = OnceLock::new();
+    static XHIGH: OnceLock<Atlas> = OnceLock::new();
+    match bucket {
+        AtlasBucket::Standard => STANDARD.get_or_init(|| build_atlas(AtlasBucket::Standard)),
+        AtlasBucket::High => HIGH.get_or_init(|| build_atlas(AtlasBucket::High)),
+        AtlasBucket::XHigh => XHIGH.get_or_init(|| build_atlas(AtlasBucket::XHigh)),
+    }
 }
 
-/// Returns the shared glyph atlas (built once at startup).
+fn atlas() -> &'static Atlas {
+    atlas_for_bucket(AtlasBucket::Standard)
+}
+
+/// Returns the standard-density glyph atlas (used by tests and low-DPI hosts).
 pub fn atlas_image() -> &'static RgbaImage {
     &atlas().image
+}
+
+/// Returns the glyph atlas rasterized for `dpi`'s density bucket (cached once
+/// per bucket).
+pub fn atlas_image_for_dpi(dpi: f32) -> &'static RgbaImage {
+    &atlas_for_bucket(AtlasBucket::for_dpi(dpi)).image
 }
 
 fn measure_text_impl(text: &str, scale: f32, bold: bool) -> f32 {
@@ -248,6 +337,21 @@ pub fn line_height(scale: f32) -> f32 {
     LINE_HEIGHT * scale
 }
 
+/// Height of capital letters (`OS/2.sCapHeight`) at `scale`.
+pub fn cap_height(scale: f32) -> f32 {
+    CAP_HEIGHT_UI * scale
+}
+
+/// Blank vertical space from line-box top down to cap-top at `scale`.
+pub fn cap_top_offset(scale: f32) -> f32 {
+    CAP_TOP_OFFSET_UI * scale
+}
+
+/// Distance from baseline down to descender bottom at `scale`.
+pub fn descent(scale: f32) -> f32 {
+    DESCENT_UI * scale
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_text_impl(
     dl: &mut DrawList,
@@ -258,11 +362,12 @@ fn push_text_impl(
     color: u32,
     max_width: f32,
     bold: bool,
+    dpi: f32,
 ) {
     if scale <= 0.0 {
         return;
     }
-    let face = atlas().face(bold);
+    let face = atlas_for_bucket(AtlasBucket::for_dpi(dpi)).face(bold);
     let limit = if max_width > 0.0 {
         x + max_width
     } else {
@@ -305,11 +410,8 @@ fn push_text_impl(
     }
 }
 
-/// Appends regular-weight text glyphs to `dl` starting at `(x, y)` (top-left
-/// of the line).
-///
-/// `max_width` clips the run horizontally (`<= 0.0` means unlimited). The
-/// current (last pushed) clip of `dl` is applied to every glyph.
+/// Appends regular-weight text glyphs using the standard-density atlas.
+#[cfg(test)]
 pub fn push_text(
     dl: &mut DrawList,
     x: f32,
@@ -319,11 +421,15 @@ pub fn push_text(
     color: u32,
     max_width: f32,
 ) {
-    push_text_impl(dl, x, y, text, scale, color, max_width, false);
+    push_text_impl(dl, x, y, text, scale, color, max_width, false, 1.0);
 }
 
-/// Like [`push_text`], but using the bold face.
-pub fn push_text_bold(
+/// Appends regular-weight text glyphs using the atlas bucket matching `dpi`.
+///
+/// The caller must upload [`atlas_image_for_dpi`] for the same `dpi` so the
+/// emitted UV coordinates match the bound texture.
+#[allow(clippy::too_many_arguments)]
+pub fn push_text_with_dpi(
     dl: &mut DrawList,
     x: f32,
     y: f32,
@@ -331,8 +437,24 @@ pub fn push_text_bold(
     scale: f32,
     color: u32,
     max_width: f32,
+    dpi: f32,
 ) {
-    push_text_impl(dl, x, y, text, scale, color, max_width, true);
+    push_text_impl(dl, x, y, text, scale, color, max_width, false, dpi);
+}
+
+/// Like [`push_text_with_dpi`], but using the bold face.
+#[allow(clippy::too_many_arguments)]
+pub fn push_text_bold_with_dpi(
+    dl: &mut DrawList,
+    x: f32,
+    y: f32,
+    text: &str,
+    scale: f32,
+    color: u32,
+    max_width: f32,
+    dpi: f32,
+) {
+    push_text_impl(dl, x, y, text, scale, color, max_width, true, dpi);
 }
 
 #[cfg(test)]
@@ -340,18 +462,24 @@ mod tests {
     use super::*;
     use crate::draw_list::{ClipRect, DrawKind};
 
-    /// Atlas texel rectangle covered by one glyph.
-    fn uv_rect(ch: char, bold: bool) -> (u32, u32, u32, u32) {
-        let glyph = atlas()
+    /// Atlas texel rectangle covered by one glyph in `bucket`.
+    fn uv_rect_in(bucket: AtlasBucket, ch: char, bold: bool) -> (u32, u32, u32, u32) {
+        let a = atlas_for_bucket(bucket);
+        let glyph = a
             .face(bold)
             .glyph(ch)
             .unwrap_or_else(|| panic!("missing glyph {ch:?}"));
+        let (aw, ah) = (a.image.width as f32, a.image.height as f32);
         (
-            (glyph.uv.0 * ATLAS_SIZE as f32).round() as u32,
-            (glyph.uv.1 * ATLAS_SIZE as f32).round() as u32,
-            (glyph.uv.2 * ATLAS_SIZE as f32).round() as u32,
-            (glyph.uv.3 * ATLAS_SIZE as f32).round() as u32,
+            (glyph.uv.0 * aw).round() as u32,
+            (glyph.uv.1 * ah).round() as u32,
+            (glyph.uv.2 * aw).round() as u32,
+            (glyph.uv.3 * ah).round() as u32,
         )
+    }
+
+    fn uv_rect(ch: char, bold: bool) -> (u32, u32, u32, u32) {
+        uv_rect_in(AtlasBucket::Standard, ch, bold)
     }
 
     fn glyph_alpha_sum(ch: char, bold: bool) -> u32 {
@@ -368,9 +496,20 @@ mod tests {
 
     #[test]
     fn atlas_has_expected_dimensions_and_covers_charset() {
-        let image = atlas_image();
-        assert_eq!((image.width, image.height), (ATLAS_SIZE, ATLAS_SIZE));
-        assert_eq!(image.pixels.len(), (ATLAS_SIZE * ATLAS_SIZE * 4) as usize);
+        for bucket in [AtlasBucket::Standard, AtlasBucket::High, AtlasBucket::XHigh] {
+            let a = atlas_for_bucket(bucket);
+            let image = &a.image;
+            assert_eq!(image.width, bucket.atlas_width());
+            assert!(
+                image.height > 0 && image.height <= MAX_ATLAS_HEIGHT,
+                "{bucket:?} height {} out of range",
+                image.height
+            );
+            assert_eq!(
+                image.pixels.len(),
+                (image.width * image.height * 4) as usize
+            );
+        }
         for code in 32..=126u32 {
             let ch = char::from_u32(code).unwrap();
             let glyph = atlas()
@@ -391,6 +530,77 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing glyph for {ch:?}"));
             assert!(glyph.w > 0.0 && glyph.h > 0.0, "blank glyph for {ch:?}");
         }
+    }
+
+    #[test]
+    fn density_buckets_cover_rendered_em_without_upscaling() {
+        let upem = 1000.0_f32;
+        let line_units = 1200.0_f32;
+        let em_ui = LINE_HEIGHT * upem / line_units;
+        // Title text is 1.9x logical scale; atlas em must be >= rendered physical em.
+        for (dpi, expected_bucket) in [
+            (1.0, AtlasBucket::Standard),
+            (1.35, AtlasBucket::Standard),
+            (2.0, AtlasBucket::High),
+            (2.625, AtlasBucket::XHigh),
+            (3.0, AtlasBucket::XHigh),
+        ] {
+            let bucket = AtlasBucket::for_dpi(dpi);
+            assert_eq!(bucket, expected_bucket, "dpi {dpi}");
+            let title_em_px = em_ui * 1.9 * dpi;
+            assert!(
+                bucket.em_px() >= title_em_px,
+                "dpi {dpi} title em {title_em_px:.1}px exceeds bucket {bucket:?} ({}px)",
+                bucket.em_px()
+            );
+        }
+        // Higher density bucket produces a strictly higher-resolution bitmap
+        // for the same glyph (accounting for the 1 px AA pad on each side)
+        // while keeping logical UI metrics consistent.
+        let (_, _, std_w, std_h) = uv_rect_in(AtlasBucket::Standard, 'H', true);
+        let (_, _, xhi_w, xhi_h) = uv_rect_in(AtlasBucket::XHigh, 'H', true);
+        assert!(
+            xhi_w - 2 >= (std_w - 2) * 2 && xhi_h - 2 >= (std_h - 2) * 2,
+            "expected XHigh ({xhi_w}x{xhi_h}) >= 2x Standard ({std_w}x{std_h}) unpadded"
+        );
+
+        let g_std = atlas_for_bucket(AtlasBucket::Standard)
+            .face(true)
+            .glyph('H')
+            .unwrap();
+        let g_xhi = atlas_for_bucket(AtlasBucket::XHigh)
+            .face(true)
+            .glyph('H')
+            .unwrap();
+        assert!((g_std.advance - g_xhi.advance).abs() < 1e-4);
+        let std_ink_w = g_std.w - 2.0 * em_ui / AtlasBucket::Standard.em_px();
+        let xhi_ink_w = g_xhi.w - 2.0 * em_ui / AtlasBucket::XHigh.em_px();
+        assert!(
+            (std_ink_w - xhi_ink_w).abs() < 0.6,
+            "unpadded width std={std_ink_w:.2} vs xhigh={xhi_ink_w:.2}"
+        );
+    }
+
+    #[test]
+    fn cap_metrics_match_rendered_capital_glyph() {
+        let g = atlas_for_bucket(AtlasBucket::XHigh)
+            .face(true)
+            .glyph('H')
+            .unwrap();
+        // Raster has 1 texel of AA padding on each side.
+        let pad_ui = (LINE_HEIGHT * 1000.0 / 1200.0) / AtlasBucket::XHigh.em_px();
+        let inked_top = g.y_off + pad_ui;
+        let inked_height = g.h - 2.0 * pad_ui;
+        assert!(
+            (inked_top - cap_top_offset(1.0)).abs() < 0.35,
+            "inked_top={inked_top} vs cap_top_offset={}",
+            cap_top_offset(1.0)
+        );
+        assert!(
+            (inked_height - cap_height(1.0)).abs() < 0.45,
+            "inked_height={inked_height} vs cap_height={}",
+            cap_height(1.0)
+        );
     }
 
     #[test]
@@ -485,11 +695,14 @@ mod tests {
     }
 
     #[test]
-    fn push_text_bold_uses_the_bold_face() {
+    fn push_text_bold_with_dpi_uses_matching_atlas_bucket() {
         let mut dl = DrawList::new(400, 100);
-        push_text_bold(&mut dl, 0.0, 0.0, "M", 1.0, 0xFFFF_FFFF, 0.0);
+        push_text_bold_with_dpi(&mut dl, 0.0, 0.0, "M", 1.0, 0xFFFF_FFFF, 0.0, 2.625);
         assert_eq!(dl.cmds.len(), 1);
-        let bold = atlas().face(true).glyph('M').unwrap();
+        let bold = atlas_for_bucket(AtlasBucket::XHigh)
+            .face(true)
+            .glyph('M')
+            .unwrap();
         assert_eq!(dl.cmds[0].uv_x, bold.uv.0);
         assert_eq!(dl.cmds[0].texture_id, ATLAS_TEXTURE_ID);
     }

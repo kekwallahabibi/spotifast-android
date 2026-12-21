@@ -17,16 +17,16 @@ pub mod egl_gles3;
 pub mod ffi;
 pub mod jni;
 
-use spotifast_ui::app::InputEvent;
+use spotifast_ui::app::{InputEvent, PlatformAction};
 
 use ffi::{
     AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
-    AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS, AKEYCODE_PERIOD,
-    AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE,
-    AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
-    AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
-    AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
-    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
+    AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
+    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON,
+    AKEYCODE_SLASH, AKEYCODE_SPACE, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE,
+    AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL,
+    AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE,
+    AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -86,8 +86,9 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 
 /// Converts a key event (action + keycode + meta state) into a UI input
 /// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
-/// [`InputEvent::Backspace`], printable keycodes → [`InputEvent::TextInput`].
-/// Key-up events produce nothing.
+/// [`InputEvent::Backspace`], `KEYCODE_ENTER` / `NUMPAD_ENTER` →
+/// [`InputEvent::TextInput('\n')`], printable keycodes →
+/// [`InputEvent::TextInput`]. Key-up events produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
     if action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_MULTIPLE {
         return None;
@@ -96,7 +97,24 @@ pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<
     match keycode {
         AKEYCODE_BACK => Some(InputEvent::BackKey),
         AKEYCODE_DEL => Some(InputEvent::Backspace),
+        AKEYCODE_ENTER | AKEYCODE_NUMPAD_ENTER => Some(InputEvent::TextInput('\n')),
         _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
+    }
+}
+
+/// Routes soft-keyboard platform actions through `seam` (returns `true` if
+/// the action was an IME action handled here).
+pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKeyboardSeam) -> bool {
+    match action {
+        PlatformAction::ShowSoftKeyboard => {
+            seam.show_soft_keyboard();
+            true
+        }
+        PlatformAction::HideSoftKeyboard => {
+            seam.hide_soft_keyboard();
+            true
+        }
+        _ => false,
     }
 }
 
@@ -234,6 +252,12 @@ mod platform {
     const IDENT_WAKE: c_int = 0x5357_414b;
     /// Input-queue looper ident ('SWIN'; value is caller-chosen).
     const IDENT_INPUT: c_int = 0x5357_494e;
+    /// Main-thread IME command pipe looper ident ('SIME').
+    const IDENT_IME: c_int = 0x5349_4d45;
+    /// Byte command for main-thread IME pipe: show keyboard.
+    const IME_CMD_SHOW: u8 = b'S';
+    /// Byte command for main-thread IME pipe: hide keyboard.
+    const IME_CMD_HIDE: u8 = b'H';
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
@@ -268,9 +292,12 @@ mod platform {
     /// struct directly (it receives copies), so all fields are only
     /// accessed on the framework main thread.
     struct AppState {
+        act: *mut ANativeActivity,
         activity_global: JObject,
         wake_write: c_int,
         wake_read: c_int,
+        ime_write: c_int,
+        ime_read: c_int,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -293,8 +320,50 @@ mod platform {
         api_level: i32,
         cache_dir: PathBuf,
         wake_read: c_int,
+        ime_write: c_int,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
+    }
+
+    /// Main-thread IME bridge backed by `ime_pipe` (with NDK fallback if the
+    /// pipe could not be created).
+    struct PipeImeSeam {
+        act: *mut ANativeActivity,
+        ime_write: c_int,
+    }
+
+    impl jni_helpers::SoftKeyboardSeam for PipeImeSeam {
+        fn show_soft_keyboard(&mut self) {
+            if self.ime_write >= 0 {
+                let byte = [IME_CMD_SHOW];
+                // SAFETY: ime_write is the write end of our O_NONBLOCK pipe,
+                // kept open until cb_on_destroy joins the event thread.
+                unsafe {
+                    write(self.ime_write, byte.as_ptr() as *const c_void, 1);
+                }
+            } else {
+                // SAFETY: act is framework-provided; ANativeActivity_showSoftInput
+                // posts to the main thread internally.
+                unsafe {
+                    let _ = jni_helpers::show_soft_keyboard(self.act);
+                }
+            }
+        }
+
+        fn hide_soft_keyboard(&mut self) {
+            if self.ime_write >= 0 {
+                let byte = [IME_CMD_HIDE];
+                // SAFETY: see show_soft_keyboard.
+                unsafe {
+                    write(self.ime_write, byte.as_ptr() as *const c_void, 1);
+                }
+            } else {
+                // SAFETY: see show_soft_keyboard.
+                unsafe {
+                    let _ = jni_helpers::hide_soft_keyboard(self.act);
+                }
+            }
+        }
     }
 
     fn wake_pipe(write_fd: c_int) {
@@ -392,6 +461,11 @@ mod platform {
                 log_error("pipe2 failed; event thread will poll on timeout only");
                 fds = [-1, -1];
             }
+            let mut ime_fds: [c_int; 2] = [-1, -1];
+            if pipe2(ime_fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) != 0 {
+                log_error("ime pipe2 failed; falling back to ANativeActivity IME calls");
+                ime_fds = [-1, -1];
+            }
 
             let (tx, rx) = channel::<Command>();
             if let Some(uri) = launch_uri {
@@ -410,9 +484,12 @@ mod platform {
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let mut state = Box::new(AppState {
+                act,
                 activity_global,
                 wake_write: fds[1],
                 wake_read: fds[0],
+                ime_write: ime_fds[1],
+                ime_read: ime_fds[0],
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
@@ -425,6 +502,7 @@ mod platform {
                 api_level,
                 cache_dir,
                 wake_read: fds[0],
+                ime_write: ime_fds[1],
                 rx,
                 shared,
             };
@@ -437,9 +515,24 @@ mod platform {
             }
             // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
             // lifecycle callbacks cannot run until `on_create` returns, and
-            // `cb_on_destroy` nulls `(*act).instance` and reclaims the box via
+            // `cb_on_destroy` removes the main-looper fd, joins the event
+            // thread, nulls `(*act).instance`, and reclaims the box via
             // `Box::from_raw` exactly once.
-            (*act).instance = Box::into_raw(state).cast::<c_void>();
+            let raw_state = Box::into_raw(state);
+            (*act).instance = raw_state.cast::<c_void>();
+            if ime_fds[0] >= 0 {
+                let main_looper = ALooper_forThread();
+                if !main_looper.is_null() {
+                    ALooper_addFd(
+                        main_looper,
+                        ime_fds[0],
+                        IDENT_IME,
+                        ALOOPER_EVENT_INPUT,
+                        Some(ime_callback),
+                        raw_state.cast::<c_void>(),
+                    );
+                }
+            }
             log_info("ANativeActivity_onCreate complete");
         }
     }
@@ -533,7 +626,18 @@ mod platform {
             if !env.is_null() {
                 jni_helpers::delete_global_ref(env, state.activity_global);
             }
-            // Event thread has exited: now it is safe to close the pipe.
+            // Event thread has exited: detach main-thread IME fd before closing
+            // pipes and reclaiming `state`. Never release the borrowed main looper (R-AND-4).
+            if state.ime_read >= 0 {
+                let main_looper = ALooper_forThread();
+                if !main_looper.is_null() {
+                    ALooper_removeFd(main_looper, state.ime_read);
+                }
+                close(state.ime_read);
+            }
+            if state.ime_write >= 0 {
+                close(state.ime_write);
+            }
             if state.wake_read >= 0 {
                 close(state.wake_read);
             }
@@ -550,6 +654,7 @@ mod platform {
             // SAFETY: act is framework-provided with our instance attached.
             unsafe {
                 if let Some(state) = state_from(act) {
+                    send_insets_query(act, state);
                     state.send(Command::RedrawNeeded);
                 }
             }
@@ -691,6 +796,61 @@ mod platform {
         }
     }
 
+    /// ALooper callback on the MAIN UI thread for soft-keyboard requests sent
+    /// from the event thread via `ime_pipe`. Runs `WindowInsetsController` /
+    /// `InputMethodManager` strictly on the UI thread (zero Java, zero DEX).
+    unsafe extern "C" fn ime_callback(fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
+        if fd < 0 || data.is_null() {
+            return 0;
+        }
+        let mut latest: Option<bool> = None;
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: buf is valid and ime_read is O_NONBLOCK.
+            let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            for &byte in &buf[..n as usize] {
+                match byte {
+                    IME_CMD_SHOW => latest = Some(true),
+                    IME_CMD_HIDE => latest = Some(false),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(show) = latest {
+            // SAFETY: data is our AppState; this callback runs on the main
+            // thread and cb_on_destroy removes the fd before reclaiming AppState.
+            unsafe {
+                let state = &*(data as *const AppState);
+                let act = state.act;
+                if !act.is_null() {
+                    let env = (*act).env;
+                    let ok = if !env.is_null() {
+                        jni_helpers::set_soft_keyboard_visible_jni(
+                            env,
+                            state.activity_global,
+                            (*act).sdk_version,
+                            show,
+                        )
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        if show {
+                            let _ = jni_helpers::show_soft_keyboard(act);
+                        } else {
+                            let _ = jni_helpers::hide_soft_keyboard(act);
+                        }
+                    }
+                    send_insets_query(act, state);
+                }
+            }
+        }
+        1
+    }
+
     /// ALooper callback for the input queue, invoked on the MAIN thread
     /// (the queue is attached to the main looper). Drains every pending
     /// event, converts it, forwards it to the event thread, and finishes
@@ -786,7 +946,9 @@ mod platform {
         act: *mut ANativeActivity,
         vm: *mut JavaVm,
         activity_global: JObject,
+        ime_write: c_int,
     ) {
+        let mut ime = PipeImeSeam { act, ime_write };
         let mut env: Option<*mut JEnv> = None;
         let mut attach = |vm: *mut JavaVm| -> Option<*mut JEnv> {
             if let Some(existing) = env {
@@ -799,6 +961,9 @@ mod platform {
         };
 
         for action in actions {
+            if crate::dispatch_ime_action(action, &mut ime) {
+                continue;
+            }
             match action {
                 PlatformAction::OpenBrowser(url) => {
                     if let Some(env_ptr) = attach(vm) {
@@ -814,44 +979,7 @@ mod platform {
                         }
                     }
                 }
-                PlatformAction::ShowSoftKeyboard => {
-                    // SAFETY: act is the framework activity recorded at onCreate.
-                    let shown = unsafe { jni_helpers::show_soft_keyboard(act) };
-                    if !shown {
-                        if let Some(env_ptr) = attach(vm) {
-                            // SAFETY: see OpenBrowser above.
-                            let ok = unsafe {
-                                jni_helpers::set_soft_keyboard_visible_jni(
-                                    env_ptr,
-                                    activity_global,
-                                    true,
-                                )
-                            };
-                            if !ok {
-                                log_error("show soft keyboard (JNI fallback) failed");
-                            }
-                        }
-                    }
-                }
-                PlatformAction::HideSoftKeyboard => {
-                    // SAFETY: act is the framework activity recorded at onCreate.
-                    let hidden = unsafe { jni_helpers::hide_soft_keyboard(act) };
-                    if !hidden {
-                        if let Some(env_ptr) = attach(vm) {
-                            // SAFETY: see OpenBrowser above.
-                            let ok = unsafe {
-                                jni_helpers::set_soft_keyboard_visible_jni(
-                                    env_ptr,
-                                    activity_global,
-                                    false,
-                                )
-                            };
-                            if !ok {
-                                log_error("hide soft keyboard (JNI fallback) failed");
-                            }
-                        }
-                    }
-                }
+                PlatformAction::ShowSoftKeyboard | PlatformAction::HideSoftKeyboard => {}
                 PlatformAction::RequestExit => {
                     // SAFETY: act is the framework activity recorded at onCreate.
                     unsafe {
@@ -1117,6 +1245,7 @@ mod platform {
             api_level,
             cache_dir,
             wake_read,
+            ime_write,
             rx,
             shared,
         } = args;
@@ -1243,7 +1372,7 @@ mod platform {
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(&actions, &mut app, act, vm, activity_global);
+                    dispatch_actions(&actions, &mut app, act, vm, activity_global, ime_write);
                 }
 
                 if !destroyed && !paused {
@@ -1362,6 +1491,14 @@ mod tests {
             Some(InputEvent::Backspace)
         );
         assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_ENTER, 0),
+            Some(InputEvent::TextInput('\n'))
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_NUMPAD_ENTER, 0),
+            Some(InputEvent::TextInput('\n'))
+        );
+        assert_eq!(
             key_event_to_input(AKEY_EVENT_ACTION_DOWN, 30, 0), // 'B'
             Some(InputEvent::TextInput('b'))
         );
@@ -1371,6 +1508,36 @@ mod tests {
         );
         // Key-up never produces input.
         assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_UP, 30, 0), None);
+    }
+
+    #[test]
+    fn ime_action_routes_show_and_hide_through_seam() {
+        #[derive(Default)]
+        struct RecordingSeam {
+            events: Vec<&'static str>,
+        }
+        impl jni::SoftKeyboardSeam for RecordingSeam {
+            fn show_soft_keyboard(&mut self) {
+                self.events.push("show");
+            }
+            fn hide_soft_keyboard(&mut self) {
+                self.events.push("hide");
+            }
+        }
+        let mut seam = RecordingSeam::default();
+        assert!(dispatch_ime_action(
+            &PlatformAction::ShowSoftKeyboard,
+            &mut seam
+        ));
+        assert!(dispatch_ime_action(
+            &PlatformAction::HideSoftKeyboard,
+            &mut seam
+        ));
+        assert!(!dispatch_ime_action(
+            &PlatformAction::RequestExit,
+            &mut seam
+        ));
+        assert_eq!(seam.events, vec!["show", "hide"]);
     }
 
     #[test]
