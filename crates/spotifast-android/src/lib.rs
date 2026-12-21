@@ -28,8 +28,9 @@ use ffi::{
     AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
     AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
     AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
-    AMOTION_EVENT_ACTION_UP,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
+    AMOTION_EVENT_ACTION_POINTER_INDEX_MASK, AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT,
+    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -244,16 +245,22 @@ impl Default for ImeInsetWatch {
 /// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
 /// but it was not a completed tap.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
-    match action & AMOTION_EVENT_ACTION_MASK {
+    let masked = action & AMOTION_EVENT_ACTION_MASK;
+    let index = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    match masked {
         AMOTION_EVENT_ACTION_DOWN => Some(InputEvent::PointerDown { x, y, time_ms }),
         AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
         AMOTION_EVENT_ACTION_UP => Some(InputEvent::PointerUp { x, y, time_ms }),
         AMOTION_EVENT_ACTION_CANCEL => Some(InputEvent::PointerCancel),
-        // Secondary fingers are ignored: a second touch must not restart the
-        // tap/long-press anchor (coordinates are pointer 0's) or end the
-        // gesture while another finger remains. The final ACTION_UP always
-        // arrives when the last finger lifts.
-        AMOTION_EVENT_ACTION_POINTER_DOWN | AMOTION_EVENT_ACTION_POINTER_UP => None,
+        // A secondary finger never moves the gesture anchor or ends the
+        // gesture while another finger remains.
+        AMOTION_EVENT_ACTION_POINTER_DOWN => None,
+        // When the pointer at index 0 lifts, the remaining finger takes over
+        // index 0: cancel instead of jumping to it. The final ACTION_UP then
+        // closes the already-cancelled pointer state without a tap.
+        AMOTION_EVENT_ACTION_POINTER_UP if index == 0 => Some(InputEvent::PointerCancel),
+        AMOTION_EVENT_ACTION_POINTER_UP => None,
         _ => None,
     }
 }
@@ -2402,14 +2409,20 @@ mod tests {
         );
         // A secondary finger is ignored: it must not restart the press
         // anchor (its coordinates are pointer 0's) or end the gesture while
-        // another finger remains. The final ACTION_UP still arrives.
-        let pointer_down_second = AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8) | 5;
+        // another finger remains.
+        let pointer_down_second = AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8);
         assert_eq!(
             motion_action_to_input(pointer_down_second, 0.0, 0.0, 0),
             None
         );
-        let pointer_up_second = AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8) | 5;
+        let pointer_up_second = AMOTION_EVENT_ACTION_POINTER_UP | (1 << 8);
         assert_eq!(motion_action_to_input(pointer_up_second, 0.0, 0.0, 0), None);
+        // When the pointer at index 0 lifts, the remaining finger takes over
+        // index 0: the gesture is cancelled instead of jumping to it.
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_POINTER_UP, 0.0, 0.0, 0),
+            Some(InputEvent::PointerCancel)
+        );
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_SCROLL, 0.0, 0.0, 0),
             None

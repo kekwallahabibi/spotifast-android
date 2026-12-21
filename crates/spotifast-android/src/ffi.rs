@@ -254,6 +254,10 @@ pub const AKEY_EVENT_ACTION_MULTIPLE: c_int = 2;
 
 /// Motion action mask (`action & AMOTION_EVENT_ACTION_MASK`).
 pub const AMOTION_EVENT_ACTION_MASK: c_int = 0xff;
+/// Motion action: index of the pointer that went down/up lives in this field.
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_MASK: c_int = 0xff00;
+/// Motion action: shift of [`AMOTION_EVENT_ACTION_POINTER_INDEX_MASK`].
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT: c_int = 8;
 /// Motion action: secondary pointer(s) went down.
 pub const AMOTION_EVENT_ACTION_POINTER_DOWN: c_int = 5;
 /// Down.
@@ -1586,6 +1590,8 @@ mod tests {
         assert_eq!(AINPUT_EVENT_TYPE_KEY, 1);
         assert_eq!(AINPUT_EVENT_TYPE_MOTION, 2);
         assert_eq!(AMOTION_EVENT_ACTION_MASK, 0xff);
+        assert_eq!(AMOTION_EVENT_ACTION_POINTER_INDEX_MASK, 0xff00);
+        assert_eq!(AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT, 8);
         assert_eq!(AMOTION_EVENT_ACTION_SCROLL, 8);
         assert_eq!(AMOTION_EVENT_AXIS_VSCROLL, 9);
         assert_eq!(AKEYCODE_V, 50);
