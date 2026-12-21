@@ -408,6 +408,8 @@ pub const JNI_TRUE: u8 = 1;
 pub type JniGetVersion = unsafe extern "C" fn(*mut JEnv) -> c_int;
 /// `FindClass` slot (+0x030).
 pub type JniFindClass = unsafe extern "C" fn(*mut JEnv, *const c_char) -> JClass;
+/// `ExceptionOccurred` slot (+0x078, index 15).
+pub type JniExceptionOccurred = unsafe extern "C" fn(*mut JEnv) -> JObject;
 /// `ExceptionClear` slot (+0x088).
 pub type JniExceptionClear = unsafe extern "C" fn(*mut JEnv);
 /// `NewGlobalRef` slot (+0x0a8).
@@ -475,8 +477,10 @@ pub struct JNINativeInterface {
     pub reserved_5: [*mut c_void; 1],
     /// Slot 6, +0x030.
     pub find_class: Option<JniFindClass>,
-    /// Slots 7..=15 (reserved).
-    pub reserved_7_15: [*mut c_void; 9],
+    /// Slots 7..=14 (reserved).
+    pub reserved_7_14: [*mut c_void; 8],
+    /// Slot 15, +0x078.
+    pub exception_occurred: Option<JniExceptionOccurred>,
     /// Slot 16, +0x080.
     pub exception_describe: Option<unsafe extern "C" fn(*mut JEnv)>,
     /// Slot 17, +0x088.
@@ -1375,6 +1379,7 @@ const _: () = {
     // JNINativeInterface slot offsets (index * 8).
     assert!(std::mem::offset_of!(JNINativeInterface, get_version) == 0x020);
     assert!(std::mem::offset_of!(JNINativeInterface, find_class) == 0x030);
+    assert!(std::mem::offset_of!(JNINativeInterface, exception_occurred) == 0x078);
     assert!(std::mem::offset_of!(JNINativeInterface, exception_describe) == 0x080);
     assert!(std::mem::offset_of!(JNINativeInterface, exception_clear) == 0x088);
     assert!(std::mem::offset_of!(JNINativeInterface, new_global_ref) == 0x0a8);
@@ -1504,6 +1509,7 @@ mod tests {
         assert_eq!(size_of::<JNINativeInterface>(), 233 * 8);
         assert_eq!(offset_of!(JNINativeInterface, get_version), 0x020);
         assert_eq!(offset_of!(JNINativeInterface, find_class), 0x030);
+        assert_eq!(offset_of!(JNINativeInterface, exception_occurred), 0x078);
         assert_eq!(offset_of!(JNINativeInterface, exception_describe), 0x080);
         assert_eq!(offset_of!(JNINativeInterface, exception_clear), 0x088);
         assert_eq!(offset_of!(JNINativeInterface, new_global_ref), 0x0a8);

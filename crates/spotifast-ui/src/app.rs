@@ -640,9 +640,9 @@ const HOME_PLAYLIST_MAX: usize = 8;
 const HOME_ALBUM_MAX: usize = 8;
 /// Filter pills, create button and paddings of the live Library.
 const LIB_LIVE_HEADER_H: f32 = 100.0;
-// Five settings rows (perf HUD toggle, client id, account, feedback, disk
-// cache) plus the telemetry block and footer.
-const SETTINGS_CONTENT_H: f32 = 5.0 * SETTINGS_ROW_H + 150.0;
+// Five settings rows (perf HUD toggle, client id, account, feedback — sized
+// with headroom for two-line wrap — disk cache) plus telemetry and footer.
+const SETTINGS_CONTENT_H: f32 = 5.0 * SETTINGS_ROW_H + 170.0;
 
 /// System-bar / cutout insets in logical pixels (dp), supplied by the
 /// platform host. Zero means the full surface is usable (host/devices
@@ -766,6 +766,10 @@ pub struct SpotifastApp {
     scroll: [ScrollState; SCROLL_SLOTS],
     pointer: PointerState,
     client_id_focused: bool,
+    /// Shows the instruction row in Settings after tapping Sign in with an
+    /// empty Client ID; cleared once a non-empty ID is entered, login starts,
+    /// or the user leaves Settings.
+    client_id_hint: bool,
     account_status: AccountStatus,
     settings_error: Option<String>,
     /// Warning about the account session itself (profile or disk check),
@@ -890,6 +894,7 @@ impl SpotifastApp {
             scroll: [ScrollState::default(); SCROLL_SLOTS],
             pointer: PointerState::default(),
             client_id_focused: false,
+            client_id_hint: false,
             account_status,
             settings_error,
             session_warning: None,
@@ -1070,6 +1075,9 @@ impl SpotifastApp {
                         // character would block the event loop.
                         self.spotify
                             .update_settings(|settings| settings.client_id.push(ch));
+                        if !self.spotify.client_id().trim().is_empty() {
+                            self.client_id_hint = false;
+                        }
                         self.dirty = true;
                     }
                 } else if self.screen == Screen::Search {
@@ -1114,6 +1122,9 @@ impl SpotifastApp {
                     self.search_focused = false;
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if let Some(previous) = self.history.pop() {
+                    if previous != Screen::Settings {
+                        self.client_id_hint = false;
+                    }
                     self.screen = previous;
                     // The restored screen's data may have been replaced while
                     // another screen owned the shared detail slots.
@@ -1131,6 +1142,7 @@ impl SpotifastApp {
                 // without an answer, so their in-flight flags would stick.
                 self.reset_remote_in_flight();
                 self.account_status = AccountStatus::AuthInProgress;
+                self.client_id_hint = false;
                 self.login_in_flight = true;
                 if !self
                     .worker
@@ -1146,10 +1158,13 @@ impl SpotifastApp {
                 self.dirty = true;
             }
             InputEvent::BrowserOpenFailed => {
-                if matches!(self.account_status, AccountStatus::AuthInProgress) {
+                if matches!(self.account_status, AccountStatus::AuthInProgress)
+                    && !self.login_in_flight
+                {
                     if let Some(state) = self.pending_login_state.take() {
                         self.spotify.cancel_pending_login(&state);
                     }
+                    self.client_id_hint = false;
                     self.account_status = AccountStatus::AuthError(
                         "Could not open the browser. Check that one is installed.".to_string(),
                     );
@@ -1242,6 +1257,9 @@ impl SpotifastApp {
         if screen != Screen::Settings && self.client_id_focused {
             self.client_id_focused = false;
             self.persist_settings();
+        }
+        if screen != Screen::Settings {
+            self.client_id_hint = false;
         }
         let is_tab = screen.is_tab();
         let is_search = screen == Screen::Search;
@@ -2645,6 +2663,7 @@ impl SpotifastApp {
             }
             TapAction::AccountAction => {
                 if self.spotify.is_logged_in() {
+                    self.client_id_hint = false;
                     // The account may change: results of the old session must
                     // never be applied afterwards (R-AUTH-7).
                     self.bump_session_gen();
@@ -2660,9 +2679,15 @@ impl SpotifastApp {
                         }
                     }
                 } else if self.spotify.client_id().trim().is_empty() {
+                    if self.screen != Screen::Settings {
+                        self.set_screen(Screen::Settings);
+                    }
                     self.client_id_focused = true;
+                    self.client_id_hint = true;
+                    self.dirty = true;
                     actions.push(PlatformAction::ShowSoftKeyboard);
                 } else {
+                    self.client_id_hint = false;
                     // The browser leaves the app: persist the client id first
                     // and never start a login whose client id is not saved.
                     self.persist_settings();
@@ -2690,6 +2715,9 @@ impl SpotifastApp {
             }
             TapAction::Back => {
                 if let Some(previous) = self.history.pop() {
+                    if previous != Screen::Settings {
+                        self.client_id_hint = false;
+                    }
                     self.screen = previous;
                     // Reload the restored screen: the detail slots are shared.
                     self.request_screen_data();
@@ -4626,17 +4654,22 @@ impl SpotifastApp {
         y += SETTINGS_ROW_H;
 
         if let Some((message, color)) = self.settings_feedback() {
-            let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
+            let max_w = (width - 28.0).max(0.0);
+            let (first, second) = wrap_notice(&message, max_w);
+            let row_h = if second.is_empty() {
+                SETTINGS_ROW_H - 6.0
+            } else {
+                SETTINGS_ROW_H + 10.0
+            };
+            let row = Rect::new(x, y, width, row_h);
             self.rect(row, COLOR_SURFACE, 10.0);
-            self.text_max(
-                row.x + 14.0,
-                row.y + 20.0,
-                &message,
-                1.0,
-                color,
-                row.w - 28.0,
-            );
-            y += SETTINGS_ROW_H;
+            if second.is_empty() {
+                self.text_max(row.x + 14.0, row.y + 20.0, &first, 1.0, color, max_w);
+            } else {
+                self.text_max(row.x + 14.0, row.y + 14.0, &first, 1.0, color, max_w);
+                self.text_max(row.x + 14.0, row.y + 34.0, &second, 1.0, color, max_w);
+            }
+            y += row_h + 6.0;
         }
 
         let row = Rect::new(x, y, width, SETTINGS_ROW_H - 6.0);
@@ -4814,7 +4847,8 @@ impl SpotifastApp {
         }
     }
 
-    /// Feedback row text: login progress/errors first, then settings errors.
+    /// Feedback row text: login progress/errors first, then empty-client-id
+    /// guidance, then settings errors.
     fn settings_feedback(&self) -> Option<(String, u32)> {
         match &self.account_status {
             AccountStatus::AuthInProgress => Some((
@@ -4822,11 +4856,19 @@ impl SpotifastApp {
                 COLOR_TEXT_DIM,
             )),
             AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
-            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => self
-                .session_warning
-                .clone()
-                .or_else(|| self.settings_error.clone())
-                .map(|message| (message, COLOR_ERROR)),
+            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => {
+                if self.client_id_hint && self.spotify.client_id().trim().is_empty() {
+                    Some((
+                        "Enter your Client ID above, then Sign in".to_string(),
+                        COLOR_TEXT_DIM,
+                    ))
+                } else {
+                    self.session_warning
+                        .clone()
+                        .or_else(|| self.settings_error.clone())
+                        .map(|message| (message, COLOR_ERROR))
+                }
+            }
         }
     }
 
@@ -6222,8 +6264,32 @@ mod tests {
         app.handle_input(InputEvent::BrowserOpenFailed);
 
         assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+        // The error renders visibly in Settings feedback (not only a transient notice).
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Could not open the browser. Check that one is installed.".to_string(),
+                COLOR_ERROR
+            ))
+        );
         // The dead attempt is not left on disk for a later callback.
         assert!(app.spotify.pending_pkce().is_none());
+
+        // Retry works cleanly after failure.
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let account = find_target(&app, &TapAction::AccountAction);
+        let actions = tap_rect(&mut app, account);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
+
+        // A late BrowserOpenFailed must not clobber an in-flight DeepLink exchange.
+        app.login_in_flight = true;
+        app.handle_input(InputEvent::BrowserOpenFailed);
+        assert!(matches!(app.account_status, AccountStatus::AuthInProgress));
     }
 
     #[test]
@@ -6282,20 +6348,29 @@ mod tests {
         app.set_screen(Screen::Settings);
         let _ = app.tick_and_build_frame(0.016);
 
-        // Empty client id: the account row focuses the field instead of
-        // opening a broken browser URL.
+        // Empty client id: stays on Settings, focuses the field, and shows a
+        // visible instruction instead of opening a broken browser URL.
         let account = find_target(&app, &TapAction::AccountAction);
         let actions = tap_rect(&mut app, account);
+        assert_eq!(app.screen(), Screen::Settings);
         assert!(app.client_id_focused);
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Enter your Client ID above, then Sign in".to_string(),
+                COLOR_TEXT_DIM
+            ))
+        );
         assert_eq!(actions, vec![PlatformAction::ShowSoftKeyboard]);
         assert!(!actions
             .iter()
             .any(|action| matches!(action, PlatformAction::OpenBrowser(_))));
 
-        // Configured client id: the browser opens the PKCE authorize URL.
+        // Configured client id: hint clears and browser opens the PKCE URL.
         for ch in "client-abc".chars() {
             app.handle_input(InputEvent::TextInput(ch));
         }
+        assert_eq!(app.settings_feedback(), None);
         let _ = app.tick_and_build_frame(0.016);
         let account = find_target(&app, &TapAction::AccountAction);
         let actions = tap_rect(&mut app, account);

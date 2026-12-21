@@ -17,8 +17,8 @@ use std::ffi::CString;
 
 use crate::ffi::*;
 
-/// `android.content.Intent.ACTION_VIEW`.
-pub const INTENT_ACTION_VIEW: &str = "android.content.Intent.ACTION_VIEW";
+/// `android.content.Intent.ACTION_VIEW` value (verified against `android.jar`).
+pub const INTENT_ACTION_VIEW: &str = "android.intent.action.VIEW";
 /// JNI class name of `android.content.Intent`.
 pub const INTENT_CLASS: &str = "android/content/Intent";
 /// JNI class name of `android.net.Uri`.
@@ -41,6 +41,48 @@ pub const WINDOW_INSETS_GET_INSETS_SIG: &str = "(I)Landroid/graphics/Insets;";
 pub trait SoftKeyboardSeam {
     fn show_soft_keyboard(&mut self);
     fn hide_soft_keyboard(&mut self);
+}
+
+/// Platform seam for opening an external browser URL (allows unit tests on
+/// Linux to assert main-thread dispatch and failure handling without a JVM).
+pub trait BrowserOpenSeam {
+    /// Dispatches opening `url`. Returns `false` when dispatch itself could
+    /// not be performed or queued so the caller emits `BrowserOpenFailed`.
+    fn open_browser(&mut self, url: &str) -> bool;
+}
+
+/// Structured browser-open failure containing only the failing stage and, if a
+/// Java exception occurred, its class name (never the URL or exception message,
+/// which may contain OAuth `state`/`code_challenge`, per R-SEC-4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserOpenFailure {
+    pub stage: &'static str,
+    pub exception_class: Option<String>,
+}
+
+impl BrowserOpenFailure {
+    pub fn at(stage: &'static str) -> Self {
+        Self {
+            stage,
+            exception_class: None,
+        }
+    }
+
+    pub fn with_exception(stage: &'static str, exception_class: Option<String>) -> Self {
+        Self {
+            stage,
+            exception_class,
+        }
+    }
+}
+
+impl std::fmt::Display for BrowserOpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.exception_class {
+            Some(class_name) => write!(f, "stage={} exception={}", self.stage, class_name),
+            None => write!(f, "stage={}", self.stage),
+        }
+    }
 }
 
 /// Window insets in physical pixels, clamped to be non-negative per side.
@@ -125,6 +167,58 @@ pub unsafe fn clear_pending_exception(env: *mut JEnv) -> bool {
             f(env);
         }
         true
+    }
+}
+
+/// If a Java exception is pending, captures it (`ExceptionOccurred`, slot 15),
+/// clears the pending flag (`ExceptionClear`, slot 17) before any further JNI
+/// calls, and returns `Some(exception_class_name)` without reading the message
+/// (which could contain OAuth URLs, per R-SEC-4). Returns `None` if no
+/// exception was pending.
+///
+/// # Safety
+/// `env` must be a valid `JNIEnv*` for the calling thread.
+#[cfg(target_os = "android")]
+unsafe fn take_exception_class_name(env: *mut JEnv) -> Option<String> {
+    // SAFETY: env validity is the caller's contract; ExceptionClear runs
+    // before any GetObjectClass/GetMethodID/CallObjectMethodA call per JNI spec.
+    unsafe {
+        if !exception_pending(env) {
+            return None;
+        }
+        let exc = table(env)
+            .and_then(|t| t.exception_occurred)
+            .map(|f| f(env))
+            .unwrap_or(std::ptr::null_mut());
+        if let Some(clear) = table(env).and_then(|t| t.exception_clear) {
+            clear(env);
+        }
+        if exc.is_null() {
+            return Some("unknown".to_string());
+        }
+        let exc_class = get_object_class(env, exc);
+        if exc_class.is_null() {
+            delete_local_ref(env, exc);
+            return Some("unknown".to_string());
+        }
+        let class_class = get_object_class(env, exc_class);
+        let name = if !class_class.is_null() {
+            let get_name = get_method_id(env, class_class, "getName", "()Ljava/lang/String;");
+            if !get_name.is_null() {
+                let name_obj = call_object_method_a(env, exc_class, get_name, &[]);
+                let text = jstring_to_string(env, name_obj);
+                delete_local_ref(env, name_obj);
+                text
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        delete_local_ref(env, class_class);
+        delete_local_ref(env, exc_class);
+        delete_local_ref(env, exc);
+        Some(name.unwrap_or_else(|| "unknown".to_string()))
     }
 }
 
@@ -539,111 +633,191 @@ pub unsafe fn detach_current_thread(vm: *mut JavaVm) {
 // ---------------------------------------------------------------------------
 
 /// Opens `url` in the system browser (`Intent.ACTION_VIEW` + `startActivity`
-/// on the activity). `activity` is any object ref usable from `env`'s
-/// thread (a global ref is recommended). Returns false on any JNI failure
-/// (exceptions are cleared, local refs deleted).
+/// on the activity). Should be invoked on the main UI thread with `act.env`
+/// and a live `NativeActivity` reference. Returns `Err(BrowserOpenFailure)`
+/// with the failing stage and cleared exception class name (never the URL or
+/// exception message) on any JNI failure; all local refs are deleted.
 ///
 /// # Safety
-/// `env` must be valid for the calling thread and `activity` a live ref
-/// to the `NativeActivity` instance usable from that thread.
+/// `env` must be valid for the calling thread (or null, reported as
+/// `stage=null_env`) and `activity` a live ref to the `NativeActivity`
+/// instance usable from that thread (or null, reported as `stage=null_activity`).
 #[cfg(target_os = "android")]
-pub unsafe fn open_browser(env: *mut JEnv, activity: JObject, url: &str) -> bool {
-    // SAFETY: env/activity validity is the caller's contract.
+pub unsafe fn open_browser(
+    env: *mut JEnv,
+    activity: JObject,
+    url: &str,
+) -> Result<(), BrowserOpenFailure> {
+    if env.is_null() {
+        return Err(BrowserOpenFailure::at("null_env"));
+    }
+    if activity.is_null() {
+        return Err(BrowserOpenFailure::at("null_activity"));
+    }
+    // SAFETY: env/activity non-null checked above; validity is the caller's contract.
     unsafe {
         let mut locals: Vec<JObject> = Vec::new();
-        let mut ok = true;
+        let result = (|| -> Result<(), BrowserOpenFailure> {
+            let find_class_checked = |name: &str, stage: &'static str| {
+                let Ok(c_name) = to_cstring(name) else {
+                    return Err(BrowserOpenFailure::at(stage));
+                };
+                let Some(f) = table(env).and_then(|t| t.find_class) else {
+                    return Err(BrowserOpenFailure::at(stage));
+                };
+                let class = f(env, c_name.as_ptr());
+                if exception_pending(env) {
+                    let exc = take_exception_class_name(env);
+                    delete_local_ref(env, class);
+                    return Err(BrowserOpenFailure::with_exception(stage, exc));
+                }
+                if class.is_null() {
+                    return Err(BrowserOpenFailure::at(stage));
+                }
+                Ok(class)
+            };
 
-        let intent_class = find_class(env, INTENT_CLASS);
-        if intent_class.is_null() {
-            ok = false;
-        }
-        if ok {
-            locals.push(intent_class);
-        }
-
-        // Uri.parse(url)
-        let mut uri: JObject = std::ptr::null_mut();
-        if ok {
-            let uri_class = find_class(env, URI_CLASS);
-            if uri_class.is_null() {
-                ok = false;
-            } else {
-                locals.push(uri_class);
-                let parse = get_static_method_id(env, uri_class, "parse", URI_PARSE_SIG);
-                let url_string = new_string_utf(env, url);
-                if parse.is_null() || url_string.is_null() {
-                    ok = false;
-                } else {
-                    uri = call_static_object_method_a(
-                        env,
-                        uri_class,
-                        parse,
-                        &[JValue { l: url_string }],
-                    );
-                    if uri.is_null() {
-                        ok = false;
+            let get_method_checked =
+                |class: JClass, name: &str, sig: &str, is_static: bool, stage: &'static str| {
+                    let (Ok(c_name), Ok(c_sig)) = (to_cstring(name), to_cstring(sig)) else {
+                        return Err(BrowserOpenFailure::at(stage));
+                    };
+                    let method = if is_static {
+                        let Some(f) = table(env).and_then(|t| t.get_static_method_id) else {
+                            return Err(BrowserOpenFailure::at(stage));
+                        };
+                        f(env, class, c_name.as_ptr(), c_sig.as_ptr())
                     } else {
-                        locals.push(uri);
+                        let Some(f) = table(env).and_then(|t| t.get_method_id) else {
+                            return Err(BrowserOpenFailure::at(stage));
+                        };
+                        f(env, class, c_name.as_ptr(), c_sig.as_ptr())
+                    };
+                    if exception_pending(env) {
+                        let exc = take_exception_class_name(env);
+                        return Err(BrowserOpenFailure::with_exception(stage, exc));
                     }
-                }
-                delete_local_ref(env, url_string);
-            }
-        }
-
-        // new Intent(ACTION_VIEW, uri)
-        let mut intent: JObject = std::ptr::null_mut();
-        if ok {
-            let init = get_method_id(env, intent_class, "<init>", INTENT_INIT_SIG);
-            let action = new_string_utf(env, INTENT_ACTION_VIEW);
-            let ctor = table(env).and_then(|t| t.new_object_a);
-            if init.is_null() || action.is_null() || ctor.is_none() {
-                ok = false;
-            } else if let Some(new_object_a) = ctor {
-                intent = new_object_a(
-                    env,
-                    intent_class,
-                    init,
-                    [JValue { l: action }, JValue { l: uri }].as_ptr(),
-                );
-                if intent.is_null() || exception_pending(env) {
-                    clear_pending_exception(env);
-                    if !intent.is_null() {
-                        delete_local_ref(env, intent);
-                        intent = std::ptr::null_mut();
+                    if method.is_null() {
+                        return Err(BrowserOpenFailure::at(stage));
                     }
-                    ok = false;
-                } else {
-                    locals.push(intent);
-                }
-            }
-            delete_local_ref(env, action);
-        }
+                    Ok(method)
+                };
 
-        // activity.startActivity(intent)
-        if ok {
+            let new_string_checked = |value: &str, stage: &'static str| {
+                let Ok(c_value) = to_cstring(value) else {
+                    return Err(BrowserOpenFailure::at(stage));
+                };
+                let Some(f) = table(env).and_then(|t| t.new_string_utf) else {
+                    return Err(BrowserOpenFailure::at(stage));
+                };
+                let s = f(env, c_value.as_ptr());
+                if exception_pending(env) {
+                    let exc = take_exception_class_name(env);
+                    delete_local_ref(env, s);
+                    return Err(BrowserOpenFailure::with_exception(stage, exc));
+                }
+                if s.is_null() {
+                    return Err(BrowserOpenFailure::at(stage));
+                }
+                Ok(s)
+            };
+
+            let intent_class = find_class_checked(INTENT_CLASS, "find_intent_class")?;
+            locals.push(intent_class);
+
+            let uri_class = find_class_checked(URI_CLASS, "find_uri_class")?;
+            locals.push(uri_class);
+
+            let parse = get_method_checked(
+                uri_class,
+                "parse",
+                URI_PARSE_SIG,
+                true,
+                "get_uri_parse_method",
+            )?;
+            let url_string = new_string_checked(url, "new_url_string")?;
+            locals.push(url_string);
+
+            let call_static_obj = table(env)
+                .and_then(|t| t.call_static_object_method_a)
+                .ok_or_else(|| BrowserOpenFailure::at("uri_parse"))?;
+            let uri = call_static_obj(env, uri_class, parse, [JValue { l: url_string }].as_ptr());
+            if exception_pending(env) {
+                let exc = take_exception_class_name(env);
+                delete_local_ref(env, uri);
+                return Err(BrowserOpenFailure::with_exception("uri_parse", exc));
+            }
+            if uri.is_null() {
+                return Err(BrowserOpenFailure::at("uri_parse"));
+            }
+            locals.push(uri);
+
+            let init = get_method_checked(
+                intent_class,
+                "<init>",
+                INTENT_INIT_SIG,
+                false,
+                "get_intent_init_method",
+            )?;
+            let action = new_string_checked(INTENT_ACTION_VIEW, "new_action_string")?;
+            locals.push(action);
+
+            let new_obj = table(env)
+                .and_then(|t| t.new_object_a)
+                .ok_or_else(|| BrowserOpenFailure::at("new_intent"))?;
+            let intent = new_obj(
+                env,
+                intent_class,
+                init,
+                [JValue { l: action }, JValue { l: uri }].as_ptr(),
+            );
+            if exception_pending(env) {
+                let exc = take_exception_class_name(env);
+                delete_local_ref(env, intent);
+                return Err(BrowserOpenFailure::with_exception("new_intent", exc));
+            }
+            if intent.is_null() {
+                return Err(BrowserOpenFailure::at("new_intent"));
+            }
+            locals.push(intent);
+
             let activity_class = get_object_class(env, activity);
-            if activity_class.is_null() {
-                ok = false;
-            } else {
-                locals.push(activity_class);
-                let start = get_method_id(
-                    env,
-                    activity_class,
-                    "startActivity",
-                    "(Landroid/content/Intent;)V",
-                );
-                if start.is_null()
-                    || !call_void_method_a(env, activity, start, &[JValue { l: intent }])
-                {
-                    ok = false;
-                }
+            if exception_pending(env) {
+                let exc = take_exception_class_name(env);
+                delete_local_ref(env, activity_class);
+                return Err(BrowserOpenFailure::with_exception(
+                    "get_activity_class",
+                    exc,
+                ));
             }
-        }
+            if activity_class.is_null() {
+                return Err(BrowserOpenFailure::at("get_activity_class"));
+            }
+            locals.push(activity_class);
+
+            let start = get_method_checked(
+                activity_class,
+                "startActivity",
+                "(Landroid/content/Intent;)V",
+                false,
+                "get_start_activity_method",
+            )?;
+            let call_void = table(env)
+                .and_then(|t| t.call_void_method_a)
+                .ok_or_else(|| BrowserOpenFailure::at("start_activity"))?;
+            call_void(env, activity, start, [JValue { l: intent }].as_ptr());
+            if exception_pending(env) {
+                let exc = take_exception_class_name(env);
+                return Err(BrowserOpenFailure::with_exception("start_activity", exc));
+            }
+            Ok(())
+        })();
 
         for local in locals {
             delete_local_ref(env, local);
         }
-        ok && !clear_pending_exception(env)
+        let _ = clear_pending_exception(env);
+        result
     }
 }
 
@@ -1259,10 +1433,26 @@ mod tests {
 
     #[test]
     fn intent_constants_are_well_formed() {
-        assert_eq!(INTENT_ACTION_VIEW, "android.content.Intent.ACTION_VIEW");
+        // Verified against android-35/android.jar via javap -constants.
+        assert_eq!(INTENT_ACTION_VIEW, "android.intent.action.VIEW");
         assert_eq!(INTENT_CLASS, "android/content/Intent");
         assert_eq!(URI_CLASS, "android/net/Uri");
-        assert!(INTENT_INIT_SIG.contains("Landroid/net/Uri;"));
+        assert_eq!(INTENT_INIT_SIG, "(Ljava/lang/String;Landroid/net/Uri;)V");
+        assert_eq!(URI_PARSE_SIG, "(Ljava/lang/String;)Landroid/net/Uri;");
+    }
+
+    #[test]
+    fn browser_open_failure_formats_stage_and_exception_class() {
+        let plain = BrowserOpenFailure::at("null_env");
+        assert_eq!(plain.to_string(), "stage=null_env");
+        let exc = BrowserOpenFailure::with_exception(
+            "start_activity",
+            Some("android.content.ActivityNotFoundException".to_string()),
+        );
+        assert_eq!(
+            exc.to_string(),
+            "stage=start_activity exception=android.content.ActivityNotFoundException"
+        );
     }
 
     #[test]
