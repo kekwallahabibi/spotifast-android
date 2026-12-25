@@ -244,7 +244,7 @@ impl SpotifyClient {
     ///
     /// Returns whether tokens were found; a missing file is not an error.
     pub fn restore_persisted_session(&self) -> Result<bool, SpotifyError> {
-        if retry_pending_logout(&self.data_dir) {
+        if self.retry_pending_logout() {
             // The user signed out but deletion keeps failing: never restore
             // the grant in the meantime.
             return Ok(false);
@@ -286,7 +286,7 @@ impl SpotifyClient {
     pub fn reconcile_persisted_session(&self) -> Result<(), SpotifyError> {
         // Another activity may have retired the cache namespace.
         self.cache.refresh_namespace();
-        if retry_pending_logout(&self.data_dir) {
+        if self.retry_pending_logout() {
             self.clear_account_state();
             self.unpersisted_grant
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1044,6 +1044,12 @@ impl SpotifyClient {
     fn lock<'a, T>(&self, mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
         mutex.lock().unwrap_or_else(|poison| poison.into_inner())
     }
+
+    /// Serializes a pending sign-out cleanup with this client's commits.
+    fn retry_pending_logout(&self) -> bool {
+        let _session = self.lock(&self.session_lock);
+        retry_pending_logout_at(&self.data_dir)
+    }
 }
 
 fn profile_path(data_dir: &Path) -> PathBuf {
@@ -1112,7 +1118,7 @@ fn logout_pending(data_dir: &Path) -> bool {
 /// still pending. A login in progress owns the PKCE file and is never deleted
 /// by a full sign-out retry, while a grant-only cleanup retry runs regardless
 /// of that pending authorization and never touches it.
-fn retry_pending_logout(data_dir: &Path) -> bool {
+fn retry_pending_logout_at(data_dir: &Path) -> bool {
     if !logout_pending(data_dir) {
         return false;
     }
@@ -1121,10 +1127,15 @@ fn retry_pending_logout(data_dir: &Path) -> bool {
         Ok(LOGOUT_MARKER_GRANT_ONLY)
     );
     if grant_only {
-        let _ = finish_grant_cleanup(data_dir);
+        // Revalidate immediately before deleting: a callback may have saved a
+        // fresh grant after the marker was written (a newer tokens.bin retires
+        // the marker in logout_pending).
+        if logout_pending(data_dir) {
+            let _ = finish_grant_cleanup(data_dir);
+        }
     } else {
         let pkce_pending = !matches!(auth::load_pending_pkce(data_dir), Ok(None));
-        if !pkce_pending {
+        if !pkce_pending && logout_pending(data_dir) {
             let _ = finish_logout(data_dir);
         }
     }
@@ -1852,10 +1863,40 @@ mod tests {
             .unwrap();
         assert!(logout_pending(data_dir));
 
-        assert!(!retry_pending_logout(data_dir));
+        assert!(!retry_pending_logout_at(data_dir));
         assert!(!data_dir.join("profile.bin").exists());
         assert!(!logout_marker_path(data_dir).exists());
         assert_eq!(auth::load_pending_pkce(data_dir).unwrap(), Some(attempt));
+    }
+
+    #[test]
+    fn grant_only_retry_does_not_delete_a_newly_committed_grant() {
+        let dir = TempDir::new("client-grant-only-new-grant");
+        let data_dir = dir.path();
+        let attempt = PkceChallenge::generate().unwrap();
+        auth::save_pending_pkce(data_dir, &attempt).unwrap();
+        secure_file::write_atomic_private(&logout_marker_path(data_dir), LOGOUT_MARKER_GRANT_ONLY)
+            .unwrap();
+        // The callback commits a fresh grant after the marker was written.
+        let fresh = AuthTokens {
+            access_token: "FRESH".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        auth::save_tokens(data_dir, &fresh).unwrap();
+        let profile = UserProfile {
+            id: "user-1".into(),
+            display_name: "User One".into(),
+        };
+        save_profile(data_dir, &profile).unwrap();
+
+        assert!(!retry_pending_logout_at(data_dir));
+        assert_eq!(auth::load_tokens(data_dir).unwrap(), Some(fresh));
+        assert_eq!(load_profile(data_dir).unwrap(), Some(profile));
+        assert_eq!(auth::load_pending_pkce(data_dir).unwrap(), Some(attempt));
+        assert!(!logout_marker_path(data_dir).exists());
     }
 
     #[test]
