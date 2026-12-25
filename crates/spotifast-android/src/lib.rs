@@ -595,6 +595,10 @@ impl PasteInputGate {
     fn consume_retired_resolution(&mut self) -> bool {
         if self.retired_resolutions > 0 {
             self.retired_resolutions -= 1;
+            // A retired read that returned no text sends its completion
+            // without a preceding PasteText; keep the paired counters in
+            // step so the next real paste is not mistaken for the retired one.
+            self.retired_texts = self.retired_texts.saturating_sub(1);
             true
         } else {
             false
@@ -2430,6 +2434,8 @@ mod platform {
                             press_since = None;
                             press_handled = false;
                             paste_gate.clear();
+                            actions
+                                .retain(|action| !matches!(action, PlatformAction::ReadClipboard));
                         }
                         Command::Destroy => {
                             destroyed = true;
@@ -2505,6 +2511,9 @@ mod platform {
                                 press_since = None;
                                 press_handled = false;
                                 paste_gate.clear();
+                                actions.retain(|action| {
+                                    !matches!(action, PlatformAction::ReadClipboard)
+                                });
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
@@ -2514,6 +2523,9 @@ mod platform {
                                 press_since = None;
                                 press_handled = false;
                                 paste_gate.clear();
+                                actions.retain(|action| {
+                                    !matches!(action, PlatformAction::ReadClipboard)
+                                });
                                 actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
                             }
                         }
@@ -2942,6 +2954,13 @@ mod tests {
         assert!(gate.consume_retired_text());
         assert!(!gate.consume_retired_text());
         assert!(gate.consume_retired_resolution());
+        assert!(!gate.consume_retired_resolution());
+        // A retired read that returned no text sends only its completion:
+        // consuming it must not leave a stale text retirement behind.
+        gate.note_read_requested();
+        gate.clear();
+        assert!(gate.consume_retired_resolution());
+        assert!(!gate.consume_retired_text());
         assert!(!gate.consume_retired_resolution());
     }
 

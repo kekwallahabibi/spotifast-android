@@ -1205,6 +1205,9 @@ pub struct SpotifastApp {
     client_text_x: f32,
     /// Maximum width the Client ID text is drawn in (see `search_text_max_w`).
     client_text_max_w: f32,
+    /// This instance changed the Client ID since the last successful save;
+    /// account-transition resets only persist changes this instance owns.
+    client_id_edited: bool,
     /// Recent explicit Copies/Cuts, restored if their platform clipboard
     /// write fails (matched by sequence id).
     clipboard_undos: Vec<ClipboardUndo>,
@@ -1352,6 +1355,7 @@ impl SpotifastApp {
             client_edit: TextEditState::default(),
             client_edit_epoch: 0,
             client_text_x: 0.0,
+            client_id_edited: false,
             client_text_max_w: 0.0,
             clipboard_undos: Vec::new(),
             next_clipboard_seq: 0,
@@ -1522,8 +1526,19 @@ impl SpotifastApp {
         match field {
             TextField::ClientId => {
                 let non_empty = !text.trim().is_empty();
+                let changed = text != self.spotify.client_id();
                 self.spotify
                     .update_settings(|settings| settings.client_id = text);
+                if changed {
+                    self.client_id_edited = true;
+                    // The authorize URL and the callback exchange bind the
+                    // Client ID used at launch: changing it afterwards would
+                    // let a fresh callback Activity redeem the code under a
+                    // different ID. Invalidate the pending attempt instead.
+                    if self.pending_login_state.is_some() {
+                        self.retire_browser_attempt();
+                    }
+                }
                 if non_empty {
                     self.client_id_hint = false;
                 }
@@ -1821,8 +1836,10 @@ impl SpotifastApp {
             .rposition(|undo| undo.seq == seq)
         {
             let undo = self.clipboard_undos.remove(index);
-            if undo.is_cut && undo.field == TextField::ClientId && !self.client_id_focused {
-                self.persist_settings();
+            if undo.is_cut && undo.field == TextField::ClientId {
+                // Complete any save deferred while this Cut was in flight,
+                // even if the field was refocused since Done.
+                let _ = self.persist_settings();
             }
         }
     }
@@ -1831,11 +1848,15 @@ impl SpotifastApp {
     /// the soft keyboard if one of them was focused.
     fn reset_text_editing_for_account_change(&mut self) {
         let had_focus = self.client_id_focused || self.search_focused;
-        // Persist before dropping recovery records: a pending Cut saves the
-        // pre-Cut value (see persist_settings). Retain pending Client ID Cut
+        // Persist only changes this instance owns: an older Activity that
+        // never edited the Client ID must not overwrite newer shared
+        // settings with its stale snapshot. A pending Cut saves the pre-Cut
+        // value (see persist_settings). Retain pending Client ID Cut
         // completion records so their outcome can still complete the deferred
         // save; focus/selection reset below prevents any selection restore.
-        let _ = self.persist_settings();
+        if self.client_id_edited {
+            let _ = self.persist_settings();
+        }
         self.clipboard_undos
             .retain(|undo| undo.field == TextField::ClientId && undo.is_cut);
         self.set_client_id_focused(false);
@@ -2453,38 +2474,42 @@ impl SpotifastApp {
         // While a Client ID Cut write is still in flight, saving would commit
         // the shortened text before the platform outcome is known: if the
         // Activity dies in that window the cut text would be lost everywhere.
-        // Save every setting with the pre-Cut Client ID substituted instead,
-        // so independent settings stay durable and disk never holds the
-        // provisional deletion. The write acknowledgement (success) or the
-        // failure restoration persists the final value. R-AND-9.
-        let current = self.spotify.client_id();
-        let pending_cut = self
+        // Save a snapshot with the baseline Client ID from before the earliest
+        // pending Cut substituted instead, so independent settings stay
+        // durable and disk never holds the provisional deletion. Shared
+        // runtime configuration is never mutated. The write acknowledgement
+        // (success) or the failure restoration persists the final value.
+        // R-AND-9.
+        let baseline = self
             .clipboard_undos
             .iter()
-            .rposition(|undo| {
-                undo.field == TextField::ClientId && undo.is_cut && undo.post_text == current
-            })
-            .map(|index| self.clipboard_undos[index].text.clone());
-        if let Some(pre_cut) = pending_cut {
-            self.spotify
-                .update_settings(|settings| settings.client_id = pre_cut);
-            let saved = self.spotify.save_settings();
-            self.spotify
-                .update_settings(|settings| settings.client_id = current);
-            match saved {
-                Ok(()) => self.settings_error = None,
-                Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
-            }
-            return SettingsSave::DeferredCut;
-        }
-        match self.spotify.save_settings() {
+            .filter(|undo| undo.field == TextField::ClientId && undo.is_cut)
+            .min_by_key(|undo| undo.seq)
+            .map(|undo| undo.text.clone());
+        let saved = if let Some(baseline) = &baseline {
+            let mut snapshot = self.spotify.settings();
+            snapshot.client_id = baseline.clone();
+            self.spotify.save_settings_snapshot(&snapshot)
+        } else {
+            self.spotify.save_settings()
+        };
+        match saved {
             Ok(()) => {
                 self.settings_error = None;
-                SettingsSave::Saved
+                if baseline.is_none() {
+                    self.client_id_edited = false;
+                    SettingsSave::Saved
+                } else {
+                    SettingsSave::DeferredCut
+                }
             }
             Err(err) => {
                 self.settings_error = Some(format!("Could not save settings: {err}"));
-                SettingsSave::Saved
+                if baseline.is_none() {
+                    SettingsSave::Saved
+                } else {
+                    SettingsSave::DeferredCut
+                }
             }
         }
     }
@@ -8191,9 +8216,56 @@ mod tests {
         assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
         assert_eq!(app.spotify.client_id(), "");
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+
+        // A second Cut before the first settles: the disk baseline stays the
+        // value before the earliest pending Cut.
+        for ch in "xy".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq2 = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("second cut emits WriteClipboard");
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+
+        // The first acknowledgement completes only its own deferral: disk
+        // advances to the second Cut's pre-Cut value.
         app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "xy");
+
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq2));
         assert_eq!(app.persist_settings(), SettingsSave::Saved);
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn client_id_change_invalidates_pending_login_attempt() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.pending_login_state = Some("state-1".to_string());
+        app.pending_authorize_url = Some(AuthorizeUrl::new(
+            "https://accounts.spotify.com/authorize?state=1",
+        ));
+        // Editing the Client ID after launch invalidates the attempt so a
+        // callback Activity cannot redeem the code under a different ID.
+        app.handle_input(InputEvent::TextInput('d'));
+        assert_eq!(app.spotify.client_id(), "abcd");
+        assert_eq!(app.pending_login_state, None);
+        assert_eq!(app.pending_authorize_url, None);
     }
 
     #[test]

@@ -736,6 +736,13 @@ impl SpotifyClient {
         SettingsStore::save(&self.data_dir, &self.settings())
     }
 
+    /// Persists a caller-provided settings snapshot without touching shared
+    /// runtime configuration (the snapshot is saved as given, atomically
+    /// under the store's own serialization).
+    pub fn save_settings_snapshot(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        SettingsStore::save(&self.data_dir, settings)
+    }
+
     /// Live search through the Web API.
     pub fn search_live(
         &self,
