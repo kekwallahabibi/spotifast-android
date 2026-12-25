@@ -546,6 +546,14 @@ impl PasteInputGate {
         self.pending = false;
     }
 
+    /// Drops the pending flag and every deferred event (e.g. the session
+    /// changed while a paste was in flight: queued keystrokes must not be
+    /// replayed into the new session).
+    fn clear(&mut self) {
+        self.pending = false;
+        self.deferred.clear();
+    }
+
     fn pop_deferred(&mut self) -> Option<InputEvent> {
         self.deferred.pop_front()
     }
@@ -2367,6 +2375,10 @@ mod platform {
                             // The activity underneath a callback instance must
                             // pick up the persisted login on return.
                             app.on_resume();
+                            // A session change invalidates input queued behind
+                            // an in-flight paste: never replay it into the
+                            // newly adopted session.
+                            paste_gate.clear();
                         }
                         Command::Destroy => {
                             destroyed = true;
@@ -2425,11 +2437,13 @@ mod platform {
                             if deep_links.accept(&uri) {
                                 discard_pending_browser_urls(&pending_browser_urls);
                                 retire_buffered_browser_actions(&mut actions);
+                                paste_gate.clear();
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
                         Command::CallbackRejected => {
                             if deep_links.accept_rejection() {
+                                paste_gate.clear();
                                 actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
                             }
                         }
@@ -2840,6 +2854,15 @@ mod tests {
             gate.take_deferred(),
             vec![InputEvent::TextInput('b'), InputEvent::BackKey]
         );
+        // A session change clears the gate: nothing replays into the new
+        // session, and later input is no longer deferred.
+        gate.note_read_requested();
+        gate.defer(InputEvent::TextInput('c'));
+        gate.clear();
+        assert!(!gate.is_pending());
+        assert!(!gate.has_deferred());
+        assert_eq!(gate.pop_deferred(), None);
+        assert!(!gate.should_defer(&InputEvent::TextInput('d')));
     }
 
     #[test]

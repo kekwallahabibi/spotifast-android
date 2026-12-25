@@ -1802,14 +1802,18 @@ impl SpotifastApp {
         self.dirty = true;
     }
 
-    /// Drops the recovery record of a successful platform clipboard write.
+    /// Drops the recovery record of a successful platform clipboard write and
+    /// completes any save deferred while that Cut was in flight.
     fn acknowledge_clipboard_write(&mut self, seq: u64) {
         if let Some(index) = self
             .clipboard_undos
             .iter()
             .rposition(|undo| undo.seq == seq)
         {
-            self.clipboard_undos.remove(index);
+            let undo = self.clipboard_undos.remove(index);
+            if undo.is_cut && undo.field == TextField::ClientId && !self.client_id_focused {
+                self.persist_settings();
+            }
         }
     }
 
@@ -1817,8 +1821,10 @@ impl SpotifastApp {
     /// the soft keyboard if one of them was focused.
     fn reset_text_editing_for_account_change(&mut self) {
         let had_focus = self.client_id_focused || self.search_focused;
-        self.clipboard_undos.clear();
+        // Persist before dropping recovery records: a pending Cut defers the
+        // save (see persist_settings), leaving the pre-Cut value on disk.
         self.persist_settings();
+        self.clipboard_undos.clear();
         self.set_client_id_focused(false);
         self.set_search_focused(false);
         if had_focus {
@@ -2431,6 +2437,19 @@ impl SpotifastApp {
     ///
     /// Failure is surfaced in the settings feedback row, never swallowed.
     fn persist_settings(&mut self) {
+        // While a Client ID Cut write is still in flight, saving would commit
+        // the shortened text before the platform outcome is known: if the
+        // Activity dies in that window the cut text would be lost everywhere.
+        // Defer the save; the write acknowledgement (success) or the failure
+        // restoration persists the final value. R-AND-9.
+        let pending_cut = self.clipboard_undos.iter().any(|undo| {
+            undo.field == TextField::ClientId
+                && undo.is_cut
+                && undo.post_text == self.spotify.client_id()
+        });
+        if pending_cut {
+            return;
+        }
         match self.spotify.save_settings() {
             Ok(()) => self.settings_error = None,
             Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
@@ -8042,6 +8061,11 @@ mod tests {
         for ch in "abc-123".chars() {
             app.handle_input(InputEvent::TextInput(ch));
         }
+        // Persist the typed ID first so the on-disk value is the pre-Cut one.
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
         app.handle_input(InputEvent::SelectAllRequest);
         let actions = app.handle_input(InputEvent::CutRequest);
         let seq = actions
@@ -8054,12 +8078,47 @@ mod tests {
         assert_eq!(app.spotify.client_id(), "");
         app.handle_input(InputEvent::BackKey);
         assert!(!app.client_id_focused);
-        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+        // The unfocus save is deferred while the Cut write is in flight: the
+        // on-disk value is still the pre-Cut ID.
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
         // The delayed write failure restores the text and persists it, so a
         // restart keeps the recovered Client ID.
         app.handle_input(InputEvent::ClipboardWriteFailed(seq));
         assert_eq!(app.spotify.client_id(), "abc-123");
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+    }
+
+    #[test]
+    fn client_id_cut_success_after_unfocus_persists_shortened_value() {
+        let dir = TestDir::new("cut-success-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        // The success acknowledgement completes the deferred save.
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
     }
 
     #[test]
