@@ -151,7 +151,7 @@ impl WorkError {
                     fixed("Spotify returned no login code. Try again.")
                 } else if message.starts_with("token endpoint rejected the login") {
                     fixed("Login failed. Check Client ID and redirect URI.")
-                } else if message.starts_with("access_denied") {
+                } else if message.starts_with("OAuth provider error: access_denied") {
                     fixed("Spotify login was cancelled. Tap Log in to retry.")
                 } else {
                     // Token-endpoint payload problems and other auth
@@ -865,8 +865,18 @@ mod tests {
             ),
             (
                 // `error_description` is attacker-chosen text.
-                SpotifyError::Auth("access_denied: User denied access".into()),
+                SpotifyError::Auth(
+                    "OAuth provider error: access_denied: User denied access".into(),
+                ),
                 "Spotify login was cancelled. Tap Log in to retry.",
+            ),
+            (
+                // A provider error value cannot impersonate an internal
+                // troubleshooting prefix (R-UI-1).
+                SpotifyError::Auth(
+                    "OAuth provider error: token endpoint rejected the login (400)".into(),
+                ),
+                "Login failed. Tap Log in again.",
             ),
             (
                 // A description cannot select another branch: only the
