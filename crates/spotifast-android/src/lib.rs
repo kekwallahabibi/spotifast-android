@@ -19,6 +19,8 @@ pub mod jni;
 
 use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
 
+#[cfg(any(target_os = "android", test))]
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ffi::{
@@ -501,6 +503,56 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     }
 }
 
+/// Orders input events behind an in-flight explicit paste: events that arrive
+/// between the paste request and its clipboard result are deferred and later
+/// replayed in FIFO order. Released by `Command::PasteResolved` on success or
+/// by [`Self::on_read_dispatch_failed`] if the self-pipe write itself failed.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct PasteInputGate {
+    pending: bool,
+    deferred: VecDeque<InputEvent>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl PasteInputGate {
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    fn should_defer(&self, event: &InputEvent) -> bool {
+        self.pending && !matches!(event, InputEvent::PasteText(_))
+    }
+
+    fn defer(&mut self, event: InputEvent) {
+        self.deferred.push_back(event);
+    }
+
+    fn note_read_requested(&mut self) {
+        self.pending = true;
+    }
+
+    fn on_paste_resolved(&mut self) {
+        self.pending = false;
+    }
+
+    fn on_read_dispatch_failed(&mut self) {
+        self.pending = false;
+    }
+
+    fn pop_deferred(&mut self) -> Option<InputEvent> {
+        self.deferred.pop_front()
+    }
+
+    fn take_deferred(&mut self) -> Vec<InputEvent> {
+        self.deferred.drain(..).collect()
+    }
+}
+
 #[cfg(target_os = "android")]
 mod platform {
     use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp};
@@ -521,8 +573,8 @@ mod platform {
     use crate::{
         classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
         motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
-        DeepLinkDedup, GestureStep, ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
-        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
+        DeepLinkDedup, GestureStep, ImeInsetWatch, PasteInputGate, PlatformInsets, IME_CMD_HIDE,
+        IME_CMD_INSETS, IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
     };
     use jni_helpers::ClipboardSeam as _;
 
@@ -833,6 +885,7 @@ mod platform {
             activity: state.activity_global,
         };
         if clipboard.write_clipboard(&text) {
+            state.send(Command::Input(InputEvent::ClipboardWriteSucceeded(seq)));
             true
         } else {
             log_error("clipboard write failed: stage=set_primary_clip");
@@ -1628,7 +1681,8 @@ mod platform {
         ime_write: c_int,
         pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
         pending_clipboard_write: &Arc<Mutex<VecDeque<(u64, String)>>>,
-    ) {
+    ) -> bool {
+        let mut read_dispatch_failed = false;
         let mut ime = PipeImeSeam { act, ime_write };
         let mut browser = PipeBrowserSeam {
             vm,
@@ -1738,7 +1792,11 @@ mod platform {
                                         crate::dispatch_clipboard_write(action, &mut clipboard)
                                     };
                                     jni_helpers::detach_current_thread(vm);
-                                    if !ok {
+                                    if ok {
+                                        let _ = app.handle_input(
+                                            InputEvent::ClipboardWriteSucceeded(*seq),
+                                        );
+                                    } else {
                                         log_error("clipboard write failed: stage=set_primary_clip");
                                         report_failure = true;
                                     }
@@ -1762,6 +1820,7 @@ mod platform {
                             unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
                         if written != 1 {
                             log_error("paste request write failed");
+                            read_dispatch_failed = true;
                         }
                     } else {
                         // No self-pipe: run the read through the same
@@ -1801,6 +1860,7 @@ mod platform {
                 }
             }
         }
+        read_dispatch_failed
     }
 
     /// Delivers one input event to the app, updating the long-press tracking
@@ -2145,8 +2205,7 @@ mod platform {
             // asynchronous clipboard read resolved: they run in order after the
             // paste result instead of overtaking it (e.g. Enter unfocusing the
             // field before PasteText arrives).
-            let mut deferred_inputs: VecDeque<InputEvent> = VecDeque::new();
-            let mut paste_pending = false;
+            let mut paste_gate = PasteInputGate::default();
 
             while !destroyed {
                 let now = Instant::now();
@@ -2185,6 +2244,16 @@ mod platform {
                 let mut commands: Vec<Command> = Vec::new();
                 while let Ok(command) = rx.try_recv() {
                     commands.push(command);
+                }
+                if !paste_gate.is_pending() && paste_gate.has_deferred() {
+                    // A read dispatch failure released the gate: replay the
+                    // deferred input in FIFO order before newer commands.
+                    let deferred: Vec<Command> = paste_gate
+                        .take_deferred()
+                        .into_iter()
+                        .map(Command::Input)
+                        .collect();
+                    commands.splice(0..0, deferred);
                 }
                 for command in commands {
                     match command {
@@ -2268,8 +2337,8 @@ mod platform {
                             destroyed = true;
                         }
                         Command::Input(event) => {
-                            if paste_pending && !matches!(&event, InputEvent::PasteText(_)) {
-                                deferred_inputs.push_back(event);
+                            if paste_gate.should_defer(&event) {
+                                paste_gate.defer(event);
                                 continue;
                             }
                             let read_requested = deliver_input_event(
@@ -2281,13 +2350,13 @@ mod platform {
                                 now,
                             );
                             if read_requested && ime_write >= 0 {
-                                paste_pending = true;
+                                paste_gate.note_read_requested();
                             }
                             if ime_write < 0 && !actions.is_empty() {
                                 // No self-pipe: clipboard reads/writes run
                                 // synchronously on this thread, so dispatch each
                                 // command's actions before later input commands.
-                                dispatch_actions(
+                                let _ = dispatch_actions(
                                     &actions,
                                     &mut app,
                                     act,
@@ -2301,10 +2370,10 @@ mod platform {
                             }
                         }
                         Command::PasteResolved => {
-                            paste_pending = false;
+                            paste_gate.on_paste_resolved();
                             // Run only the events that arrived before/behind this
                             // paste, stopping again at the next paste request.
-                            while let Some(event) = deferred_inputs.pop_front() {
+                            while let Some(event) = paste_gate.pop_deferred() {
                                 let read_requested = deliver_input_event(
                                     &mut app,
                                     event,
@@ -2314,7 +2383,7 @@ mod platform {
                                     now,
                                 );
                                 if read_requested && ime_write >= 0 {
-                                    paste_pending = true;
+                                    paste_gate.note_read_requested();
                                     break;
                                 }
                             }
@@ -2356,11 +2425,11 @@ mod platform {
                         .any(|action| matches!(action, PlatformAction::ReadClipboard))
                 {
                     // A clipboard read is in flight: keep later input behind it.
-                    paste_pending = true;
+                    paste_gate.note_read_requested();
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(
+                    let read_dispatch_failed = dispatch_actions(
                         &actions,
                         &mut app,
                         act,
@@ -2370,6 +2439,11 @@ mod platform {
                         &pending_browser_urls,
                         &pending_clipboard_write,
                     );
+                    if read_dispatch_failed {
+                        // The read never reached the main thread, so no
+                        // PasteResolved will come: release deferred input now.
+                        paste_gate.on_read_dispatch_failed();
+                    }
                     // An IME show/hide animates its inset: query once now
                     // (the pipe callback does that) and once after the
                     // animation would have settled.
@@ -2416,7 +2490,7 @@ mod platform {
                         // resume focus resets) are dispatched like input ones.
                         let pending = app.take_platform_actions();
                         if !pending.is_empty() {
-                            dispatch_actions(
+                            let _ = dispatch_actions(
                                 &pending,
                                 &mut app,
                                 act,
@@ -2697,6 +2771,37 @@ mod tests {
         assert_eq!(clipboard.written.len(), 1);
         // Debug redacts the copied text (R-SEC-3).
         assert!(!format!("{action:?}").contains("hello"));
+    }
+
+    #[test]
+    fn paste_gate_defers_and_releases_in_order_on_resolve_and_dispatch_failure() {
+        let mut gate = PasteInputGate::default();
+        assert!(!gate.should_defer(&InputEvent::BackKey));
+        gate.note_read_requested();
+        assert!(gate.is_pending());
+        assert!(gate.should_defer(&InputEvent::TextInput('a')));
+        assert!(gate.should_defer(&InputEvent::BackKey));
+        assert!(!gate.should_defer(&InputEvent::PasteText(ClipboardText::new("x"))));
+        gate.defer(InputEvent::TextInput('a'));
+        gate.defer(InputEvent::BackKey);
+        assert!(gate.has_deferred());
+        // Paste result releases deferred input in original FIFO order.
+        gate.on_paste_resolved();
+        assert!(!gate.is_pending());
+        assert_eq!(gate.pop_deferred(), Some(InputEvent::TextInput('a')));
+        assert_eq!(gate.pop_deferred(), Some(InputEvent::BackKey));
+        assert_eq!(gate.pop_deferred(), None);
+        // A failed read dispatch also releases the gate (no PasteResolved
+        // will arrive) and keeps the deferred order.
+        gate.note_read_requested();
+        gate.defer(InputEvent::TextInput('b'));
+        gate.defer(InputEvent::BackKey);
+        gate.on_read_dispatch_failed();
+        assert!(!gate.is_pending());
+        assert_eq!(
+            gate.take_deferred(),
+            vec![InputEvent::TextInput('b'), InputEvent::BackKey]
+        );
     }
 
     #[test]

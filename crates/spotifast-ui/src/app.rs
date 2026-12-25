@@ -261,6 +261,10 @@ pub enum InputEvent {
     /// `seq` to the clipboard. Carries no text (R-SEC-4): the UI keeps the
     /// pending edit state and restores it when the sequence matches.
     ClipboardWriteFailed(u64),
+    /// The platform wrote the explicit Copy/Cut identified by `seq`; the UI
+    /// drops the matching recovery record so pending records stay bounded by
+    /// the platform's write queue.
+    ClipboardWriteSucceeded(u64),
 }
 
 /// Login state of the Spotify account backing the UI.
@@ -595,8 +599,9 @@ struct ClipboardUndo {
     message: &'static str,
 }
 
-/// Pending clipboard undo entries are bounded: only the most recent
-/// unacknowledged Copies/Cuts can still be restored.
+/// Pending clipboard undo entries are bounded to match the platform's
+/// pending-write FIFO (`MAX_PENDING_CLIPBOARD_WRITES`): a new Copy/Cut is
+/// rejected while the queue is full, so no pending recovery record is evicted.
 const MAX_PENDING_CLIPBOARD_UNDOS: usize = 8;
 
 fn char_count(text: &str) -> usize {
@@ -1640,6 +1645,11 @@ impl SpotifastApp {
         let Some(field) = self.editable_field() else {
             return Vec::new();
         };
+        if self.clipboard_undos.len() >= MAX_PENDING_CLIPBOARD_UNDOS {
+            self.live_status = Some("Clipboard busy, try again".to_string());
+            self.dirty = true;
+            return Vec::new();
+        }
         let text = self.field_text(field);
         let edit = self.edit_state_mut(field);
         edit.clamp(char_count(&text));
@@ -1683,6 +1693,11 @@ impl SpotifastApp {
         let Some(field) = self.editable_field() else {
             return Vec::new();
         };
+        if self.clipboard_undos.len() >= MAX_PENDING_CLIPBOARD_UNDOS {
+            self.live_status = Some("Clipboard busy, try again".to_string());
+            self.dirty = true;
+            return Vec::new();
+        }
         let pre_text = self.field_text(field);
         let mut text = pre_text.clone();
         let edit = self.edit_state_mut(field);
@@ -1758,11 +1773,11 @@ impl SpotifastApp {
         };
         let undo = self.clipboard_undos.remove(index);
         self.live_status = Some(undo.message.to_string());
-        if self.field_text(undo.field) == undo.post_text {
+        if self.field_text(undo.field) == undo.post_text
+            && self.edit_epoch(undo.field) == undo.post_epoch
+        {
             if self.editable_field() == Some(undo.field) {
-                if self.edit_epoch(undo.field) == undo.post_epoch
-                    && *self.edit_state(undo.field) == undo.post_edit
-                {
+                if *self.edit_state(undo.field) == undo.post_edit {
                     if undo.is_cut {
                         self.set_field_text(undo.field, undo.text);
                     }
@@ -1780,6 +1795,17 @@ impl SpotifastApp {
             }
         }
         self.dirty = true;
+    }
+
+    /// Drops the recovery record of a successful platform clipboard write.
+    fn acknowledge_clipboard_write(&mut self, seq: u64) {
+        if let Some(index) = self
+            .clipboard_undos
+            .iter()
+            .rposition(|undo| undo.seq == seq)
+        {
+            self.clipboard_undos.remove(index);
+        }
     }
 
     /// Resets both fields' editing state on an account transition and drops
@@ -1986,6 +2012,9 @@ impl SpotifastApp {
             }
             InputEvent::ClipboardWriteFailed(seq) => {
                 self.restore_after_clipboard_failure(seq);
+            }
+            InputEvent::ClipboardWriteSucceeded(seq) => {
+                self.acknowledge_clipboard_write(seq);
             }
             InputEvent::SelectAllRequest => {
                 self.select_all_in_field();
@@ -7819,6 +7848,105 @@ mod tests {
         let _ = app.long_press_gesture();
         app.handle_input(InputEvent::PointerUp { x, y, time_ms: 600 });
         assert_eq!(app.search_edit.selection(), Some((0, 2)));
+    }
+
+    #[test]
+    fn cut_failure_after_edit_that_restores_text_does_not_restore_cut() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(app.search_query, "");
+        // Type and delete so the text returns to the post-Cut value, then
+        // unfocus: the intervening edit still invalidates Cut recovery.
+        app.handle_input(InputEvent::TextInput('x'));
+        assert_eq!(app.search_query, "x");
+        app.handle_input(InputEvent::Backspace);
+        assert_eq!(app.search_query, "");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.search_focused);
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.search_query, "");
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not cut to the clipboard")
+        );
+    }
+
+    #[test]
+    fn clipboard_admission_keeps_pending_cut_undo() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        for seq in 1..=7 {
+            app.handle_input(InputEvent::SelectAllRequest);
+            let actions = app.handle_input(InputEvent::CopyRequest);
+            assert_eq!(
+                actions,
+                vec![PlatformAction::WriteClipboard {
+                    text: ClipboardText::new("abc"),
+                    seq,
+                }]
+            );
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let cut_actions = app.handle_input(InputEvent::CutRequest);
+        let cut_seq = cut_actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(cut_seq, 8);
+        assert_eq!(app.search_query, "");
+        assert_eq!(app.clipboard_undos.len(), MAX_PENDING_CLIPBOARD_UNDOS);
+
+        // A ninth action is rejected before mutating, so the pending cut's
+        // undo record is never evicted.
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "zz".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.spotify.client_id(), "zz");
+        assert_eq!(app.client_edit.selection(), Some((0, 2)));
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Clipboard busy, try again")
+        );
+
+        // A success acknowledgement frees one slot for a new write.
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(1));
+        assert_eq!(app.clipboard_undos.len(), 7);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        assert!(matches!(
+            actions.as_slice(),
+            [PlatformAction::WriteClipboard { seq: 9, .. }]
+        ));
+        assert_eq!(app.clipboard_undos.len(), 8);
+
+        // The retained cut undo still recovers the removed Search text even
+        // though the field is unfocused and another field is active.
+        app.handle_input(InputEvent::ClipboardWriteFailed(cut_seq));
+        assert_eq!(app.search_query, "abc");
+        assert_eq!(app.clipboard_undos.len(), 7);
     }
 
     #[test]
