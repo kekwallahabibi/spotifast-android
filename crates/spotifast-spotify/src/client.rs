@@ -34,6 +34,11 @@ const PROFILE_FILE: &str = "profile.bin";
 /// It is the durable sign-out decision: a restart must not resurrect the
 /// grant the user signed out of.
 const LOGOUT_MARKER: &str = "logout_pending.marker";
+/// Marker value for a full sign-out (tokens, PKCE, profile).
+const LOGOUT_MARKER_FULL: &[u8] = b"1";
+/// Marker value for automatic cleanup of a rejected grant (tokens, profile
+/// only): a pending authorization owned by another client must survive.
+const LOGOUT_MARKER_GRANT_ONLY: &[u8] = b"grant";
 
 /// Unified Spotify client: instant cached reads, background refresh, live
 /// search and audio source resolution.
@@ -1104,14 +1109,24 @@ fn logout_pending(data_dir: &Path) -> bool {
 }
 
 /// Retries the deletion behind a pending sign-out; returns whether it is
-/// still pending. A login in progress owns the PKCE file and is never deleted.
+/// still pending. A login in progress owns the PKCE file and is never deleted
+/// by a full sign-out retry, while a grant-only cleanup retry runs regardless
+/// of that pending authorization and never touches it.
 fn retry_pending_logout(data_dir: &Path) -> bool {
     if !logout_pending(data_dir) {
         return false;
     }
-    let pkce_pending = !matches!(auth::load_pending_pkce(data_dir), Ok(None));
-    if !pkce_pending && delete_credentials(data_dir).is_ok() {
-        let _ = secure_file::remove_if_exists(&logout_marker_path(data_dir));
+    let grant_only = matches!(
+        std::fs::read(logout_marker_path(data_dir)).as_deref(),
+        Ok(LOGOUT_MARKER_GRANT_ONLY)
+    );
+    if grant_only {
+        let _ = finish_grant_cleanup(data_dir);
+    } else {
+        let pkce_pending = !matches!(auth::load_pending_pkce(data_dir), Ok(None));
+        if !pkce_pending {
+            let _ = finish_logout(data_dir);
+        }
     }
     logout_pending(data_dir)
 }
@@ -1122,18 +1137,19 @@ fn logout_marker_path(data_dir: &Path) -> PathBuf {
 
 /// Deletes every credential, recording a durable sign-out on failure.
 fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
-    finish_cleanup(data_dir, delete_credentials)
+    finish_cleanup(data_dir, delete_credentials, LOGOUT_MARKER_FULL)
 }
 
 /// Deletes the rejected grant's credentials, recording the durable sign-out
 /// marker on failure. A pending PKCE attempt owned by another client survives.
 fn finish_grant_cleanup(data_dir: &Path) -> Result<(), SpotifyError> {
-    finish_cleanup(data_dir, delete_grant_credentials)
+    finish_cleanup(data_dir, delete_grant_credentials, LOGOUT_MARKER_GRANT_ONLY)
 }
 
 fn finish_cleanup(
     data_dir: &Path,
     delete: impl FnOnce(&Path) -> Result<(), SpotifyError>,
+    marker_value: &'static [u8],
 ) -> Result<(), SpotifyError> {
     match delete(data_dir) {
         Ok(()) => {
@@ -1145,8 +1161,9 @@ fn finish_cleanup(
         }
         Err(err) => {
             // The marker keeps a restart from restoring what the user just
-            // signed out of, even though deletion failed.
-            match secure_file::write_atomic_private(&logout_marker_path(data_dir), b"1") {
+            // signed out of, even though deletion failed. Its value preserves
+            // whether the pending PKCE file belongs to this cleanup.
+            match secure_file::write_atomic_private(&logout_marker_path(data_dir), marker_value) {
                 Ok(()) => Err(SpotifyError::Auth(format!(
                     "credentials could not be deleted ({err}); sign-out is remembered, retry later"
                 ))),
@@ -1816,6 +1833,29 @@ mod tests {
         // Already known: no second /me request.
         assert!(client.recover_profile_if_missing().unwrap().is_some());
         assert_eq!(me_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn grant_only_sign_out_marker_retries_without_deleting_pending_pkce() {
+        let dir = TempDir::new("client-grant-only-retry");
+        let data_dir = dir.path();
+        let profile = UserProfile {
+            id: "user-1".into(),
+            display_name: "User One".into(),
+        };
+        save_profile(data_dir, &profile).unwrap();
+        let attempt = PkceChallenge::generate().unwrap();
+        auth::save_pending_pkce(data_dir, &attempt).unwrap();
+        // A previous grant-only cleanup failed after deleting the tokens:
+        // its durable marker carries the scope and the profile remains.
+        secure_file::write_atomic_private(&logout_marker_path(data_dir), LOGOUT_MARKER_GRANT_ONLY)
+            .unwrap();
+        assert!(logout_pending(data_dir));
+
+        assert!(!retry_pending_logout(data_dir));
+        assert!(!data_dir.join("profile.bin").exists());
+        assert!(!logout_marker_path(data_dir).exists());
+        assert_eq!(auth::load_pending_pkce(data_dir).unwrap(), Some(attempt));
     }
 
     #[test]
