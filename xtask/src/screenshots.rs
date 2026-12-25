@@ -443,7 +443,10 @@ pub fn run() -> Result<(), String> {
         return Err("13-search-selection.png: action chips are not in one row".to_string());
     }
     chips.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if chips.windows(2).any(|pair| pair[1].x - pair[0].x < 1.0) {
+    if chips
+        .windows(2)
+        .any(|pair| pair[1].x + 0.5 < pair[0].x + pair[0].w)
+    {
         return Err("13-search-selection.png: action chips overlap".to_string());
     }
     // Each chip's width must match its label (+ horizontal padding), and its

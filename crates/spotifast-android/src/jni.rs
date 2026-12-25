@@ -54,8 +54,15 @@ pub const CLIPDATA_NEW_PLAIN_TEXT_SIG: &str =
 pub const CLIPBOARD_SET_PRIMARY_CLIP_SIG: &str = "(Landroid/content/ClipData;)V";
 /// `ClipData` class name for the static `newPlainText` factory.
 pub const CLIPDATA_CLASS: &str = "android/content/ClipData";
-/// Upper bound on clipboard text bytes copied into Rust from JNI (Rule 5).
+/// Upper bound on clipboard text bytes (standard UTF-8) exchanged with the
+/// clipboard in either direction (Rule 5).
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+/// Raw modified-UTF-8 bytes the read path may copy for `MAX_CLIPBOARD_BYTES`
+/// of decoded text: MUTF-8 is at most 2x standard UTF-8 (NUL is `C0 80`;
+/// supplementary chars are 1.5x), so the decoded result is then capped at
+/// `MAX_CLIPBOARD_BYTES` to match the write path's budget.
+#[cfg(any(target_os = "android", test))]
+const MAX_CLIPBOARD_MUTF8_BYTES: usize = MAX_CLIPBOARD_BYTES * 2;
 
 /// Platform seam for reading the primary clipboard on explicit user paste
 /// (allows unit tests on Linux to assert paste dispatch without a JVM).
@@ -1377,8 +1384,8 @@ pub unsafe fn read_clipboard_text(env: *mut JEnv, activity: JObject) -> Option<S
                 return None;
             }
             locals.push(text_obj);
-            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_BYTES)?;
-            Some(text)
+            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_MUTF8_BYTES)?;
+            Some(truncate_utf8_bytes(text, MAX_CLIPBOARD_BYTES))
         })();
         for local in locals {
             delete_local_ref(env, local);
@@ -1964,6 +1971,22 @@ mod tests {
             vec![0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]
         );
         assert!(!encode_modified_utf8("a\0b").contains(&0));
+    }
+
+    #[test]
+    fn modified_utf8_read_budget_covers_the_decoded_clipboard_budget() {
+        // 800 emoji are 3200 standard UTF-8 bytes (inside the 4096 budget)
+        // and 4800 MUTF-8 bytes; the read path must copy enough raw MUTF-8
+        // bytes to decode them all before applying the decoded cap.
+        let emoji = "\u{1F600}".repeat(800);
+        assert!(emoji.len() <= MAX_CLIPBOARD_BYTES);
+        let encoded = encode_modified_utf8(&emoji);
+        assert_eq!(encoded.len(), 4800);
+        assert!(encoded.len() <= MAX_CLIPBOARD_MUTF8_BYTES);
+        assert_eq!(decode_modified_utf8(&encoded), emoji);
+        // NUL is the worst case: 1 standard UTF-8 byte -> 2 MUTF-8 bytes.
+        let nuls = "\0".repeat(MAX_CLIPBOARD_BYTES);
+        assert_eq!(encode_modified_utf8(&nuls).len(), MAX_CLIPBOARD_MUTF8_BYTES);
     }
 
     #[test]

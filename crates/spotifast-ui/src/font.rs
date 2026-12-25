@@ -422,6 +422,46 @@ pub fn x_for_char_index(text: &str, char_idx: usize, scale: f32) -> f32 {
         .sum()
 }
 
+/// Char index of the drawn glyph whose advance span contains pen offset `x`,
+/// clamped to the drawn prefix (`visible_char_count`). Used by long-press
+/// word selection so pressing the right half of a glyph selects that glyph's
+/// word instead of the following character.
+pub fn glyph_index_at_x(text: &str, x: f32, max_width: f32, scale: f32) -> usize {
+    if scale <= 0.0 {
+        return 0;
+    }
+    let face = &advances()[0];
+    let mut pen = 0.0_f32;
+    let mut visible = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        match ch {
+            '\n' => {
+                pen = 0.0;
+                visible += 1;
+            }
+            '\r' => {
+                visible += 1;
+            }
+            _ => {
+                let Some(glyph) = face.glyph(ch) else {
+                    visible += 1;
+                    continue;
+                };
+                let advance = glyph.advance * scale;
+                if max_width > 0.0 && pen + advance > max_width {
+                    break;
+                }
+                if x < pen + advance {
+                    return index;
+                }
+                pen += advance;
+                visible += 1;
+            }
+        }
+    }
+    visible
+}
+
 /// Char index whose caret boundary is nearest to pen offset `x` (the same
 /// coordinate [`x_for_char_index`] returns): before the first glyph is 0,
 /// past the last glyph is the char count.
@@ -875,6 +915,17 @@ mod tests {
         // Scale applies to both directions.
         assert_eq!(char_index_at_x("Wi", w_w * 2.0 * 0.51, 2.0), 1);
         assert!((x_for_char_index("Wi", 1, 2.0) - w_w * 2.0).abs() < 1e-3);
+        // The containing glyph stays on a glyph's right half, unlike the
+        // nearest caret boundary.
+        assert_eq!(glyph_index_at_x("Wi", -5.0, 0.0, 1.0), 0);
+        assert_eq!(glyph_index_at_x("Wi", w_w * 0.9, 0.0, 1.0), 0);
+        assert_eq!(glyph_index_at_x("Wi", w_w + w_i * 0.1, 0.0, 1.0), 1);
+        assert_eq!(glyph_index_at_x("Wi", w_w + w_i, 0.0, 1.0), 2);
+        assert_eq!(
+            glyph_index_at_x("Wi", w_w + w_i * 0.5, w_w + w_i * 0.2, 1.0),
+            1,
+            "clamped to the drawn prefix"
+        );
     }
 
     #[test]
