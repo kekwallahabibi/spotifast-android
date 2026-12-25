@@ -2890,9 +2890,11 @@ mod tests {
                 },
             );
             assert!(!read_failed);
-            assert!(actions.is_empty(), "no-pipe actions dispatch inline");
         }
+        // If the paste read ran before the copy write dispatched, this is
+        // still "old" (the pre-fix stale-clipboard result).
         assert_eq!(clipboard, "abc");
+        assert!(actions.is_empty(), "no-pipe actions dispatch inline");
         // Copying the whole field afterwards proves the paste saw "abc",
         // producing "abcabc" rather than pasting the stale "old" clip.
         app.handle_input(InputEvent::SelectAllRequest);
