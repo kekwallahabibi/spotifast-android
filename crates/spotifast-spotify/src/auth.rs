@@ -224,11 +224,16 @@ pub fn parse_oauth_redirect(
     }
 
     if let Some(error) = param("error") {
-        let message = match param("error_description") {
-            Some(description) => format!("{error}: {description}"),
-            None => error.to_string(),
+        // Prefix provider errors so the UI worker can distinguish them from
+        // internally generated failure reasons carrying the same wording
+        // (R-UI-1): the error value arrives from the callback query.
+        let detail = match param("error_description") {
+            Some(description) => format!(": {description}"),
+            None => String::new(),
         };
-        return Err(SpotifyError::Auth(message));
+        return Err(SpotifyError::Auth(format!(
+            "OAuth provider error: {error}{detail}"
+        )));
     }
 
     match param("code").filter(|code| !code.is_empty()) {
@@ -912,6 +917,10 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, SpotifyError::Auth(_)));
         let message = err.to_string();
+        assert!(
+            message.starts_with("authentication error: OAuth provider error: "),
+            "{message}"
+        );
         assert!(message.contains("access_denied"), "{message}");
         assert!(message.contains("User denied"), "{message}");
     }

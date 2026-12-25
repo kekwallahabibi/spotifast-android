@@ -249,6 +249,7 @@ pub fn run() -> Result<(), String> {
                 spotifast_ui::app::PlatformAction::OpenBrowser(_) => "OpenBrowser",
                 spotifast_ui::app::PlatformAction::ShowSoftKeyboard => "ShowSoftKeyboard",
                 spotifast_ui::app::PlatformAction::HideSoftKeyboard => "HideSoftKeyboard",
+                spotifast_ui::app::PlatformAction::ReadClipboard => "ReadClipboard",
                 spotifast_ui::app::PlatformAction::RequestExit => "RequestExit",
             })
             .collect();
@@ -278,10 +279,48 @@ pub fn run() -> Result<(), String> {
         hint_png.len()
     );
 
+    // Capture Search with the soft keyboard inset and a rejected callback:
+    // the login error must be visible outside Settings, and every glyph must
+    // stay above the keyboard band.
+    app.set_screen(Screen::Search);
+    app.handle_input(spotifast_ui::app::InputEvent::TextInput('a'));
+    app.handle_input(spotifast_ui::app::InputEvent::LoginCallbackRejected);
+    app.set_ime_inset(300.0);
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+    for (id, tex) in app.take_pending_texture_uploads() {
+        renderer.upload_texture(id, &tex);
+    }
+    let (ime_list, _) = app.tick_and_build_frame(0.0);
+    let ime_insets = Insets {
+        bottom: 300.0,
+        ..Insets::default()
+    };
+    assert_text_within_content(ime_list, WIDTH, HEIGHT, DPI_SCALE, ime_insets)
+        .map_err(|e| format!("11-search-ime-login-error.png: {e}"))?;
+    // The comment above claims the login error is visible: assert the notice
+    // strip was actually drawn, not only that the glyphs fit.
+    if !ime_list.cmds.iter().any(|cmd| cmd.color0 == 0xE624_2424) {
+        return Err("11-search-ime-login-error.png: login notice was not drawn".to_string());
+    }
+    let ime_img = renderer.render(ime_list);
+    let ime_png = encode_png(&ime_img);
+    let ime_path = out_dir.join("11-search-ime-login-error.png");
+    fs::write(&ime_path, &ime_png).map_err(|e| format!("write {}: {e}", ime_path.display()))?;
+    println!(
+        "  {:<25} {:<38} {}x{} @{:.3}x | {:>4} cmds | {} B",
+        "11-search-ime-login-error.png",
+        "Search IME shown + login error notice",
+        WIDTH,
+        HEIGHT,
+        DPI_SCALE,
+        ime_list.cmds.len(),
+        ime_png.len()
+    );
+
     let _ = fs::remove_dir_all(&cache_dir);
     println!(
         "Wrote {} PNG screenshots to {}",
-        cases.len() + 1,
+        cases.len() + 2,
         out_dir.display()
     );
     Ok(())

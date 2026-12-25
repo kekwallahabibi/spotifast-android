@@ -154,6 +154,29 @@ impl std::fmt::Debug for AuthorizeUrl {
     }
 }
 
+/// Text read from the clipboard for [`InputEvent::PasteText`].
+///
+/// `Debug` is redacted: a clipboard often holds passwords or one-time codes,
+/// and input events are debuggable (R-SEC-3).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipboardText(String);
+
+impl ClipboardText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ClipboardText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClipboardText([REDACTED])")
+    }
+}
+
 /// Pointer coordinates are in physical surface pixels; the app converts them
 /// to logical units using the DPI scale passed to
 /// [`SpotifastApp::resize`].
@@ -181,10 +204,20 @@ pub enum InputEvent {
         delta_y: f32,
     },
     TextInput(char),
+    /// The user asked to paste (Ctrl+V / `KEYCODE_PASTE`). The platform host
+    /// resolves it into [`InputEvent::PasteText`] after reading the clipboard
+    /// on the UI thread; the UI itself never sees it on Android.
+    PasteRequest,
+    /// Whole clipboard text, inserted atomically. The platform caps its size
+    /// and the UI applies the focused field's filter.
+    PasteText(ClipboardText),
     Backspace,
     BackKey,
     /// OAuth redirect URI delivered by an Android intent.
     DeepLink(String),
+    /// A `spotifast://` intent arrived that is not the registered redirect
+    /// URI. Carries no URI: the failure is reported with a fixed message.
+    LoginCallbackRejected,
     /// The platform could not open the browser for an OAuth login. Carries
     /// the authorize URL of the failed attempt so a late failure of an older
     /// attempt cannot cancel a newer one.
@@ -210,6 +243,10 @@ pub enum PlatformAction {
     OpenBrowser(AuthorizeUrl),
     ShowSoftKeyboard,
     HideSoftKeyboard,
+    /// Read the primary clipboard on the platform's UI thread and deliver it
+    /// back as [`InputEvent::PasteText`]. Emitted only for an explicit user
+    /// gesture (long-press on a text field, Ctrl+V / `KEYCODE_PASTE`).
+    ReadClipboard,
     RequestExit,
 }
 
@@ -270,6 +307,9 @@ struct ScrollState {
     velocity: f32,
 }
 
+/// Pointer travel (logical px) still counted as a tap, not a scroll/drag.
+const TAP_SLOP: f32 = 8.0;
+
 #[derive(Clone, Copy, Default)]
 struct PointerState {
     down: bool,
@@ -277,6 +317,30 @@ struct PointerState {
     last_y: f32,
     last_time_ms: u64,
     travel: f32,
+    /// A long-press paste already ran for this press: the release must not
+    /// also run the tap action (it would re-focus and re-open the IME).
+    paste_fired: bool,
+}
+
+/// One notice-strip message: primary text and color, an optional second line
+/// (live feedback, always neutral), and whether the strip leads to Settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Notice {
+    text: String,
+    color: u32,
+    detail: Option<String>,
+    tap_settings: bool,
+}
+
+impl Notice {
+    fn new(text: String, color: u32) -> Self {
+        Self {
+            text,
+            color,
+            detail: None,
+            tap_settings: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -563,6 +627,12 @@ fn format_time(ms: u32) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+/// Characters the Client ID field accepts, typed or pasted: printable ASCII
+/// without spaces or control characters (Spotify IDs are hex).
+fn client_id_accepts(ch: char) -> bool {
+    ch.is_ascii_graphic()
+}
+
 /// Greedy two-line wrap of a status message for the notice strip.
 ///
 /// The first line fills up to `max_w`; the remainder becomes the second line
@@ -784,6 +854,10 @@ pub struct SpotifastApp {
     height: u32,
     dpi: f32,
     insets: Insets,
+    /// Transient soft-keyboard inset (dp). Kept apart from `insets.bottom`:
+    /// it disappears when the IME hides while the stable bar inset stays, so
+    /// a missed inset event can be recovered by zeroing just this component.
+    ime_bottom: f32,
     screen: Screen,
     history: Vec<Screen>,
     search_query: String,
@@ -915,6 +989,7 @@ impl SpotifastApp {
             height,
             dpi: 1.0,
             insets: Insets::default(),
+            ime_bottom: 0.0,
             screen: Screen::Home,
             history: Vec::new(),
             search_query: String::new(),
@@ -1009,17 +1084,45 @@ impl SpotifastApp {
             right: side(insets.right),
             bottom: side(insets.bottom),
         };
+        self.clamp_scroll_to_viewport();
+        self.dirty = true;
+    }
+
+    /// Stores the transient soft-keyboard inset (dp); zero means hidden.
+    ///
+    /// It is combined with the stable bottom inset by
+    /// [`Self::effective_insets`]. The UI clears it as soon as it asks the
+    /// platform to hide the keyboard, so a missed post-hide inset event
+    /// cannot leave the tab bar stranded mid-screen.
+    pub fn set_ime_inset(&mut self, ime_bottom: f32) {
+        let value = if ime_bottom.is_finite() && ime_bottom > 0.0 {
+            ime_bottom
+        } else {
+            0.0
+        };
+        if self.ime_bottom == value {
+            return;
+        }
+        self.ime_bottom = value;
+        self.clamp_scroll_to_viewport();
+        self.dirty = true;
+    }
+
+    /// Keeps every screen's scroll offset inside the range of the new
+    /// viewport after insets changed.
+    fn clamp_scroll_to_viewport(&mut self) {
         for screen in 0..SCROLL_SLOTS {
             let max = self.max_scroll_for_slot(screen);
             self.scroll[screen].offset = self.scroll[screen].offset.clamp(0.0, max);
         }
-        self.dirty = true;
     }
 
     /// Stored insets clamped to the viewport: each axis is zeroed when its
     /// sides would leave no room (`left+right < vw`, `top+bottom < vh`).
+    /// The transient IME inset joins the bottom side here, in one place.
     fn effective_insets(&self) -> Insets {
         let mut insets = self.insets;
+        insets.bottom = insets.bottom.max(self.ime_bottom);
         if insets.left + insets.right >= self.vw() {
             insets.left = 0.0;
             insets.right = 0.0;
@@ -1029,6 +1132,22 @@ impl SpotifastApp {
             insets.bottom = 0.0;
         }
         insets
+    }
+
+    /// The area of the window a press must land in to be acted on: inside the
+    /// side insets, below the header, and above the tab bar (plus mini player).
+    ///
+    /// Tap targets are registered unclipped, so a row scrolled out of view or
+    /// hidden under the chrome still has its rect on screen coordinates.
+    fn visible_content_rect(&self) -> Rect {
+        let insets = self.effective_insets();
+        let top = insets.top + HEADER_H;
+        Rect::new(
+            insets.left,
+            top,
+            (self.vw() - insets.left - insets.right).max(0.0),
+            (self.vh() - top - insets.bottom - self.tab_height() - self.mini_height()).max(0.0),
+        )
     }
 
     /// Handles one input event, returning platform actions to perform.
@@ -1043,6 +1162,7 @@ impl SpotifastApp {
                     last_y: y,
                     last_time_ms: time_ms,
                     travel: 0.0,
+                    paste_fired: false,
                 };
                 self.scroll_mut().velocity = 0.0;
                 self.dirty = true;
@@ -1070,16 +1190,19 @@ impl SpotifastApp {
             }
             InputEvent::PointerUp { x, y, .. } => {
                 let (x, y) = self.to_logical(x, y);
-                if self.pointer.down && self.pointer.travel < 8.0 {
+                if self.pointer.down && self.pointer.travel < TAP_SLOP && !self.pointer.paste_fired
+                {
                     actions = self.tap_at(x, y);
                 }
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
+                self.pointer.paste_fired = false;
                 self.dirty = true;
             }
             InputEvent::PointerCancel => {
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
+                self.pointer.paste_fired = false;
                 self.dirty = true;
             }
             InputEvent::Scroll { delta_y } => {
@@ -1099,7 +1222,7 @@ impl SpotifastApp {
                         self.persist_settings();
                         actions.push(PlatformAction::HideSoftKeyboard);
                         self.dirty = true;
-                    } else if ch.is_ascii_graphic() {
+                    } else if client_id_accepts(ch) {
                         // Persisted on focus loss, not per keystroke: an fsync per
                         // character would block the event loop.
                         self.spotify
@@ -1121,6 +1244,44 @@ impl SpotifastApp {
                         self.search_changed();
                     }
                     self.dirty = true;
+                }
+            }
+            InputEvent::PasteRequest => {
+                // Resolved by the platform host (clipboard read on the UI
+                // thread) into PasteText; nothing to do without a clipboard.
+            }
+            InputEvent::PasteText(text) => {
+                if self.client_id_focused {
+                    // Same filter as typing, applied to the whole string
+                    // before one atomic settings update.
+                    let accepted: String = text
+                        .as_str()
+                        .chars()
+                        .filter(|&ch| client_id_accepts(ch))
+                        .collect();
+                    if !accepted.is_empty() {
+                        self.spotify
+                            .update_settings(|settings| settings.client_id.push_str(&accepted));
+                        if !self.spotify.client_id().trim().is_empty() {
+                            self.client_id_hint = false;
+                        }
+                        self.dirty = true;
+                    }
+                } else if self.screen == Screen::Search && self.search_focused {
+                    // The search field is single-line: drop line breaks and
+                    // other control characters from multi-line clipboards.
+                    // Require the field's focus: a paste after Back or Enter
+                    // must not re-focus it behind the user's back.
+                    let accepted: String = text
+                        .as_str()
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .collect();
+                    if !accepted.is_empty() {
+                        self.search_query.push_str(&accepted);
+                        self.search_changed();
+                        self.dirty = true;
+                    }
                 }
             }
             InputEvent::Backspace => {
@@ -1206,7 +1367,76 @@ impl SpotifastApp {
                     self.dirty = true;
                 }
             }
+            InputEvent::LoginCallbackRejected => {
+                // Our scheme arrived but not the registered redirect: the
+                // browser round-trip can never complete, so say so with a
+                // fixed, actionable message instead of ignoring it (R-UI-1).
+                if !self.spotify.is_logged_in() {
+                    self.client_id_hint = false;
+                    self.account_status = AccountStatus::AuthError(
+                        "Redirect URI mismatch. Use spotifast://callback.".to_string(),
+                    );
+                    self.dirty = true;
+                }
+            }
         }
+        // Defensive IME-inset restore: the UI only asks to hide the keyboard
+        // when the focused field is gone, so the transient inset must not
+        // outlive the request even if the platform's post-hide event is lost.
+        if actions
+            .iter()
+            .any(|action| matches!(action, PlatformAction::HideSoftKeyboard))
+        {
+            self.set_ime_inset(0.0);
+        }
+        actions
+    }
+
+    /// True while a press is still a candidate for the long-press paste
+    /// gesture: the pointer is down and has not travelled past [`TAP_SLOP`].
+    ///
+    /// The platform host owns the timing (it knows the elapsed wall time) and
+    /// calls [`Self::long_press_paste`] once the hold threshold is reached.
+    pub fn long_press_ready(&self) -> bool {
+        self.pointer.down && self.pointer.travel < TAP_SLOP
+    }
+
+    /// Runs the long-press paste gesture on the text field under the pointer:
+    /// focuses it (reusing the tap action, so the IME opens) and asks the
+    /// platform for the clipboard. Returns no action when the press is not on
+    /// a text field, or when the gesture is no longer a still press.
+    ///
+    /// This is the phone affordance: an IME's own paste menu commits text
+    /// through `commitText`, whose characters the NDK does not expose
+    /// (R-AND-9), so the app provides the gesture itself.
+    pub fn long_press_paste(&mut self) -> Vec<PlatformAction> {
+        if !self.long_press_ready() {
+            return Vec::new();
+        }
+        let (x, y) = (self.pointer.last_x, self.pointer.last_y);
+        // Unclipped targets may be scrolled out of view or under the chrome:
+        // only a press inside the visible content counts.
+        if !self.visible_content_rect().contains(x, y) {
+            return Vec::new();
+        }
+        let on_text_field = self
+            .tap_targets
+            .iter()
+            .rev()
+            .find(|target| target.rect.contains(x, y))
+            .is_some_and(|target| {
+                matches!(
+                    target.action,
+                    TapAction::FocusClientId | TapAction::FocusSearch
+                )
+            });
+        if !on_text_field {
+            return Vec::new();
+        }
+        self.pointer.paste_fired = true;
+        let mut actions = self.tap_at(x, y);
+        actions.push(PlatformAction::ReadClipboard);
+        self.dirty = true;
         actions
     }
 
@@ -3022,15 +3252,61 @@ impl SpotifastApp {
         }
     }
 
-    /// Fixed one-line feedback for live actions, above the tab bar.
+    /// The one notice drawn above the tab bar, visible on every screen.
+    ///
+    /// Account state and live feedback can both matter, so they share the
+    /// strip instead of one hiding the other: an account error or an
+    /// in-flight browser round-trip stays first and tappable (R-UI-5), and
+    /// the newest live action result follows on the second line with its own
+    /// neutral color (R-UI-7). Settings already renders both in its feedback
+    /// row, so the floating strip is suppressed there except for live
+    /// feedback.
+    fn notice(&self) -> Option<Notice> {
+        let live = self.live_status.clone();
+        if self.screen == Screen::Settings {
+            return live.map(|status| Notice::new(status, COLOR_TEXT_DIM));
+        }
+        let account = match &self.account_status {
+            AccountStatus::AuthError(message) => Some((message.clone(), COLOR_ERROR)),
+            AccountStatus::AuthInProgress => Some((
+                "Waiting for browser callback...".to_string(),
+                COLOR_TEXT_DIM,
+            )),
+            AccountStatus::LoggedOut | AccountStatus::LoggedIn(_) => None,
+        };
+        match (account, live) {
+            (Some((text, color)), Some(detail)) => Some(Notice {
+                detail: Some(detail),
+                tap_settings: true,
+                ..Notice::new(text, color)
+            }),
+            (Some((text, color)), None) => Some(Notice {
+                tap_settings: true,
+                ..Notice::new(text, color)
+            }),
+            (None, Some(live)) => Some(Notice::new(live, COLOR_TEXT_DIM)),
+            (None, None) => None,
+        }
+    }
+
+    /// Fixed feedback for live actions, above the tab bar.
     fn draw_live_notice(&mut self) {
-        let Some(status) = self.live_status.clone() else {
+        let Some(notice_text) = self.notice() else {
             return;
         };
         let insets = self.effective_insets();
         let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
-        let (first, second) = wrap_notice(&status, width - 24.0);
-        let notice_h = if second.is_empty() { 40.0 } else { 56.0 };
+        let (first, wrapped) = wrap_notice(&notice_text.text, width - 24.0);
+        // Every message keeps its own line and color: a wrapped account error
+        // is never dropped just because live feedback also exists.
+        let mut lines = vec![(first, notice_text.color)];
+        if !wrapped.is_empty() {
+            lines.push((wrapped, notice_text.color));
+        }
+        if let Some(detail) = notice_text.detail.clone() {
+            lines.push((detail, COLOR_TEXT_DIM));
+        }
+        let notice_h = 40.0 + 19.0 * (lines.len().saturating_sub(1)) as f32;
         let notice = Rect::new(
             PAD + insets.left,
             self.vh() - insets.bottom - self.tab_height() - self.mini_height() - notice_h - 12.0,
@@ -3038,23 +3314,20 @@ impl SpotifastApp {
             notice_h,
         );
         self.rect(notice, 0xE624_2424, 10.0);
-        self.text_max(
-            notice.x + 12.0,
-            notice.y + 12.0,
-            &first,
-            1.0,
-            COLOR_TEXT_DIM,
-            notice.w - 24.0,
-        );
-        if !second.is_empty() {
+        for (index, (line, color)) in lines.iter().enumerate() {
             self.text_max(
                 notice.x + 12.0,
-                notice.y + 31.0,
-                &second,
+                notice.y + 12.0 + 19.0 * index as f32,
+                line,
                 1.0,
-                COLOR_TEXT_DIM,
+                *color,
                 notice.w - 24.0,
             );
+        }
+        if notice_text.tap_settings {
+            // Retry lives in Settings (Client ID + Sign in): make the notice
+            // lead there instead of being a dead message.
+            self.tap(notice, TapAction::Tab(Screen::Settings));
         }
     }
 
@@ -6070,6 +6343,218 @@ mod tests {
     }
 
     #[test]
+    fn ime_inset_shifts_chrome_and_a_hide_request_restores_it() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        let _ = app.tick_and_build_frame(0.016);
+        let tab_bottom =
+            |app: &SpotifastApp| find_target(app, &TapAction::Tab(Screen::Home)).bottom();
+        assert_eq!(tab_bottom(&app), 960.0);
+
+        // The keyboard is transient: it joins the stable bottom inset...
+        app.set_insets(Insets {
+            bottom: 24.0,
+            ..Insets::default()
+        });
+        app.set_ime_inset(300.0);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_eq!(tab_bottom(&app), 960.0 - 300.0);
+
+        // ...and hiding it through the UI zeroes only that part, even when
+        // the platform's post-hide inset event never arrives.
+        app.client_id_focused = true;
+        assert_eq!(
+            app.handle_input(InputEvent::BackKey),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        assert_eq!(app.effective_insets().bottom, 24.0);
+        let _ = app.tick_and_build_frame(0.016);
+        assert_eq!(tab_bottom(&app), 960.0 - 24.0);
+
+        // Negative and non-finite values never shrink the viewport.
+        app.set_ime_inset(-5.0);
+        app.set_ime_inset(f32::NAN);
+        assert_eq!(app.effective_insets().bottom, 24.0);
+    }
+
+    #[test]
+    fn pasted_text_is_inserted_atomically_and_filtered_per_field() {
+        let dir = TestDir::new("paste");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+
+        // Client ID focused: one atomic insert, same ASCII filter as typing.
+        app.client_id_focused = true;
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("ab-cd 12é\n")));
+        assert_eq!(app.spotify.client_id(), "ab-cd12");
+        // Unfocused: the field is untouched.
+        app.client_id_focused = false;
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("zz")));
+        assert_eq!(app.spotify.client_id(), "ab-cd12");
+        // A bare paste request is resolved by the platform, never by the UI.
+        app.handle_input(InputEvent::PasteRequest);
+        assert_eq!(app.spotify.client_id(), "ab-cd12");
+
+        // Search inserts only while its field is focused: a paste after
+        // Back or Enter must not re-focus it behind the user's back.
+        app.set_screen(Screen::Search);
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("ignored")));
+        assert!(app.search_query.is_empty());
+        assert!(!app.search_focused);
+        app.search_focused = true;
+        app.handle_input(InputEvent::PasteText(ClipboardText::new(
+            "hello world\nsecond",
+        )));
+        assert_eq!(app.search_query, "hello worldsecond");
+
+        // The clipboard may hold a password: Debug never prints it.
+        let pasted = InputEvent::PasteText(ClipboardText::new("secret-token"));
+        assert!(!format!("{pasted:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn long_press_on_a_text_field_requests_the_clipboard_once() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let (x, y) = row.center();
+
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        assert!(app.long_press_ready());
+        let actions = app.long_press_paste();
+        assert!(actions.contains(&PlatformAction::ReadClipboard));
+        assert!(app.client_id_focused);
+        // The release is consumed: no second tap action on top of the paste.
+        assert!(app
+            .handle_input(InputEvent::PointerUp { x, y, time_ms: 600 })
+            .is_empty());
+        // The resolved clipboard text lands in the focused field atomically.
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("pasted-id")));
+        assert_eq!(app.spotify.client_id(), "pasted-id");
+
+        // A drag is not a long press and must not paste.
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        app.handle_input(InputEvent::PointerMove {
+            x: x + 40.0,
+            y,
+            time_ms: 20,
+        });
+        assert!(!app.long_press_ready());
+        assert!(app.long_press_paste().is_empty());
+        app.handle_input(InputEvent::PointerCancel);
+
+        // A still press on a non-text area never asks for the clipboard.
+        let tab = find_target(&app, &TapAction::Tab(Screen::Home));
+        let (tx, ty) = tab.center();
+        app.handle_input(InputEvent::PointerDown {
+            x: tx,
+            y: ty,
+            time_ms: 0,
+        });
+        assert!(app.long_press_paste().is_empty());
+        app.handle_input(InputEvent::PointerCancel);
+    }
+
+    #[test]
+    fn rejected_callback_reports_a_visible_error_only_without_a_session() {
+        let (_dir, mut app) = test_app();
+        app.handle_input(InputEvent::LoginCallbackRejected);
+        assert_eq!(
+            app.notice(),
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Redirect URI mismatch. Use spotifast://callback.".to_string(),
+                    COLOR_ERROR
+                )
+            })
+        );
+        // A resume does not silently clear the retryable error.
+        app.on_resume();
+        assert!(matches!(app.account_status, AccountStatus::AuthError(_)));
+
+        // With a live grant a malformed callback intent is irrelevant.
+        grant_playback(&app);
+        app.account_status = AccountStatus::LoggedIn(Default::default());
+        app.handle_input(InputEvent::LoginCallbackRejected);
+        assert!(matches!(app.account_status, AccountStatus::LoggedIn(_)));
+    }
+
+    #[test]
+    fn login_error_is_drawn_on_every_screen_and_leads_to_settings() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.account_status = AccountStatus::AuthError("Login failed. Try again.".to_string());
+        for screen in [Screen::Home, Screen::Search, Screen::Library] {
+            app.set_screen(screen.clone());
+            let _ = app.tick_and_build_frame(0.016);
+            // The account error is drawn when nothing newer exists...
+            assert_eq!(
+                app.notice(),
+                Some(Notice {
+                    tap_settings: true,
+                    ..Notice::new("Login failed. Try again.".to_string(), COLOR_ERROR)
+                })
+            );
+            let notice = app
+                .draw_list
+                .cmds
+                .iter()
+                .find(|cmd| cmd.color0 == 0xE624_2424)
+                .expect("login notice background");
+            let rect = Rect::new(notice.x, notice.y, notice.w, notice.h);
+            tap_rect(&mut app, rect);
+            assert_eq!(
+                app.screen(),
+                Screen::Settings,
+                "notice tap retries in Settings"
+            );
+            // ...and newer live feedback shares the strip instead of being
+            // hidden (R-UI-7): the account notice stays first and tappable.
+            app.set_screen(screen);
+            let _ = app.tick_and_build_frame(0.016);
+            app.live_status = Some("Playlist created".to_string());
+            assert_eq!(
+                app.notice(),
+                Some(Notice {
+                    detail: Some("Playlist created".to_string()),
+                    tap_settings: true,
+                    ..Notice::new("Login failed. Try again.".to_string(), COLOR_ERROR)
+                })
+            );
+            app.live_status = None;
+            let _ = app.tick_and_build_frame(0.016);
+        }
+        // The in-flight state is equally visible elsewhere, and settles back
+        // to the transient notice once the account is resolved. Settings
+        // suppresses the strip because its feedback row carries the text.
+        app.set_screen(Screen::Home);
+        app.account_status = AccountStatus::AuthInProgress;
+        assert_eq!(
+            app.notice(),
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Waiting for browser callback...".to_string(),
+                    COLOR_TEXT_DIM
+                )
+            })
+        );
+        app.set_screen(Screen::Settings);
+        assert_eq!(app.notice(), None);
+        app.set_screen(Screen::Home);
+        app.account_status = AccountStatus::LoggedOut;
+        app.live_status = Some("Playlist created".to_string());
+        assert_eq!(
+            app.notice(),
+            Some(Notice::new("Playlist created".to_string(), COLOR_TEXT_DIM))
+        );
+    }
+
+    #[test]
     fn client_id_edits_persist_across_restart_without_login() {
         let dir = TestDir::new("client-id");
         let mut app = SpotifastApp::new(dir.path());
@@ -6485,6 +6970,52 @@ mod tests {
         // Resume retries the cleanup and still does not restore the grant.
         app.on_resume();
         assert!(!app.spotify.is_logged_in());
+    }
+
+    #[test]
+    fn state_mismatch_callback_shows_a_global_error_and_keeps_the_attempt() {
+        let dir = TestDir::new("oauth-state-mismatch");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        app.spotify
+            .update_settings(|settings| settings.client_id = "client-abc".into());
+        let url = app.spotify.try_begin_oauth_url().expect("configured");
+        app.pending_login_state = app.spotify.pending_pkce().map(|pending| pending.state);
+        app.pending_authorize_url = Some(AuthorizeUrl::new(url));
+        app.account_status = AccountStatus::AuthInProgress;
+
+        // A forged state is rejected by the persisted newest attempt...
+        app.handle_input(InputEvent::DeepLink(
+            "spotifast://callback?code=c&state=forged".to_string(),
+        ));
+        pump_until(&mut app, "state mismatch", |app| {
+            matches!(app.account_status, AccountStatus::AuthError(_))
+        });
+        // ...and the spoofed callback did not burn the real pending login
+        // (R-AUTH-2): the genuine redirect can still complete it.
+        assert!(app.spotify.pending_pkce().is_some());
+        // The failure is reported with a fixed message: in Settings via the
+        // feedback row, and as the global notice on every other screen.
+        assert_eq!(
+            app.settings_feedback(),
+            Some((
+                "Login state mismatch. Tap Log in again.".to_string(),
+                COLOR_ERROR
+            ))
+        );
+        app.set_screen(Screen::Home);
+        assert_eq!(
+            app.notice(),
+            Some(Notice {
+                tap_settings: true,
+                ..Notice::new(
+                    "Login state mismatch. Tap Log in again.".to_string(),
+                    COLOR_ERROR
+                )
+            })
+        );
     }
 
     #[test]

@@ -127,6 +127,46 @@ impl WorkError {
         error
     }
 
+    /// Maps an OAuth completion error onto a fixed, token-free UI message
+    /// (R-UI-1). Auth details (redirect URI, `error_description`, tokens)
+    /// never reach the screen or a log (R-SEC-4).
+    ///
+    /// Classification matches the *structured prefix* of the messages this
+    /// workspace generates, never a substring of the whole text: the OAuth
+    /// error message embeds the server's `error_description`, which is
+    /// attacker-chosen and must not be able to select another branch.
+    pub fn from_login(err: &SpotifyError) -> Self {
+        let fixed = |text: &str| Self::fixed(text, false, WorkErrorKind::Other);
+        match err {
+            SpotifyError::Auth(message) => {
+                if message.starts_with("no pending PKCE")
+                    || message.starts_with("pending login changed")
+                {
+                    fixed("Login session expired. Tap Log in again.")
+                } else if message.starts_with("OAuth state mismatch") {
+                    fixed("Login state mismatch. Tap Log in again.")
+                } else if message.starts_with("OAuth redirect URI mismatch") {
+                    fixed("Redirect URI mismatch. Use spotifast://callback.")
+                } else if message.starts_with("OAuth redirect is missing the authorization code") {
+                    fixed("Spotify returned no login code. Try again.")
+                } else if message.starts_with("token endpoint rejected the login") {
+                    fixed("Login failed. Check Client ID and redirect URI.")
+                } else if message.starts_with("OAuth provider error: access_denied") {
+                    fixed("Spotify login was cancelled. Tap Log in to retry.")
+                } else {
+                    // Token-endpoint payload problems and other auth
+                    // failures: retrying the login is the only remedy.
+                    fixed("Login failed. Tap Log in again.")
+                }
+            }
+            // A dead code at the token endpoint is a failed login, not an
+            // expired session: there was no session yet (R-AUTH-4 applies to
+            // a stored grant, not to the login exchange).
+            SpotifyError::InvalidGrant(_) => fixed("Login failed. Tap Log in again."),
+            other => Self::from_spotify(other),
+        }
+    }
+
     /// Maps a remote-control error onto the P2 messages (R-UI-1).
     ///
     /// A `404` means no device is active, a `403` usually means the account
@@ -611,7 +651,7 @@ fn execute(client: &SpotifyClient, gen: u64, kind: WorkKind) -> WorkResult {
         WorkKind::CompleteLogin(uri) => {
             let result = client
                 .handle_oauth_redirect(&uri)
-                .map_err(|err| WorkError::from_spotify(&err));
+                .map_err(|err| WorkError::from_login(&err));
             WorkResult::LoginCompleted { gen, result }
         }
         WorkKind::LoadDevices => {
@@ -796,6 +836,89 @@ mod tests {
         })
         .message
         .contains("secret"));
+    }
+
+    #[test]
+    fn login_errors_map_to_actionable_fixed_messages() {
+        let cases = [
+            (
+                SpotifyError::Auth("no pending PKCE challenge".into()),
+                "Login session expired. Tap Log in again.",
+            ),
+            (
+                SpotifyError::Auth("OAuth state mismatch".into()),
+                "Login state mismatch. Tap Log in again.",
+            ),
+            (
+                // The raw message embeds the received URI: it must never
+                // reach the screen (R-UI-1).
+                SpotifyError::Auth(
+                    "OAuth redirect URI mismatch: expected 'spotifast://callback', \
+                     got 'spotifast://callbackevil'"
+                        .into(),
+                ),
+                "Redirect URI mismatch. Use spotifast://callback.",
+            ),
+            (
+                SpotifyError::Auth("OAuth redirect is missing the authorization code".into()),
+                "Spotify returned no login code. Try again.",
+            ),
+            (
+                // `error_description` is attacker-chosen text.
+                SpotifyError::Auth(
+                    "OAuth provider error: access_denied: User denied access".into(),
+                ),
+                "Spotify login was cancelled. Tap Log in to retry.",
+            ),
+            (
+                // A provider error value cannot impersonate an internal
+                // troubleshooting prefix (R-UI-1).
+                SpotifyError::Auth(
+                    "OAuth provider error: token endpoint rejected the login (400)".into(),
+                ),
+                "Login failed. Tap Log in again.",
+            ),
+            (
+                // A description cannot select another branch: only the
+                // structured prefix does.
+                SpotifyError::Auth("server_error: state mismatch".into()),
+                "Login failed. Tap Log in again.",
+            ),
+            (
+                // A dead code is a failed login, not an expired session.
+                SpotifyError::InvalidGrant("code already used".into()),
+                "Login failed. Tap Log in again.",
+            ),
+            (
+                // A token-endpoint rejection is the only stage that warrants
+                // Client ID / redirect advice.
+                SpotifyError::Auth("token endpoint rejected the login (400)".into()),
+                "Login failed. Check Client ID and redirect URI.",
+            ),
+            (
+                // The same status from a later stage (the /me fetch) keeps
+                // the generic API message: the exchange already succeeded.
+                SpotifyError::Api {
+                    status: 401,
+                    message: "The access token expired".into(),
+                },
+                "Spotify API request failed",
+            ),
+        ];
+        for (error, message) in cases {
+            let mapped = WorkError::from_login(&error);
+            assert_eq!(mapped.message, message);
+            assert!(!mapped.message.contains("callbackevil"));
+            assert!(!mapped.message.contains("User denied"));
+            assert!(!mapped.session_expired);
+        }
+        // Non-auth failures keep the generic mapping (rate-limit data etc.).
+        let limited = WorkError::from_login(&SpotifyError::RateLimited {
+            retry_after_secs: Some(5),
+            quota_exceeded: false,
+        });
+        assert_eq!(limited.message, "Rate limited. Wait 5s");
+        assert_eq!(limited.retry_after_secs, Some(5));
     }
 
     #[test]

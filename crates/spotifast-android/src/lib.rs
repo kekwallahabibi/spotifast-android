@@ -17,16 +17,19 @@ pub mod egl_gles3;
 pub mod ffi;
 pub mod jni;
 
-use spotifast_ui::app::{InputEvent, PlatformAction};
+use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
+
+use std::time::{Duration, Instant};
 
 use ffi::{
     AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
     AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
-    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON,
-    AKEYCODE_SLASH, AKEYCODE_SPACE, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE,
-    AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL,
-    AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE,
-    AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
+    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET,
+    AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
+    AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
+    AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
+    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
+    AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -87,18 +90,41 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 /// Converts a key event (action + keycode + meta state) into a UI input
 /// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
 /// [`InputEvent::Backspace`], `KEYCODE_ENTER` / `NUMPAD_ENTER` →
-/// [`InputEvent::TextInput('\n')`], printable keycodes →
+/// [`InputEvent::TextInput('\n')`], Ctrl+V / `KEYCODE_PASTE` →
+/// [`InputEvent::PasteRequest`], printable keycodes →
 /// [`InputEvent::TextInput`]. Key-up events produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
-    if action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_MULTIPLE {
+    // Only a real key press is interpreted. `ACTION_MULTIPLE` carries IME
+    // `commitText` bursts whose characters the NDK does not expose
+    // (R-AND-9): never guess them from keycodes.
+    if action != AKEY_EVENT_ACTION_DOWN {
         return None;
     }
     let shift = meta_state & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON) != 0;
+    let ctrl = meta_state & AMETA_CTRL_MASK != 0;
     match keycode {
         AKEYCODE_BACK => Some(InputEvent::BackKey),
         AKEYCODE_DEL => Some(InputEvent::Backspace),
         AKEYCODE_ENTER | AKEYCODE_NUMPAD_ENTER => Some(InputEvent::TextInput('\n')),
+        // Explicit paste only: the clipboard is read on the UI thread when
+        // the request is handled, never polled here.
+        AKEYCODE_PASTE => Some(InputEvent::PasteRequest),
+        AKEYCODE_V if ctrl => Some(InputEvent::PasteRequest),
         _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
+    }
+}
+
+/// Resolves a paste request against the platform clipboard.
+///
+/// Returns the atomic [`InputEvent::PasteText`] for a non-empty clipboard, or
+/// `None` when the clipboard is empty/unavailable. The text is capped at
+/// [`jni::MAX_CLIPBOARD_BYTES`] on a character boundary and never logged.
+pub fn resolve_paste(clipboard: &mut impl jni::ClipboardSeam) -> Option<InputEvent> {
+    let text = jni::truncate_utf8_bytes(clipboard.read_clipboard()?, jni::MAX_CLIPBOARD_BYTES);
+    if text.is_empty() {
+        None
+    } else {
+        Some(InputEvent::PasteText(ClipboardText::new(text)))
     }
 }
 
@@ -141,6 +167,14 @@ const IME_CMD_HIDE: u8 = b'H';
 /// `pending_browser_urls` and launch `Intent.ACTION_VIEW` on the main UI thread.
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_OPEN_BROWSER: u8 = b'B';
+/// Byte command for the main-thread IME/browser self-pipe: re-query window
+/// insets (delayed retry after an IME animation).
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_INSETS: u8 = b'I';
+/// Byte command for the main-thread self-pipe: read the primary clipboard
+/// (explicit paste gesture only) and deliver it as `PasteText`.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_PASTE: u8 = b'P';
 
 /// Collapses a drained batch of IME pipe bytes to the last request
 /// (`None` when the batch held no command).
@@ -157,20 +191,124 @@ fn coalesce_ime_bytes(bytes: &[u8]) -> Option<bool> {
     latest
 }
 
-/// Converts a (masked) motion action plus pointer position into a UI input
+/// Watches the observed IME inset and schedules periodic inset re-queries
+/// while the keyboard was last seen visible.
+///
+/// A system-initiated hide (back gesture consumed by the IME) may deliver no
+/// callback at all, so the event loop pokes the main-thread inset query once
+/// per interval until a query reports the IME hidden.
+#[derive(Debug)]
+pub struct ImeInsetWatch {
+    visible: bool,
+    next_poll: Instant,
+}
+
+impl ImeInsetWatch {
+    /// Interval between safety re-queries while the IME is visible.
+    pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+    pub fn new() -> Self {
+        Self {
+            visible: false,
+            next_poll: Instant::now(),
+        }
+    }
+
+    /// Records the latest observed IME inset (dp); a show arms the timer and
+    /// a hide stops it.
+    pub fn observe(&mut self, ime_bottom: f32, now: Instant) {
+        let visible = ime_bottom > 0.0;
+        if visible && !self.visible {
+            self.next_poll = now + Self::POLL_INTERVAL;
+        }
+        self.visible = visible;
+    }
+
+    /// True when the periodic re-query is due; schedules the next one.
+    pub fn poll_due(&mut self, now: Instant) -> bool {
+        if !self.visible || now < self.next_poll {
+            return false;
+        }
+        self.next_poll = now + Self::POLL_INTERVAL;
+        true
+    }
+}
+
+impl Default for ImeInsetWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Converts a masked motion action plus pointer position into a UI input
 /// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
 /// but it was not a completed tap.
+///
+/// The pointer to read is chosen by [`gesture_pointer_index`] first; secondary
+/// finger actions produce nothing here.
 pub fn motion_action_to_input(action: i32, x: f32, y: f32, time_ms: u64) -> Option<InputEvent> {
     match action & AMOTION_EVENT_ACTION_MASK {
-        AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
-            Some(InputEvent::PointerDown { x, y, time_ms })
-        }
+        AMOTION_EVENT_ACTION_DOWN => Some(InputEvent::PointerDown { x, y, time_ms }),
         AMOTION_EVENT_ACTION_MOVE => Some(InputEvent::PointerMove { x, y, time_ms }),
-        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP => {
-            Some(InputEvent::PointerUp { x, y, time_ms })
-        }
+        AMOTION_EVENT_ACTION_UP => Some(InputEvent::PointerUp { x, y, time_ms }),
         AMOTION_EVENT_ACTION_CANCEL => Some(InputEvent::PointerCancel),
         _ => None,
+    }
+}
+
+/// One step of a touch gesture decided by [`gesture_pointer_index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureStep {
+    /// Follow the pointer at this index of the current event.
+    Pointer(usize),
+    /// The pointer that owned the gesture is gone: cancel it.
+    Cancel,
+    /// The event belongs to a secondary finger or an unrelated action.
+    Ignore,
+}
+
+/// Decides which pointer of a motion event a gesture follows, by pointer ID.
+///
+/// Android pointer *indices* are compacted when a pointer lifts, so index 0
+/// can become a different finger; pointer IDs stay with the finger for the
+/// whole gesture. `active` is the gesture's pointer ID (`None` before a down).
+pub fn gesture_pointer_index(
+    active: &mut Option<i32>,
+    masked_action: i32,
+    action_index: usize,
+    ids: &[i32],
+) -> GestureStep {
+    let index_of =
+        |id: Option<i32>, ids: &[i32]| id.and_then(|id| ids.iter().position(|&other| other == id));
+    match masked_action {
+        AMOTION_EVENT_ACTION_DOWN => {
+            *active = ids.first().copied();
+            if ids.is_empty() {
+                GestureStep::Ignore
+            } else {
+                GestureStep::Pointer(0)
+            }
+        }
+        AMOTION_EVENT_ACTION_MOVE => {
+            index_of(*active, ids).map_or(GestureStep::Ignore, GestureStep::Pointer)
+        }
+        AMOTION_EVENT_ACTION_UP => {
+            let index = index_of(*active, ids).or(if ids.is_empty() { None } else { Some(0) });
+            *active = None;
+            index.map_or(GestureStep::Ignore, GestureStep::Pointer)
+        }
+        AMOTION_EVENT_ACTION_CANCEL => {
+            *active = None;
+            GestureStep::Cancel
+        }
+        AMOTION_EVENT_ACTION_POINTER_DOWN => GestureStep::Ignore,
+        AMOTION_EVENT_ACTION_POINTER_UP
+            if active.is_some() && *active == ids.get(action_index).copied() =>
+        {
+            *active = None;
+            GestureStep::Cancel
+        }
+        _ => GestureStep::Ignore,
     }
 }
 
@@ -184,22 +322,33 @@ pub fn scroll_delta_to_input(delta_y: f32) -> Option<InputEvent> {
     }
 }
 
-/// Converts pixel [`jni::WindowInsets`] to dp [`spotifast_ui::app::Insets`]
-/// by dividing by `density` (the unit boundary between the platform host
-/// and the UI). Returns `None` for a non-positive or non-finite density.
-pub fn window_insets_to_dp(
-    insets: jni::WindowInsets,
-    density: f32,
-) -> Option<spotifast_ui::app::Insets> {
+/// Window insets converted to dp for the UI: stable system bars/cutout plus
+/// the transient soft-keyboard inset, kept apart so hiding the IME can zero
+/// only its own component.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlatformInsets {
+    /// Stable system-bar / cutout insets.
+    pub stable: spotifast_ui::app::Insets,
+    /// Soft-keyboard inset (dp), 0 when the IME is hidden.
+    pub ime_bottom: f32,
+}
+
+/// Converts pixel [`jni::WindowInsets`] to dp [`PlatformInsets`] by dividing
+/// by `density` (the unit boundary between the platform host and the UI).
+/// Returns `None` for a non-positive or non-finite density.
+pub fn window_insets_to_dp(insets: jni::WindowInsets, density: f32) -> Option<PlatformInsets> {
     if !density.is_finite() || density <= 0.0 {
         return None;
     }
     let dp = |px: i32| px.max(0) as f32 / density;
-    Some(spotifast_ui::app::Insets {
-        left: dp(insets.left),
-        top: dp(insets.top),
-        right: dp(insets.right),
-        bottom: dp(insets.bottom),
+    Some(PlatformInsets {
+        stable: spotifast_ui::app::Insets {
+            left: dp(insets.left),
+            top: dp(insets.top),
+            right: dp(insets.right),
+            bottom: dp(insets.bottom),
+        },
+        ime_bottom: dp(insets.ime_bottom),
     })
 }
 
@@ -214,6 +363,44 @@ pub fn is_oauth_callback_uri(uri: &str) -> bool {
     }
 }
 
+/// Classification of an activity intent data URI for OAuth handling.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CallbackIntent {
+    /// Exactly the registered redirect URI (query/fragment allowed).
+    Accepted(String),
+    /// Uses the app's scheme but is not the registered redirect: silently
+    /// ignoring it is what made a dashboard misconfiguration look like
+    /// "nothing happens", so the UI must show a fixed mismatch error.
+    Rejected,
+    /// Unrelated VIEW intent: ignored.
+    Unrelated,
+}
+
+impl std::fmt::Debug for CallbackIntent {
+    /// Redacted: `Accepted` carries the OAuth code and state (R-SEC-3).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accepted(_) => f.write_str("Accepted([REDACTED])"),
+            Self::Rejected => f.write_str("Rejected"),
+            Self::Unrelated => f.write_str("Unrelated"),
+        }
+    }
+}
+
+/// Classifies an intent data URI without ever echoing it to logs or UI.
+pub fn classify_callback_intent(uri: &str) -> CallbackIntent {
+    if is_oauth_callback_uri(uri) {
+        CallbackIntent::Accepted(uri.to_string())
+    } else if uri
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("spotifast"))
+    {
+        CallbackIntent::Rejected
+    } else {
+        CallbackIntent::Unrelated
+    }
+}
+
 /// One-shot deduplicator for OAuth callback URIs.
 ///
 /// The launch intent stays attached to the activity, so `onCreate` and every
@@ -223,6 +410,7 @@ pub fn is_oauth_callback_uri(uri: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct DeepLinkDedup {
     last: Option<String>,
+    rejected: bool,
 }
 
 impl DeepLinkDedup {
@@ -233,6 +421,12 @@ impl DeepLinkDedup {
         }
         self.last = Some(uri.to_string());
         true
+    }
+
+    /// Returns `true` once per instance for a malformed `spotifast://` intent:
+    /// the launch intent stays attached, so every resume observes it again.
+    pub fn accept_rejection(&mut self) -> bool {
+        !std::mem::replace(&mut self.rejected, true)
     }
 }
 
@@ -269,12 +463,12 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 
 #[cfg(target_os = "android")]
 mod platform {
-    use spotifast_ui::app::{AuthorizeUrl, InputEvent, Insets, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp};
     use std::collections::VecDeque;
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -285,9 +479,10 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        coalesce_ime_bytes, is_oauth_callback_uri, key_event_to_input, motion_action_to_input,
-        nanos_to_ms, scroll_delta_to_input, DeepLinkDedup, IME_CMD_HIDE, IME_CMD_OPEN_BROWSER,
-        IME_CMD_SHOW,
+        classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
+        motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
+        DeepLinkDedup, GestureStep, ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
+        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW,
     };
 
     /// Self-pipe looper ident ('SWAK').
@@ -299,6 +494,15 @@ mod platform {
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
+    /// Upper bound on pointers read per motion event into the gesture tracker.
+    const MAX_GESTURE_POINTERS: usize = 16;
+    /// Hold time (ms) that turns a still press on a text field into the paste
+    /// gesture (the phone affordance; the IME's own menu is unreadable via
+    /// the NDK, R-AND-9).
+    const LONG_PRESS_PASTE_MS: u64 = 500;
+    /// Delays (ms) of the extra inset queries after an IME show/hide request:
+    /// the keyboard animation settles well after the immediate query.
+    const IME_INSETS_RETRY_DELAYS_MS: [u64; 2] = [120, 400];
 
     #[derive(Debug)]
     enum Command {
@@ -310,11 +514,14 @@ mod platform {
         Resume,
         ConfigChanged,
         Destroy,
-        /// Window insets in dp (converted at the platform boundary).
-        Insets(Insets),
+        /// Window insets in dp (converted at the platform boundary): stable
+        /// bars plus the transient IME inset.
+        Insets(PlatformInsets),
         Input(InputEvent),
         /// OAuth callback URI delivered by an activity intent.
         DeepLink(String),
+        /// A `spotifast://` intent that is not the registered redirect URI.
+        CallbackRejected,
     }
 
     /// Window handle owned by the event thread. `window` holds the one
@@ -367,6 +574,10 @@ mod platform {
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
+        /// Pointer ID the current touch gesture follows (`-1` when none).
+        /// Input callbacks run on the main thread; the atomic keeps the
+        /// `&AppState` access sound if that ever changes.
+        active_pointer: AtomicI32,
     }
 
     /// Main-thread IME callback context passed to `ALooper_addFd`.
@@ -517,6 +728,21 @@ mod platform {
         }
     }
 
+    /// Clipboard seam backed by the activity's `ClipboardManager`, read on
+    /// the main thread (where the input queue callback runs).
+    struct MainThreadClipboard {
+        env: *mut JEnv,
+        activity: JObject,
+    }
+
+    impl jni_helpers::ClipboardSeam for MainThreadClipboard {
+        fn read_clipboard(&mut self) -> Option<String> {
+            // SAFETY: the input callback runs on the main thread, so env and
+            // the global activity reference are valid for JNI calls here.
+            unsafe { jni_helpers::read_clipboard_text(self.env, self.activity) }
+        }
+    }
+
     fn wake_pipe(write_fd: c_int) {
         if write_fd < 0 {
             return;
@@ -602,13 +828,18 @@ mod platform {
                 gref
             };
             // Never log the raw URI: it carries the OAuth code and state.
-            let launch_uri = if env.is_null() {
-                None
+            let launch_intent = if env.is_null() {
+                CallbackIntent::Unrelated
             } else {
-                jni_helpers::get_activity_intent_data_uri(env, (*act).clazz)
-                    .filter(|uri| is_oauth_callback_uri(uri))
+                match jni_helpers::get_activity_intent_data_uri(env, (*act).clazz) {
+                    Some(uri) => classify_callback_intent(&uri),
+                    None => CallbackIntent::Unrelated,
+                }
             };
-            if launch_uri.is_some() {
+            if matches!(
+                &launch_intent,
+                CallbackIntent::Accepted(_) | CallbackIntent::Rejected
+            ) {
                 log_info("received spotifast://callback intent");
             }
             let cache_dir =
@@ -626,10 +857,18 @@ mod platform {
             }
 
             let (tx, rx) = channel::<Command>();
-            if let Some(uri) = launch_uri {
-                if let Err(err) = tx.send(Command::DeepLink(uri)) {
-                    log_error(&format!("failed to queue launch intent: {err}"));
+            match launch_intent {
+                CallbackIntent::Accepted(uri) => {
+                    if let Err(err) = tx.send(Command::DeepLink(uri)) {
+                        log_error(&format!("failed to queue launch intent: {err}"));
+                    }
                 }
+                CallbackIntent::Rejected => {
+                    if let Err(err) = tx.send(Command::CallbackRejected) {
+                        log_error(&format!("failed to queue rejected intent: {err}"));
+                    }
+                }
+                CallbackIntent::Unrelated => {}
             }
             // Main-thread insets poll; may be None pre-layout and is retried
             // on resume/resize/content-rect/config callbacks.
@@ -654,6 +893,7 @@ mod platform {
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
+                active_pointer: AtomicI32::new(-1),
             });
 
             // SAFETY: `event_loop` never reads `(*act).instance`, main-thread
@@ -842,11 +1082,14 @@ mod platform {
     }
 
     unsafe extern "C" fn cb_on_window_focus_changed(act: *mut ANativeActivity, has_focus: c_int) {
-        if has_focus != 0 {
-            // SAFETY: act is framework-provided with our instance attached.
-            unsafe {
-                if let Some(state) = state_from(act) {
-                    send_insets_query(act, state);
+        // SAFETY: act is framework-provided with our instance attached.
+        unsafe {
+            if let Some(state) = state_from(act) {
+                // Focus changes accompany IME show/hide (dialog, task switch,
+                // keyboard dismissal), so re-query the insets in both
+                // directions: a stale keyboard inset must never survive.
+                send_insets_query(act, state);
+                if has_focus != 0 {
                     state.send(Command::RedrawNeeded);
                 }
             }
@@ -1009,6 +1252,8 @@ mod platform {
         }
         let mut latest: Option<bool> = None;
         let mut drain_browser = false;
+        let mut query_insets = false;
+        let mut read_clipboard = false;
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1023,6 +1268,12 @@ mod platform {
             }
             if chunk.contains(&IME_CMD_OPEN_BROWSER) {
                 drain_browser = true;
+            }
+            if chunk.contains(&IME_CMD_INSETS) {
+                query_insets = true;
+            }
+            if chunk.contains(&IME_CMD_PASTE) {
+                read_clipboard = true;
             }
         }
         if drain_browser {
@@ -1091,6 +1342,39 @@ mod platform {
                 }
             }
         }
+        if query_insets {
+            // Delayed retry from the event loop: the IME animation may have
+            // settled since the immediate query above.
+            // SAFETY: same contract as the block above.
+            unsafe {
+                let state = &*state;
+                if !state.act.is_null() {
+                    send_insets_query(state.act, state);
+                }
+            }
+        }
+        if read_clipboard {
+            // Explicit paste gesture: the clipboard is read here, on the main
+            // UI thread, and the bounded text is handed to the event thread as
+            // one atomic insertion. Contents are never logged (R-AND-9).
+            // SAFETY: same contract as the block above.
+            unsafe {
+                let state = &*state;
+                let act = state.act;
+                let env = if act.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    (*act).env
+                };
+                let mut clipboard = MainThreadClipboard {
+                    env,
+                    activity: state.activity_global,
+                };
+                if let Some(input) = resolve_paste(&mut clipboard) {
+                    state.send(Command::Input(input));
+                }
+            }
+        }
         1
     }
 
@@ -1140,6 +1424,22 @@ mod platform {
                     let keycode = AKeyEvent_getKeyCode(event);
                     let meta = AKeyEvent_getMetaState(event);
                     match key_event_to_input(action, keycode, meta) {
+                        Some(InputEvent::PasteRequest) => {
+                            // The clipboard read runs here, on the main UI
+                            // thread, only for an explicit paste gesture:
+                            // no polling, and the text is never logged.
+                            let act = state.act;
+                            let (env, activity) = if act.is_null() {
+                                (std::ptr::null_mut(), std::ptr::null_mut())
+                            } else {
+                                ((*act).env, state.activity_global)
+                            };
+                            let mut clipboard = MainThreadClipboard { env, activity };
+                            if let Some(input) = resolve_paste(&mut clipboard) {
+                                state.send(Command::Input(input));
+                            }
+                            1
+                        }
                         Some(input) => {
                             state.send(Command::Input(input));
                             1
@@ -1162,12 +1462,39 @@ mod platform {
                             None => 0,
                         };
                     }
-                    if AMotionEvent_getPointerCount(event) == 0 {
+                    let count = AMotionEvent_getPointerCount(event);
+                    if count == 0 {
                         return 0;
                     }
-                    let x = AMotionEvent_getX(event, 0);
-                    let y = AMotionEvent_getY(event, 0);
-                    match motion_action_to_input(raw_action, x, y, time_ms) {
+                    // Pointer IDs of this event in index order: indices are
+                    // compacted when a finger lifts, IDs are not.
+                    let mut ids = [0i32; MAX_GESTURE_POINTERS];
+                    let pointers = count.min(MAX_GESTURE_POINTERS);
+                    for (index, id) in ids.iter_mut().enumerate().take(pointers) {
+                        *id = AMotionEvent_getPointerId(event, index);
+                    }
+                    let action_index = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    let mut active = match state.active_pointer.load(Ordering::Relaxed) {
+                        id if id < 0 => None,
+                        id => Some(id),
+                    };
+                    let step =
+                        gesture_pointer_index(&mut active, masked, action_index, &ids[..pointers]);
+                    state
+                        .active_pointer
+                        .store(active.unwrap_or(-1), Ordering::Relaxed);
+                    let input = match step {
+                        GestureStep::Cancel => Some(InputEvent::PointerCancel),
+                        GestureStep::Ignore => None,
+                        GestureStep::Pointer(index) => {
+                            let x = AMotionEvent_getX(event, index);
+                            let y = AMotionEvent_getY(event, index);
+                            motion_action_to_input(masked, x, y, time_ms)
+                        }
+                    };
+                    match input {
                         Some(input) => {
                             state.send(Command::Input(input));
                             1
@@ -1221,6 +1548,24 @@ mod platform {
                 PlatformAction::OpenBrowser(_)
                 | PlatformAction::ShowSoftKeyboard
                 | PlatformAction::HideSoftKeyboard => {}
+                PlatformAction::ReadClipboard => {
+                    if ime_write >= 0 {
+                        let byte = [IME_CMD_PASTE];
+                        // SAFETY: ime_write is our O_NONBLOCK pipe write end,
+                        // kept open until cb_on_destroy joins this thread.
+                        let written =
+                            unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
+                        if written != 1 {
+                            log_error("paste request write failed");
+                        }
+                    } else {
+                        // No self-pipe: the main thread cannot be poked. The
+                        // user can still paste with hardware Ctrl+V (read in
+                        // the input callback) and the IME inset recovers on
+                        // the next lifecycle callback (R-AND-6).
+                        log_error("paste request dropped: IME pipe unavailable");
+                    }
+                }
                 PlatformAction::RequestExit => {
                     // SAFETY: act is the framework activity recorded at onCreate.
                     unsafe {
@@ -1272,7 +1617,10 @@ mod platform {
     ///
     /// # Safety
     /// `act` must be framework-provided on the main thread.
-    unsafe fn read_insets_dp(act: *mut ANativeActivity, activity: JObject) -> Option<Insets> {
+    unsafe fn read_insets_dp(
+        act: *mut ANativeActivity,
+        activity: JObject,
+    ) -> Option<PlatformInsets> {
         // SAFETY: act/env validity is the framework main-thread contract.
         unsafe {
             if act.is_null() {
@@ -1517,8 +1865,48 @@ mod platform {
             let mut context_lost = false;
             let mut last_tick = Instant::now();
             let mut deep_links = DeepLinkDedup::default();
+            // Delayed inset re-queries after an IME show/hide request: the
+            // inset values animate, so the immediate query can still observe
+            // the old height. The deadlines are served by this loop (which
+            // polls every `POLL_TIMEOUT_MS`) by poking the main-thread pipe.
+            let mut insets_retry: Vec<Instant> = Vec::new();
+            // Safety net for a system-initiated IME hide that delivers no
+            // callback: re-query once per second while the IME was visible.
+            let mut ime_watch = ImeInsetWatch::new();
+            // Long-press paste: timing of the current press (the app owns the
+            // pointer state, this loop owns the clock).
+            let mut press_since: Option<Instant> = None;
+            let mut press_pasted = false;
 
             while !destroyed {
+                let now = Instant::now();
+                if ime_write >= 0 && !insets_retry.is_empty() {
+                    insets_retry.retain_mut(|deadline| {
+                        if *deadline > now {
+                            return true;
+                        }
+                        let byte = [IME_CMD_INSETS];
+                        // SAFETY: ime_write is our O_NONBLOCK pipe write end,
+                        // kept open until cb_on_destroy joins this thread.
+                        let written = write(ime_write, byte.as_ptr() as *const c_void, 1);
+                        if written != 1 {
+                            // A congested pipe must not silently drop the
+                            // post-animation re-query: retry shortly.
+                            log_error("IME inset retry write failed");
+                            *deadline = now + Duration::from_millis(120);
+                            return true;
+                        }
+                        false
+                    });
+                }
+                if !paused && ime_write >= 0 && ime_watch.poll_due(now) {
+                    let byte = [IME_CMD_INSETS];
+                    // SAFETY: see the retry write above.
+                    let written = write(ime_write, byte.as_ptr() as *const c_void, 1);
+                    if written != 1 {
+                        log_error("IME inset poll write failed");
+                    }
+                }
                 if let Err(e) = sink.reopen_if_disconnected() {
                     log_error(&format!("AAudio reopen failed: {e}"));
                 }
@@ -1544,7 +1932,9 @@ mod platform {
                             force_frame = true;
                         }
                         Command::Insets(insets) => {
-                            app.set_insets(insets);
+                            app.set_insets(insets.stable);
+                            app.set_ime_inset(insets.ime_bottom);
+                            ime_watch.observe(insets.ime_bottom, Instant::now());
                             force_frame = true;
                         }
                         Command::ConfigChanged => {
@@ -1585,11 +1975,20 @@ mod platform {
                             }
                             // A callback intent arriving while the app runs
                             // (standard launch mode) is only visible here.
-                            let intent_uri = read_intent_data_uri(vm, activity_global);
-                            if let Some(uri) = intent_uri.filter(|uri| deep_links.accept(uri)) {
-                                discard_pending_browser_urls(&pending_browser_urls);
-                                retire_buffered_browser_actions(&mut actions);
-                                actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
+                            match read_intent_data_uri(vm, activity_global)
+                                .map(|uri| classify_callback_intent(&uri))
+                            {
+                                Some(CallbackIntent::Accepted(uri)) if deep_links.accept(&uri) => {
+                                    discard_pending_browser_urls(&pending_browser_urls);
+                                    retire_buffered_browser_actions(&mut actions);
+                                    actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
+                                }
+                                Some(CallbackIntent::Rejected) if deep_links.accept_rejection() => {
+                                    actions.extend(
+                                        app.handle_input(InputEvent::LoginCallbackRejected),
+                                    );
+                                }
+                                _ => {}
                             }
                             // The activity underneath a callback instance must
                             // pick up the persisted login on return.
@@ -1599,6 +1998,20 @@ mod platform {
                             destroyed = true;
                         }
                         Command::Input(event) => {
+                            // A new press starts a new long-press window, and a
+                            // release/cancel ends it, even when one batch
+                            // carries the whole gesture (tap-tap sequences).
+                            match &event {
+                                InputEvent::PointerDown { .. } => {
+                                    press_since = Some(now);
+                                    press_pasted = false;
+                                }
+                                InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+                                    press_since = None;
+                                    press_pasted = false;
+                                }
+                                _ => {}
+                            }
                             actions.extend(app.handle_input(event));
                         }
                         Command::DeepLink(uri) => {
@@ -1608,7 +2021,27 @@ mod platform {
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
+                        Command::CallbackRejected => {
+                            if deep_links.accept_rejection() {
+                                actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
+                            }
+                        }
                     }
+                }
+
+                // Long-press paste (R-AND-9): a still press on a text field
+                // held past the threshold asks for the clipboard once.
+                if app.long_press_ready() {
+                    let start = *press_since.get_or_insert(now);
+                    if !press_pasted
+                        && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
+                    {
+                        press_pasted = true;
+                        actions.extend(app.long_press_paste());
+                    }
+                } else {
+                    press_since = None;
+                    press_pasted = false;
                 }
 
                 if !actions.is_empty() {
@@ -1621,6 +2054,22 @@ mod platform {
                         ime_write,
                         &pending_browser_urls,
                     );
+                    // An IME show/hide animates its inset: query once now
+                    // (the pipe callback does that) and once after the
+                    // animation would have settled.
+                    if ime_write >= 0
+                        && actions.iter().any(|action| {
+                            matches!(
+                                action,
+                                PlatformAction::ShowSoftKeyboard | PlatformAction::HideSoftKeyboard
+                            )
+                        })
+                    {
+                        insets_retry = IME_INSETS_RETRY_DELAYS_MS
+                            .iter()
+                            .map(|ms| Instant::now() + Duration::from_millis(*ms))
+                            .collect();
+                    }
                 }
 
                 if !destroyed && !paused {
@@ -1706,10 +2155,10 @@ mod platform {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_SPACE, AKEY_EVENT_ACTION_DOWN,
-        AKEY_EVENT_ACTION_UP, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL,
-        AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL,
-        AMOTION_EVENT_ACTION_UP,
+        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_PASTE, AKEYCODE_SPACE,
+        AKEYCODE_V, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP,
+        AMETA_CTRL_ON, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+        AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
     };
     use spotifast_ui::app::AuthorizeUrl;
 
@@ -1760,6 +2209,123 @@ mod tests {
     }
 
     #[test]
+    fn paste_gestures_map_to_paste_request_only_with_ctrl_or_paste_key() {
+        // Ctrl+V (either ctrl side) is paste, not the letter 'v'.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_V, AMETA_CTRL_ON),
+            Some(InputEvent::PasteRequest)
+        );
+        // KEYCODE_PASTE from an IME or hardware keyboard.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_PASTE, 0),
+            Some(InputEvent::PasteRequest)
+        );
+        // Plain V still types.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_V, 0),
+            Some(InputEvent::TextInput('v'))
+        );
+        // No paste on key-up.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_V, AMETA_CTRL_ON),
+            None
+        );
+        // IME commitText bursts (ACTION_MULTIPLE) expose no characters: the
+        // NDK cannot read them, so nothing is guessed from their keycodes.
+        for keycode in [AKEYCODE_A, AKEYCODE_PASTE, AKEYCODE_V] {
+            assert_eq!(
+                key_event_to_input(AKEY_EVENT_ACTION_MULTIPLE, keycode, AMETA_CTRL_ON),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_paste_reads_the_clipboard_once_and_rejects_empty_text() {
+        struct FakeClipboard(Option<String>);
+        impl jni::ClipboardSeam for FakeClipboard {
+            fn read_clipboard(&mut self) -> Option<String> {
+                self.0.take()
+            }
+        }
+        assert_eq!(
+            resolve_paste(&mut FakeClipboard(Some("client-abc".to_string()))),
+            Some(InputEvent::PasteText(ClipboardText::new("client-abc")))
+        );
+        assert_eq!(resolve_paste(&mut FakeClipboard(Some(String::new()))), None);
+        assert_eq!(resolve_paste(&mut FakeClipboard(None)), None);
+        // Oversized clipboard text is capped at the platform boundary.
+        let long = "x".repeat(jni::MAX_CLIPBOARD_BYTES + 100);
+        match resolve_paste(&mut FakeClipboard(Some(long))) {
+            Some(InputEvent::PasteText(text)) => {
+                assert_eq!(text.as_str().len(), jni::MAX_CLIPBOARD_BYTES)
+            }
+            other => panic!("expected capped paste text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn callback_intents_classify_accept_reject_and_ignore() {
+        assert_eq!(
+            classify_callback_intent("spotifast://callback?code=c&state=s"),
+            CallbackIntent::Accepted("spotifast://callback?code=c&state=s".to_string())
+        );
+        // Near misses of our own scheme are surfaced, never silently dropped.
+        assert_eq!(
+            classify_callback_intent("spotifast://callback/?code=c&state=s"),
+            CallbackIntent::Rejected
+        );
+        assert_eq!(
+            classify_callback_intent("spotifast://callbackevil?code=c&state=s"),
+            CallbackIntent::Rejected
+        );
+        assert_eq!(
+            classify_callback_intent("spotifast://other"),
+            CallbackIntent::Rejected
+        );
+        // Unrelated VIEW intents are ignored.
+        assert_eq!(
+            classify_callback_intent("https://example.com/callback"),
+            CallbackIntent::Unrelated
+        );
+        // Debug never prints the code or state.
+        let accepted = classify_callback_intent("spotifast://callback?code=secret-code&state=s");
+        assert!(!format!("{accepted:?}").contains("secret-code"));
+        assert!(!format!("{accepted:?}").contains("state=s"));
+    }
+
+    #[test]
+    fn deep_link_dedup_accepts_each_uri_and_rejection_once() {
+        let mut dedup = DeepLinkDedup::default();
+        let uri = "spotifast://callback?code=c&state=s";
+        assert!(dedup.accept(uri));
+        // The launch intent stays attached: a resume re-read is ignored.
+        assert!(!dedup.accept(uri));
+        // A different callback (new code) is a new attempt.
+        assert!(dedup.accept("spotifast://callback?code=c2&state=s"));
+        // A malformed callback reports once per instance.
+        assert!(dedup.accept_rejection());
+        assert!(!dedup.accept_rejection());
+    }
+
+    #[test]
+    fn ime_inset_watch_polls_while_visible_and_stops_after_hide() {
+        let start = Instant::now();
+        let mut watch = ImeInsetWatch::new();
+        assert!(!watch.poll_due(start));
+        watch.observe(300.0, start);
+        assert!(!watch.poll_due(start + Duration::from_millis(999)));
+        assert!(watch.poll_due(start + Duration::from_millis(1000)));
+        assert!(!watch.poll_due(start + Duration::from_millis(1500)));
+        // A hide observed by any re-query stops the polling...
+        watch.observe(0.0, start + Duration::from_millis(1600));
+        assert!(!watch.poll_due(start + Duration::from_millis(5000)));
+        // ...and a later show arms it again.
+        watch.observe(200.0, start + Duration::from_millis(6000));
+        assert!(watch.poll_due(start + Duration::from_millis(7000)));
+    }
+
+    #[test]
     fn ime_bytes_coalesce_to_latest_command() {
         assert_eq!(coalesce_ime_bytes(&[]), None);
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_SHOW]), Some(true));
@@ -1775,6 +2341,18 @@ mod tests {
         assert_eq!(
             coalesce_ime_bytes(&[IME_CMD_SHOW, IME_CMD_OPEN_BROWSER]),
             Some(true)
+        );
+        // Inset-retry bytes likewise only request a re-query.
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_INSETS]), None);
+        // A paste request never changes the show/hide coalescing.
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_PASTE]), None);
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_PASTE]),
+            Some(true)
+        );
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_HIDE, IME_CMD_INSETS]),
+            Some(false)
         );
         // A batch without a known command changes nothing.
         assert_eq!(coalesce_ime_bytes(&[0, b'X']), None);
@@ -1867,12 +2445,14 @@ mod tests {
             top: 25,
             right: -3,
             bottom: 100,
+            ime_bottom: 250,
         };
         let dp = window_insets_to_dp(px, 2.5).expect("valid density");
-        assert_eq!(dp.left, 20.0);
-        assert_eq!(dp.top, 10.0);
-        assert_eq!(dp.right, 0.0);
-        assert_eq!(dp.bottom, 40.0);
+        assert_eq!(dp.stable.left, 20.0);
+        assert_eq!(dp.stable.top, 10.0);
+        assert_eq!(dp.stable.right, 0.0);
+        assert_eq!(dp.stable.bottom, 40.0);
+        assert_eq!(dp.ime_bottom, 100.0);
         assert_eq!(window_insets_to_dp(px, 0.0), None);
         assert_eq!(window_insets_to_dp(px, f32::NAN), None);
     }
@@ -1908,20 +2488,64 @@ mod tests {
             motion_action_to_input(AMOTION_EVENT_ACTION_CANCEL, 5.0, 6.0, 7),
             Some(InputEvent::PointerCancel)
         );
-        // Pointer-index bits are masked off the action.
-        let pointer_down_second = AMOTION_EVENT_ACTION_DOWN | (1 << 8) | 5; // POINTER_DOWN with index 1
+        // Secondary-finger actions are resolved by gesture_pointer_index:
+        // they produce no input event on their own.
+        let pointer_down_second = AMOTION_EVENT_ACTION_POINTER_DOWN | (1 << 8);
         assert_eq!(
             motion_action_to_input(pointer_down_second, 0.0, 0.0, 0),
-            Some(InputEvent::PointerDown {
-                x: 0.0,
-                y: 0.0,
-                time_ms: 0
-            })
+            None
+        );
+        assert_eq!(
+            motion_action_to_input(AMOTION_EVENT_ACTION_POINTER_UP, 0.0, 0.0, 0),
+            None
         );
         assert_eq!(
             motion_action_to_input(AMOTION_EVENT_ACTION_SCROLL, 0.0, 0.0, 0),
             None
         );
+    }
+
+    #[test]
+    fn gesture_pointer_follows_the_initiating_finger_by_id() {
+        let mut active = None;
+        // Primary finger (id 7) goes down at index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_DOWN, 0, &[7]),
+            GestureStep::Pointer(0)
+        );
+        assert_eq!(active, Some(7));
+        // A second finger (id 9) is ignored: the anchor stays on 7.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_DOWN, 1, &[7, 9]),
+            GestureStep::Ignore
+        );
+        // The second finger lifts first: ignored, 7 keeps index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_UP, 1, &[7, 9]),
+            GestureStep::Ignore
+        );
+        // Moves resolve the active ID even if its index changed.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_MOVE, 0, &[9, 7]),
+            GestureStep::Pointer(1)
+        );
+        // The primary lifts while 9 remains: cancel instead of jumping to the
+        // finger that now owns index 0.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_POINTER_UP, 1, &[9, 7]),
+            GestureStep::Cancel
+        );
+        assert_eq!(active, None);
+        // The remaining finger's moves and final up are not attributed to it.
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_MOVE, 0, &[9]),
+            GestureStep::Ignore
+        );
+        assert_eq!(
+            gesture_pointer_index(&mut active, AMOTION_EVENT_ACTION_UP, 0, &[9]),
+            GestureStep::Pointer(0)
+        );
+        assert_eq!(active, None);
     }
 
     #[test]

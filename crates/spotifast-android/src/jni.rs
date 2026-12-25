@@ -35,6 +35,26 @@ pub const HIDE_SOFT_INPUT_FROM_WINDOW_SIG: &str = "(Landroid/os/IBinder;I)Z";
 pub const WINDOW_INSETS_CONTROLLER_SIG: &str = "(I)V";
 /// `WindowInsets.getInsets(int)` signature (API 30+).
 pub const WINDOW_INSETS_GET_INSETS_SIG: &str = "(I)Landroid/graphics/Insets;";
+/// `WindowInsets.isVisible(int)` signature (API 30+).
+pub const WINDOW_INSETS_IS_VISIBLE_SIG: &str = "(I)Z";
+/// `Context.CLIPBOARD_SERVICE` value (verified against `android.jar`).
+pub const CLIPBOARD_SERVICE: &str = "clipboard";
+/// `ClipboardManager.getPrimaryClip()` signature.
+pub const CLIPBOARD_GET_PRIMARY_CLIP_SIG: &str = "()Landroid/content/ClipData;";
+/// `ClipData.getItemAt(int)` signature.
+pub const CLIPDATA_GET_ITEM_AT_SIG: &str = "(I)Landroid/content/ClipData$Item;";
+/// `ClipData.Item.getText()` signature.
+pub const CLIPDATA_ITEM_GET_TEXT_SIG: &str = "()Ljava/lang/CharSequence;";
+/// Upper bound on clipboard text bytes copied into Rust from JNI (Rule 5).
+pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+
+/// Platform seam for reading the primary clipboard on explicit user paste
+/// (allows unit tests on Linux to assert paste dispatch without a JVM).
+pub trait ClipboardSeam {
+    /// Reads the current primary clip text, or `None` when absent/unavailable.
+    /// Implementations must never poll in the background or log the text.
+    fn read_clipboard(&mut self) -> Option<String>;
+}
 
 /// Platform seam for showing/hiding the soft keyboard (allows unit tests on
 /// Linux to assert focus/unfocus/enter dispatch without an Android JVM).
@@ -86,12 +106,17 @@ impl std::fmt::Display for BrowserOpenFailure {
 }
 
 /// Window insets in physical pixels, clamped to be non-negative per side.
+///
+/// `left`/`top`/`right`/`bottom` hold stable system-bar and cutout insets;
+/// `ime_bottom` holds the transient soft-keyboard inset (API 30+ only when
+/// `WindowInsets.isVisible(Type.ime())` is true, `0` otherwise).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowInsets {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    pub ime_bottom: i32,
 }
 
 /// Converts a Rust string to a NUL-terminated C string for JNI calls
@@ -559,6 +584,78 @@ pub unsafe fn call_static_object_method_a(
 /// `jstring` local/global ref usable from it.
 #[cfg(target_os = "android")]
 pub unsafe fn jstring_to_string(env: *mut JEnv, string: JString) -> Option<String> {
+    // SAFETY: contract forwarded to the capped variant.
+    unsafe { jstring_to_string_capped(env, string, usize::MAX) }
+}
+
+/// Decodes JNI modified UTF-8 (MUTF-8) into a Rust string.
+///
+/// `GetStringUTFChars` returns MUTF-8, not standard UTF-8: NUL is `C0 80`
+/// and supplementary characters are CESU-8 surrogate pairs. Decoding through
+/// UTF-16 keeps both intact (an unpaired surrogate becomes `U+FFFD`).
+pub fn decode_modified_utf8(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let cont = |k: usize| bytes.get(i + k).is_some_and(|b| b & 0xC0 == 0x80);
+        if b & 0x80 == 0 {
+            units.push(b as u16);
+            i += 1;
+        } else if b & 0xE0 == 0xC0 && cont(1) {
+            units.push((((b & 0x1F) as u16) << 6) | (bytes[i + 1] & 0x3F) as u16);
+            i += 2;
+        } else if b & 0xF0 == 0xE0 && cont(1) && cont(2) {
+            units.push(
+                (((b & 0x0F) as u16) << 12)
+                    | (((bytes[i + 1] & 0x3F) as u16) << 6)
+                    | (bytes[i + 2] & 0x3F) as u16,
+            );
+            i += 3;
+        } else {
+            units.push(0xFFFD);
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// Moves `end` back off an incomplete CESU-8 surrogate pair.
+///
+/// A cap between the two halves of a supplementary character would leave a
+/// trailing high surrogate, which decodes to `U+FFFD`. `end` must already be
+/// on a MUTF-8 sequence boundary.
+pub fn trim_incomplete_surrogate(bytes: &[u8], mut end: usize) -> usize {
+    while end >= 3 {
+        let seq = &bytes[end - 3..end];
+        let is_three_byte = seq[0] & 0xF0 == 0xE0 && seq[1] & 0xC0 == 0x80 && seq[2] & 0xC0 == 0x80;
+        if !is_three_byte {
+            break;
+        }
+        let unit = (((seq[0] & 0x0F) as u16) << 12)
+            | (((seq[1] & 0x3F) as u16) << 6)
+            | (seq[2] & 0x3F) as u16;
+        if (0xD800..=0xDBFF).contains(&unit) {
+            end -= 3;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// [`jstring_to_string`] copying at most `max_bytes` out of the JNI buffer
+/// (on a modified-UTF-8 sequence boundary), so a huge Java string cannot
+/// allocate an equally huge Rust string.
+///
+/// # Safety
+/// Same contract as [`jstring_to_string`].
+#[cfg(target_os = "android")]
+pub unsafe fn jstring_to_string_capped(
+    env: *mut JEnv,
+    string: JString,
+    max_bytes: usize,
+) -> Option<String> {
     // SAFETY: env/string validity is the caller's contract.
     unsafe {
         if string.is_null() {
@@ -573,8 +670,17 @@ pub unsafe fn jstring_to_string(env: *mut JEnv, string: JString) -> Option<Strin
             return None;
         }
         // SAFETY: ptr is a NUL-terminated modified-UTF8 buffer owned by the
-        // VM until release; copy it out before releasing.
-        let copied = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        // VM until release; read it before releasing and copy only a prefix.
+        let bytes = std::ffi::CStr::from_ptr(ptr).to_bytes();
+        let mut end = bytes.len().min(max_bytes);
+        // Never split a multi-byte sequence: back off to the start of the
+        // sequence that straddles the cap.
+        while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        // And never split a surrogate pair: its trailing half is useless.
+        end = trim_incomplete_surrogate(bytes, end);
+        let copied = decode_modified_utf8(&bytes[..end]);
         release(env, string, ptr);
         Some(copied)
     }
@@ -1054,6 +1160,161 @@ pub unsafe fn set_soft_keyboard_visible_jni(
     }
 }
 
+/// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
+pub fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.truncate(end);
+    text
+}
+
+/// Reads the primary clipboard item as plain text on the **main UI thread**.
+///
+/// Only invoked in response to an explicit user paste action (Ctrl+V,
+/// `KEYCODE_PASTE`, Paste button, or long-press). Never logs clipboard
+/// contents (Rule 5 / R-SEC-4). The caller bounds the returned text.
+///
+/// # Safety
+/// `env` must be valid for the calling (main) thread and `activity` a live
+/// ref to the `NativeActivity` instance usable from it.
+#[cfg(target_os = "android")]
+pub unsafe fn read_clipboard_text(env: *mut JEnv, activity: JObject) -> Option<String> {
+    if env.is_null() || activity.is_null() {
+        return None;
+    }
+    // SAFETY: env/activity non-null checked above; validity on main thread is
+    // the caller's contract.
+    unsafe {
+        let mut locals: Vec<JObject> = Vec::new();
+        let result = (|| -> Option<String> {
+            let activity_class = get_object_class(env, activity);
+            if activity_class.is_null() {
+                return None;
+            }
+            locals.push(activity_class);
+            let service_name = new_string_utf(env, CLIPBOARD_SERVICE);
+            if service_name.is_null() {
+                return None;
+            }
+            locals.push(service_name);
+            let clipboard = call_object_method_a(
+                env,
+                activity,
+                get_method_id(
+                    env,
+                    activity_class,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                ),
+                &[JValue { l: service_name }],
+            );
+            if clipboard.is_null() {
+                return None;
+            }
+            locals.push(clipboard);
+            let clipboard_class = get_object_class(env, clipboard);
+            if clipboard_class.is_null() {
+                return None;
+            }
+            locals.push(clipboard_class);
+            let has_clip = call_boolean_method_a(
+                env,
+                clipboard,
+                get_method_id(env, clipboard_class, "hasPrimaryClip", "()Z"),
+                &[],
+            );
+            if !has_clip {
+                return None;
+            }
+            let clip_data = call_object_method_a(
+                env,
+                clipboard,
+                get_method_id(
+                    env,
+                    clipboard_class,
+                    "getPrimaryClip",
+                    CLIPBOARD_GET_PRIMARY_CLIP_SIG,
+                ),
+                &[],
+            );
+            if clip_data.is_null() {
+                return None;
+            }
+            locals.push(clip_data);
+            let clip_class = get_object_class(env, clip_data);
+            if clip_class.is_null() {
+                return None;
+            }
+            locals.push(clip_class);
+            let item_count = call_int_method_a(
+                env,
+                clip_data,
+                get_method_id(env, clip_class, "getItemCount", "()I"),
+                &[],
+            )?;
+            if item_count <= 0 {
+                return None;
+            }
+            let item = call_object_method_a(
+                env,
+                clip_data,
+                get_method_id(env, clip_class, "getItemAt", CLIPDATA_GET_ITEM_AT_SIG),
+                &[JValue { i: 0 }],
+            );
+            if item.is_null() {
+                return None;
+            }
+            locals.push(item);
+            let item_class = get_object_class(env, item);
+            if item_class.is_null() {
+                return None;
+            }
+            locals.push(item_class);
+            // Only the item's plain text is read. `coerceToText` would open a
+            // content provider for a URI/Intent item on the main thread
+            // (blocking, and a paste is never worth an ANR); such items
+            // simply paste nothing.
+            let text_seq = call_object_method_a(
+                env,
+                item,
+                get_method_id(env, item_class, "getText", CLIPDATA_ITEM_GET_TEXT_SIG),
+                &[],
+            );
+            if text_seq.is_null() {
+                return None;
+            }
+            locals.push(text_seq);
+            let seq_class = get_object_class(env, text_seq);
+            if seq_class.is_null() {
+                return None;
+            }
+            locals.push(seq_class);
+            let text_obj = call_object_method_a(
+                env,
+                text_seq,
+                get_method_id(env, seq_class, "toString", "()Ljava/lang/String;"),
+                &[],
+            );
+            if text_obj.is_null() {
+                return None;
+            }
+            locals.push(text_obj);
+            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_BYTES)?;
+            Some(text)
+        })();
+        for local in locals {
+            delete_local_ref(env, local);
+        }
+        let _ = clear_pending_exception(env);
+        result
+    }
+}
+
 /// Reads the launch-intent data URI (`getIntent().getData().toString()`,
 /// e.g. `spotifast://callback?code=...`), or `None` when absent/failing.
 ///
@@ -1305,10 +1566,12 @@ pub unsafe fn get_window_insets(
                 top: read_system("getSystemWindowInsetTop")?.max(0),
                 right: read_system("getSystemWindowInsetRight")?.max(0),
                 bottom: read_system("getSystemWindowInsetBottom")?.max(0),
+                ime_bottom: 0,
             };
-            // On API 30+ (targetSdk 35 edge-to-edge), poll systemBars() |
-            // displayCutout() | ime() so the soft keyboard height is included
-            // in the bottom inset (zero Java, no WindowInsetsListener).
+            // On API 30+ (targetSdk 35 edge-to-edge), query stable bars
+            // (systemBars | displayCutout) separately from Type.ime() so a
+            // stale/animating IME inset can never pollute the stable bottom
+            // bar inset (zero Java, no WindowInsetsListener, R-AND-6).
             if sdk_version >= 30 {
                 let type_class = find_class(env, "android/view/WindowInsets$Type");
                 if !type_class.is_null() {
@@ -1329,55 +1592,80 @@ pub unsafe fn get_window_insets(
                             val
                         }
                     };
-                    let mask =
-                        static_int("systemBars") | static_int("displayCutout") | static_int("ime");
                     let get_insets =
                         get_method_id(env, insets_class, "getInsets", WINDOW_INSETS_GET_INSETS_SIG);
-                    if mask != 0 && !get_insets.is_null() {
-                        let rect = call_object_method_a(
-                            env,
-                            root_insets,
-                            get_insets,
-                            &[JValue { i: mask }],
-                        );
-                        if !rect.is_null() {
+                    let read_insets_rect =
+                        |mask: i32, locals: &mut Vec<JObject>| -> Option<(i32, i32, i32, i32)> {
+                            if mask == 0 || get_insets.is_null() {
+                                return None;
+                            }
+                            let rect = call_object_method_a(
+                                env,
+                                root_insets,
+                                get_insets,
+                                &[JValue { i: mask }],
+                            );
+                            if rect.is_null() {
+                                return None;
+                            }
                             locals.push(rect);
                             let rect_class = get_object_class(env, rect);
-                            if !rect_class.is_null() {
-                                locals.push(rect_class);
-                                let read_field = |name: &str| -> Option<i32> {
-                                    let t = table(env)?;
-                                    let fid = (t.get_field_id?)(
-                                        env,
-                                        rect_class,
-                                        to_cstring(name).ok()?.as_ptr(),
-                                        to_cstring("I").ok()?.as_ptr(),
-                                    );
-                                    if fid.is_null() || exception_pending(env) {
-                                        clear_pending_exception(env);
-                                        return None;
-                                    }
-                                    let val = (t.get_int_field?)(env, rect, fid);
-                                    if exception_pending(env) {
-                                        clear_pending_exception(env);
-                                        return None;
-                                    }
-                                    Some(val.max(0))
-                                };
-                                if let Some(v) = read_field("left") {
-                                    insets.left = insets.left.max(v);
-                                }
-                                if let Some(v) = read_field("top") {
-                                    insets.top = insets.top.max(v);
-                                }
-                                if let Some(v) = read_field("right") {
-                                    insets.right = insets.right.max(v);
-                                }
-                                if let Some(v) = read_field("bottom") {
-                                    insets.bottom = insets.bottom.max(v);
-                                }
+                            if rect_class.is_null() {
+                                return None;
                             }
+                            locals.push(rect_class);
+                            let read_field = |name: &str| -> Option<i32> {
+                                let t = table(env)?;
+                                let fid = (t.get_field_id?)(
+                                    env,
+                                    rect_class,
+                                    to_cstring(name).ok()?.as_ptr(),
+                                    to_cstring("I").ok()?.as_ptr(),
+                                );
+                                if fid.is_null() || exception_pending(env) {
+                                    clear_pending_exception(env);
+                                    return None;
+                                }
+                                let val = (t.get_int_field?)(env, rect, fid);
+                                if exception_pending(env) {
+                                    clear_pending_exception(env);
+                                    return None;
+                                }
+                                Some(val.max(0))
+                            };
+                            Some((
+                                read_field("left")?,
+                                read_field("top")?,
+                                read_field("right")?,
+                                read_field("bottom")?,
+                            ))
+                        };
+                    let stable_mask = static_int("systemBars") | static_int("displayCutout");
+                    if let Some((l, t, r, b)) = read_insets_rect(stable_mask, &mut locals) {
+                        // Replace deprecated getSystemWindowInset* values so
+                        // an open/hiding IME cannot leak into stable insets.
+                        insets.left = l;
+                        insets.top = t;
+                        insets.right = r;
+                        insets.bottom = b;
+                    }
+                    let ime_mask = static_int("ime");
+                    let is_visible =
+                        get_method_id(env, insets_class, "isVisible", WINDOW_INSETS_IS_VISIBLE_SIG);
+                    let ime_visible = ime_mask != 0
+                        && !is_visible.is_null()
+                        && call_boolean_method_a(
+                            env,
+                            root_insets,
+                            is_visible,
+                            &[JValue { i: ime_mask }],
+                        );
+                    if ime_visible {
+                        if let Some((_, _, _, b)) = read_insets_rect(ime_mask, &mut locals) {
+                            insets.ime_bottom = b;
                         }
+                    } else {
+                        insets.ime_bottom = 0;
                     }
                 }
             }
@@ -1462,6 +1750,54 @@ mod tests {
         assert_eq!(HIDE_SOFT_INPUT_FROM_WINDOW_SIG, "(Landroid/os/IBinder;I)Z");
         assert_eq!(WINDOW_INSETS_CONTROLLER_SIG, "(I)V");
         assert_eq!(WINDOW_INSETS_GET_INSETS_SIG, "(I)Landroid/graphics/Insets;");
+        assert_eq!(WINDOW_INSETS_IS_VISIBLE_SIG, "(I)Z");
+        assert_eq!(CLIPBOARD_SERVICE, "clipboard");
+        assert_eq!(
+            CLIPBOARD_GET_PRIMARY_CLIP_SIG,
+            "()Landroid/content/ClipData;"
+        );
+        assert_eq!(
+            CLIPDATA_GET_ITEM_AT_SIG,
+            "(I)Landroid/content/ClipData$Item;"
+        );
+        assert_eq!(CLIPDATA_ITEM_GET_TEXT_SIG, "()Ljava/lang/CharSequence;");
+    }
+
+    #[test]
+    fn modified_utf8_decoding_keeps_nul_and_non_bmp_chars() {
+        // "a\0b": JNI encodes NUL as C0 80, not a raw zero byte.
+        assert_eq!(decode_modified_utf8(&[0x61, 0xC0, 0x80, 0x62]), "a\0b");
+        // U+1F600 is the CESU-8 surrogate pair D83D DE00.
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]),
+            "\u{1F600}"
+        );
+        // Invalid bytes become the replacement character, never a panic.
+        assert_eq!(decode_modified_utf8(&[0xFF, 0x61]), "\u{FFFD}a");
+        assert_eq!(decode_modified_utf8(&[]), "");
+    }
+
+    #[test]
+    fn surrogate_cap_never_splits_a_pair() {
+        // "😀" = high surrogate D83D then low DE00, 3 MUTF-8 bytes each.
+        let emoji = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
+        // A cap between the halves drops the high surrogate instead of
+        // decoding it to U+FFFD.
+        assert_eq!(trim_incomplete_surrogate(&emoji, 3), 0);
+        assert_eq!(trim_incomplete_surrogate(&emoji, 6), 6);
+        // A complete BMP character (é = U+00E9) is kept.
+        let e_acute = [0xC3, 0xA9];
+        assert_eq!(trim_incomplete_surrogate(&e_acute, 2), 2);
+        assert_eq!(trim_incomplete_surrogate(&[], 0), 0);
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_keeps_char_boundaries() {
+        assert_eq!(truncate_utf8_bytes("abc".to_string(), 10), "abc");
+        assert_eq!(truncate_utf8_bytes("abcdef".to_string(), 3), "abc");
+        // 'é' is 2 bytes; capping at 3 bytes must drop the partial character.
+        assert_eq!(truncate_utf8_bytes("abé".to_string(), 3), "ab");
+        assert_eq!(truncate_utf8_bytes("abé".to_string(), 4), "abé");
     }
 
     #[test]
