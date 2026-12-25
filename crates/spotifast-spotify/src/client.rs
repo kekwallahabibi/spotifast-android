@@ -655,9 +655,11 @@ impl SpotifyClient {
                     cooldown.until = None;
                     cooldown.epoch += 1;
                 }
-                // Account-scoped responses must not outlive the grant.
+                // Account-scoped responses must not outlive the grant, but a
+                // pending authorization another client started is not part of
+                // this grant and must survive (R-AUTH-4).
                 self.cache.clear();
-                let cleanup = finish_logout(&self.data_dir);
+                let cleanup = finish_grant_cleanup(&self.data_dir);
                 Err(match cleanup {
                     Ok(()) => SpotifyError::InvalidGrant(message),
                     Err(err) => SpotifyError::InvalidGrant(format!("{message} ({err})")),
@@ -1060,6 +1062,15 @@ fn delete_profile(data_dir: &Path) -> Result<(), SpotifyError> {
     Ok(())
 }
 
+/// Removes the rejected grant's account-scoped files, leaving any pending
+/// authorization (another client's PKCE attempt) untouched.
+fn delete_grant_credentials(data_dir: &Path) -> Result<(), SpotifyError> {
+    let tokens = auth::delete_tokens(data_dir);
+    let profile = delete_profile(data_dir);
+    tokens?;
+    profile
+}
+
 /// Removes every persisted credential: tokens, pending PKCE and profile.
 fn delete_credentials(data_dir: &Path) -> Result<(), SpotifyError> {
     let tokens = auth::delete_tokens(data_dir);
@@ -1111,7 +1122,20 @@ fn logout_marker_path(data_dir: &Path) -> PathBuf {
 
 /// Deletes every credential, recording a durable sign-out on failure.
 fn finish_logout(data_dir: &Path) -> Result<(), SpotifyError> {
-    match delete_credentials(data_dir) {
+    finish_cleanup(data_dir, delete_credentials)
+}
+
+/// Deletes the rejected grant's credentials, recording the durable sign-out
+/// marker on failure. A pending PKCE attempt owned by another client survives.
+fn finish_grant_cleanup(data_dir: &Path) -> Result<(), SpotifyError> {
+    finish_cleanup(data_dir, delete_grant_credentials)
+}
+
+fn finish_cleanup(
+    data_dir: &Path,
+    delete: impl FnOnce(&Path) -> Result<(), SpotifyError>,
+) -> Result<(), SpotifyError> {
+    match delete(data_dir) {
         Ok(()) => {
             let _ = secure_file::remove_if_exists(&logout_marker_path(data_dir));
             // The unlink itself must reach durable storage: otherwise a crash
@@ -1621,6 +1645,70 @@ mod tests {
         assert_eq!(third.cache.get("webapi:fresh:/me"), None);
         assert!(!data_dir.join("tokens.bin").exists());
         assert!(!data_dir.join("profile.bin").exists());
+    }
+
+    #[test]
+    fn invalid_grant_cleanup_keeps_another_clients_pending_authorization() {
+        use crate::test_support::TestHttpServer;
+
+        let server = TestHttpServer::spawn(|head| {
+            if head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .starts_with("POST /api/token")
+            {
+                (
+                    400,
+                    Vec::new(),
+                    br#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#
+                        .to_vec(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        });
+        let dir = TempDir::new("client-invalid-grant-pkce");
+        let data_dir = dir.path().to_path_buf();
+        let stale = client(&dir);
+        let mut expired = AuthTokens {
+            access_token: "OLD".into(),
+            refresh_token: Some("REVOKED".into()),
+            expires_at_unix: 1,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        expired.expires_at_unix = 1;
+        stale.restore_tokens(expired);
+        auth::save_tokens(dir.path(), &stale.tokens().unwrap()).unwrap();
+
+        // A second client sharing the directory starts an independent login.
+        let other = client(&dir);
+        let attempt = PkceChallenge::generate().unwrap();
+        *other.lock(&other.pkce) = Some(attempt.clone());
+        auth::save_pending_pkce(dir.path(), &attempt).unwrap();
+
+        let err = stale
+            .refresh_if_needed_at(&server.url("/api/token"))
+            .unwrap_err();
+        assert!(matches!(err, SpotifyError::InvalidGrant(_)), "{err}");
+        assert!(!data_dir.join("tokens.bin").exists());
+        // The other client's pending login survives and can still be claimed.
+        assert_eq!(
+            auth::load_pending_pkce(dir.path()).unwrap(),
+            Some(attempt.clone())
+        );
+        let redirect = format!("spotifast://callback?code=c&state={}", attempt.state);
+        let err = other
+            .handle_oauth_redirect_at(
+                &server.url("/api/token"),
+                "http://127.0.0.1:9/v1",
+                &redirect,
+            )
+            .unwrap_err();
+        // The exchange reached the token endpoint (invalid_grant), not a
+        // missing PKCE record: the attempt was not erased by the cleanup.
+        assert!(matches!(err, SpotifyError::InvalidGrant(_)), "{err}");
     }
 
     fn never_expiring_tokens(access: &str) -> AuthTokens {
