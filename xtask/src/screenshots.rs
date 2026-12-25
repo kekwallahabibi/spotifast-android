@@ -250,7 +250,7 @@ pub fn run() -> Result<(), String> {
                 spotifast_ui::app::PlatformAction::ShowSoftKeyboard => "ShowSoftKeyboard",
                 spotifast_ui::app::PlatformAction::HideSoftKeyboard => "HideSoftKeyboard",
                 spotifast_ui::app::PlatformAction::ReadClipboard => "ReadClipboard",
-                spotifast_ui::app::PlatformAction::WriteClipboard(_) => "WriteClipboard",
+                spotifast_ui::app::PlatformAction::WriteClipboard { .. } => "WriteClipboard",
                 spotifast_ui::app::PlatformAction::RequestExit => "RequestExit",
             })
             .collect();
@@ -382,6 +382,31 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| format!("13-search-selection.png: {e}"))?;
     if !sel_list.cmds.iter().any(|cmd| cmd.color0 == 0x801D_B954) {
         return Err("13-search-selection.png: selection highlight was not drawn".to_string());
+    }
+    let chips: Vec<_> = sel_list
+        .cmds
+        .iter()
+        .filter(|cmd| {
+            cmd.color0 == spotifast_ui::app::COLOR_CARD
+                && (cmd.h - 36.0 * DPI_SCALE).abs() < 0.5
+                && (cmd.radius - 18.0 * DPI_SCALE).abs() < 0.5
+                && cmd.y > HEIGHT as f32 * 0.5
+        })
+        .collect();
+    if chips.len() != 4 {
+        return Err(format!(
+            "13-search-selection.png: expected 4 action chips, found {}",
+            chips.len()
+        ));
+    }
+    let chip_y = chips[0].y;
+    if chips.iter().any(|cmd| (cmd.y - chip_y).abs() > 0.5) {
+        return Err("13-search-selection.png: action chips are not in one row".to_string());
+    }
+    let mut chip_x: Vec<f32> = chips.iter().map(|cmd| cmd.x).collect();
+    chip_x.sort_by(f32::total_cmp);
+    if chip_x.windows(2).any(|pair| pair[1] - pair[0] < 1.0) {
+        return Err("13-search-selection.png: action chips overlap".to_string());
     }
     let sel_img = renderer.render(sel_list);
     let sel_png = encode_png(&sel_img);

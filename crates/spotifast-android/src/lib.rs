@@ -174,7 +174,7 @@ pub fn dispatch_clipboard_write(
     seam: &mut impl jni::ClipboardSeam,
 ) -> bool {
     match action {
-        PlatformAction::WriteClipboard(text) => seam.write_clipboard(text.as_str()),
+        PlatformAction::WriteClipboard { text, .. } => seam.write_clipboard(text.as_str()),
         _ => false,
     }
 }
@@ -615,7 +615,7 @@ mod platform {
         /// Clipboard text awaiting the main-thread write (explicit Copy/Cut
         /// only): the event thread stores it, the main thread takes and
         /// writes it. Contents are never logged.
-        pending_clipboard_write: Arc<Mutex<Option<String>>>,
+        pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>>,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -655,7 +655,7 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: Arc<Mutex<Option<String>>>,
+        pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
     }
@@ -791,6 +791,47 @@ mod platform {
         fn write_clipboard(&mut self, text: &str) -> bool {
             // SAFETY: same main-thread contract as read_clipboard.
             unsafe { jni_helpers::write_clipboard_text(self.env, self.activity, text) }
+        }
+    }
+
+    /// Writes the pending explicit Copy/Cut text to the clipboard on the
+    /// main thread. Returns `true` when there was nothing to write or the
+    /// write succeeded; on failure the UI is told so it can restore the
+    /// field (never logging the text, R-AND-9).
+    ///
+    /// # Safety
+    /// Must run on the Android main UI thread while `state` is live.
+    unsafe fn write_pending_clipboard(state: &AppState) -> bool {
+        let pending = match state.pending_clipboard_write.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => {
+                log_error("clipboard write failed: stage=queue_lock_poisoned");
+                // The sequence id is inside the poisoned lock; the UI still
+                // gets a fixed error notice (seq 0 matches no pending write).
+                state.send(Command::Input(InputEvent::ClipboardWriteFailed(0)));
+                return false;
+            }
+        };
+        let Some((seq, text)) = pending else {
+            return true;
+        };
+        let act = state.act;
+        let env = if act.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: caller guarantees `act` is the live activity on this thread.
+            unsafe { (*act).env }
+        };
+        let mut clipboard = MainThreadClipboard {
+            env,
+            activity: state.activity_global,
+        };
+        if clipboard.write_clipboard(&text) {
+            true
+        } else {
+            log_error("clipboard write failed: stage=set_primary_clip");
+            state.send(Command::Input(InputEvent::ClipboardWriteFailed(seq)));
+            false
         }
     }
 
@@ -930,7 +971,8 @@ mod platform {
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
-            let pending_clipboard_write: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>> =
+                Arc::new(Mutex::new(None));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -1422,28 +1464,7 @@ mod platform {
             // SAFETY: same contract as the block above.
             unsafe {
                 let state = &*state;
-                let text = match state.pending_clipboard_write.lock() {
-                    Ok(mut slot) => slot.take(),
-                    Err(_) => {
-                        log_error("clipboard write failed: stage=queue_lock_poisoned");
-                        None
-                    }
-                };
-                if let Some(text) = text {
-                    let act = state.act;
-                    let env = if act.is_null() {
-                        std::ptr::null_mut()
-                    } else {
-                        (*act).env
-                    };
-                    let mut clipboard = MainThreadClipboard {
-                        env,
-                        activity: state.activity_global,
-                    };
-                    if !clipboard.write_clipboard(&text) {
-                        log_error("clipboard write failed: stage=set_primary_clip");
-                    }
-                }
+                write_pending_clipboard(state);
             }
         }
         if read_clipboard {
@@ -1517,10 +1538,10 @@ mod platform {
                     let keycode = AKeyEvent_getKeyCode(event);
                     let meta = AKeyEvent_getMetaState(event);
                     match key_event_to_input(action, keycode, meta) {
-                        Some(InputEvent::PasteRequest) => {
-                            // The clipboard read runs here, on the main UI
-                            // thread, only for an explicit paste gesture:
-                            // no polling, and the text is never logged.
+                        Some(InputEvent::PasteRequest) if state.ime_write < 0 => {
+                            // No self-pipe: the event thread cannot reach the
+                            // main thread for a clipboard read, so keep the
+                            // direct main-thread read (R-AND-9).
                             let act = state.act;
                             let (env, activity) = if act.is_null() {
                                 (std::ptr::null_mut(), std::ptr::null_mut())
@@ -1534,6 +1555,11 @@ mod platform {
                             1
                         }
                         Some(input) => {
+                            // Includes PasteRequest with a self-pipe: it travels
+                            // through the event-thread FIFO so an earlier
+                            // Copy/Cut command is dispatched (and its clipboard
+                            // write queued) before the read. The actual clipboard
+                            // read still happens on the main thread via the pipe.
                             state.send(Command::Input(input));
                             1
                         }
@@ -1612,7 +1638,7 @@ mod platform {
         activity_global: JObject,
         ime_write: c_int,
         pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: &Arc<Mutex<Option<String>>>,
+        pending_clipboard_write: &Arc<Mutex<Option<(u64, String)>>>,
     ) {
         let mut ime = PipeImeSeam { act, ime_write };
         let mut browser = PipeBrowserSeam {
@@ -1642,15 +1668,16 @@ mod platform {
                 PlatformAction::OpenBrowser(_)
                 | PlatformAction::ShowSoftKeyboard
                 | PlatformAction::HideSoftKeyboard => {}
-                PlatformAction::WriteClipboard(text) => {
+                PlatformAction::WriteClipboard { text, seq } => {
                     // Explicit Copy/Cut only: hand the text to the main
                     // thread through the shared slot + pipe byte (the pipe
                     // itself carries no text). Contents are never logged.
                     let mut dispatched = false;
+                    let mut report_failure = false;
                     if ime_write >= 0 {
                         match pending_clipboard_write.lock() {
                             Ok(mut slot) => {
-                                *slot = Some(text.as_str().to_string());
+                                *slot = Some((*seq, text.as_str().to_string()));
                                 drop(slot);
                                 let byte = [IME_CMD_WRITE_CLIPBOARD];
                                 // SAFETY: ime_write is our O_NONBLOCK pipe
@@ -1658,19 +1685,35 @@ mod platform {
                                 // joins this thread.
                                 let written =
                                     unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
-                                dispatched = written == 1;
-                                if !dispatched {
-                                    // The byte never reached the main
-                                    // thread: drop the queued text instead
-                                    // of stranding copied content in memory.
-                                    if let Ok(mut slot) = pending_clipboard_write.lock() {
-                                        *slot = None;
-                                    }
+                                if written == 1 {
+                                    dispatched = true;
+                                } else {
+                                    // Only drop/report when the slot still
+                                    // belongs to this write: if the main
+                                    // thread already took it, that thread owns
+                                    // the outcome (and its failure report).
+                                    let still_ours = match pending_clipboard_write.lock() {
+                                        Ok(mut slot) => {
+                                            if slot.as_ref().is_some_and(|(pending_seq, _)| {
+                                                *pending_seq == *seq
+                                            }) {
+                                                *slot = None;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        Err(_) => true,
+                                    };
                                     log_error("clipboard write request failed: stage=pipe_write");
+                                    if still_ours {
+                                        report_failure = true;
+                                    }
                                 }
                             }
                             Err(_) => {
-                                log_error("clipboard write failed: stage=queue_lock_poisoned")
+                                log_error("clipboard write failed: stage=queue_lock_poisoned");
+                                report_failure = true;
                             }
                         }
                     }
@@ -1683,7 +1726,10 @@ mod platform {
                         unsafe {
                             match jni_helpers::attach_current_thread(vm) {
                                 None => {
-                                    log_error("clipboard write failed: stage=attach_current_thread")
+                                    log_error(
+                                        "clipboard write failed: stage=attach_current_thread",
+                                    );
+                                    report_failure = true;
                                 }
                                 Some(env) => {
                                     let ok = {
@@ -1696,10 +1742,17 @@ mod platform {
                                     jni_helpers::detach_current_thread(vm);
                                     if !ok {
                                         log_error("clipboard write failed: stage=set_primary_clip");
+                                        report_failure = true;
                                     }
                                 }
                             }
                         }
+                    }
+                    if report_failure {
+                        // The write definitely did not happen: tell the UI so
+                        // it restores the optimistic Copy/Cut instead of
+                        // losing the text silently.
+                        let _ = app.handle_input(InputEvent::ClipboardWriteFailed(*seq));
                     }
                 }
                 PlatformAction::ReadClipboard => {
@@ -2156,6 +2209,7 @@ mod platform {
                             // A new press starts a new long-press window, and a
                             // release/cancel ends it, even when one batch
                             // carries the whole gesture (tap-tap sequences).
+                            let paste_requested = matches!(&event, InputEvent::PasteRequest);
                             match &event {
                                 InputEvent::PointerDown { .. } => {
                                     press_since = Some(now);
@@ -2168,6 +2222,12 @@ mod platform {
                                 _ => {}
                             }
                             actions.extend(app.handle_input(event));
+                            if paste_requested {
+                                // Resolved on the main thread via the IME
+                                // self-pipe; ordering behind any earlier
+                                // WriteClipboard command is preserved.
+                                actions.push(PlatformAction::ReadClipboard);
+                            }
                         }
                         Command::DeepLink(uri) => {
                             if deep_links.accept(&uri) {
@@ -2251,6 +2311,35 @@ mod platform {
                                 FrameOutcome::Drawn => force_frame = false,
                                 FrameOutcome::Skipped => {}
                                 FrameOutcome::ContextLost => context_lost = true,
+                            }
+                        }
+                        // Actions produced outside `handle_input` (login or
+                        // resume focus resets) are dispatched like input ones.
+                        let pending = app.take_platform_actions();
+                        if !pending.is_empty() {
+                            dispatch_actions(
+                                &pending,
+                                &mut app,
+                                act,
+                                vm,
+                                activity_global,
+                                ime_write,
+                                &pending_browser_urls,
+                                &pending_clipboard_write,
+                            );
+                            if ime_write >= 0
+                                && pending.iter().any(|action| {
+                                    matches!(
+                                        action,
+                                        PlatformAction::ShowSoftKeyboard
+                                            | PlatformAction::HideSoftKeyboard
+                                    )
+                                })
+                            {
+                                insets_retry = IME_INSETS_RETRY_DELAYS_MS
+                                    .iter()
+                                    .map(|ms| Instant::now() + Duration::from_millis(*ms))
+                                    .collect();
                             }
                         }
                     }
@@ -2495,7 +2584,10 @@ mod tests {
         let mut clipboard = RecordingClipboard {
             written: Vec::new(),
         };
-        let action = PlatformAction::WriteClipboard(ClipboardText::new("hello"));
+        let action = PlatformAction::WriteClipboard {
+            text: ClipboardText::new("hello"),
+            seq: 7,
+        };
         assert!(dispatch_clipboard_write(&action, &mut clipboard));
         assert_eq!(clipboard.written, vec!["hello".to_string()]);
         // Non-write actions never touch the clipboard.

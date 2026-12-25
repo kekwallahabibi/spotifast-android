@@ -372,6 +372,42 @@ pub fn measure_text_bold(text: &str, scale: f32) -> f32 {
     measure_text_impl(text, scale, true)
 }
 
+/// Number of leading characters of a single-line string that [`push_text`]
+/// actually draws inside `max_width` (same truncation rule: a glyph that
+/// would cross the limit stops the line). `max_width <= 0` means unbounded.
+pub fn visible_char_count(text: &str, max_width: f32, scale: f32) -> usize {
+    if scale <= 0.0 {
+        return 0;
+    }
+    let face = &advances()[0];
+    let mut pen = 0.0_f32;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                pen = 0.0;
+                count += 1;
+            }
+            '\r' => {
+                count += 1;
+            }
+            _ => {
+                let Some(glyph) = face.glyph(ch) else {
+                    count += 1;
+                    continue;
+                };
+                let advance = glyph.advance * scale;
+                if max_width > 0.0 && pen + advance > max_width {
+                    break;
+                }
+                pen += advance;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 /// Pen offset (px from the text start) of the caret before char `char_idx`
 /// of a single-line string at `scale`, using real per-glyph advances.
 /// Characters without a glyph advance by zero, matching [`measure_text`].
@@ -837,6 +873,38 @@ mod tests {
         // Scale applies to both directions.
         assert_eq!(char_index_at_x("Wi", w_w * 2.0 * 0.51, 2.0), 1);
         assert!((x_for_char_index("Wi", 1, 2.0) - w_w * 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn visible_char_count_matches_the_drawn_prefix() {
+        // The limit stops the line at the first glyph that would cross it.
+        let width = measure_text("Wi", 1.0);
+        assert_eq!(visible_char_count("Wi", width - 0.01, 1.0), 1);
+        assert_eq!(visible_char_count("Wi", width, 1.0), 2);
+        assert_eq!(visible_char_count("Wi", 0.0, 1.0), 2, "0 is unbounded");
+        assert_eq!(visible_char_count("Wi", -1.0, 1.0), 2);
+        assert_eq!(visible_char_count("Wi", 0.0, 0.0), 0);
+        assert_eq!(visible_char_count("", 10.0, 1.0), 0);
+        assert_eq!(
+            visible_char_count("abc", measure_text("a", 1.0) - 0.01, 1.0),
+            0
+        );
+        // A newline resets the pen like push_text_impl does: the first line
+        // does not shrink the width left for the second.
+        let w_a = measure_text("a", 1.0);
+        let w_b = measure_text("b", 1.0);
+        assert!(visible_char_count("a\nb", w_a.max(w_b) + 0.1, 1.0) == 3);
+        // A carriage return and unsupported glyphs are counted with zero
+        // advance (push_text_impl skips them without drawing).
+        assert!(atlas().face(false).glyph('\u{4E2D}').is_none());
+        assert_eq!(
+            visible_char_count("a\rb", measure_text("ab", 1.0) + 0.001, 1.0),
+            3
+        );
+        assert_eq!(
+            visible_char_count("a\u{4E2D}b", measure_text("ab", 1.0) + 0.001, 1.0),
+            3
+        );
     }
 
     #[test]
