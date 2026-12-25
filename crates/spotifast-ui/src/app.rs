@@ -55,6 +55,14 @@ pub const COLOR_DIVIDER: u32 = 0x1AFF_FFFF;
 pub const COLOR_TRACK_BG: u32 = 0x33FF_FFFF;
 /// Error feedback (auth failures, unreadable session).
 pub const COLOR_ERROR: u32 = 0xFFE0_507A;
+/// Translucent accent wash behind selected text.
+const COLOR_SELECTION: u32 = 0x801D_B954;
+/// Text scale of the search field (hit-testing uses the same constant).
+const SEARCH_TEXT_SCALE: f32 = 1.2;
+/// Text scale of the Client ID field (hit-testing uses the same constant).
+const CLIENT_ID_TEXT_SCALE: f32 = 1.0;
+/// Maximum clipboard text bytes (mirrors `spotifast-android::jni::MAX_CLIPBOARD_BYTES`).
+const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Public event types
@@ -211,6 +219,33 @@ pub enum InputEvent {
     /// Whole clipboard text, inserted atomically. The platform caps its size
     /// and the UI applies the focused field's filter.
     PasteText(ClipboardText),
+    /// The user asked to copy the selection (Ctrl+C). The UI answers with
+    /// [`PlatformAction::WriteClipboard`] and collapses the selection to the
+    /// end of the copied range.
+    CopyRequest,
+    /// The user asked to cut the selection (Ctrl+X): copy, then delete it.
+    CutRequest,
+    /// The user asked to select the whole field (Ctrl+A).
+    SelectAllRequest,
+    /// Move the caret one char left; `extend_selection` (Shift) extends the
+    /// selection instead of collapsing it.
+    CursorLeft {
+        extend_selection: bool,
+    },
+    /// Move the caret one char right; see [`InputEvent::CursorLeft`].
+    CursorRight {
+        extend_selection: bool,
+    },
+    /// Move the caret to the start of the field; see [`InputEvent::CursorLeft`].
+    CursorHome {
+        extend_selection: bool,
+    },
+    /// Move the caret to the end of the field; see [`InputEvent::CursorLeft`].
+    CursorEnd {
+        extend_selection: bool,
+    },
+    /// Delete the char after the caret (or the selection), if any.
+    DeleteForward,
     Backspace,
     BackKey,
     /// OAuth redirect URI delivered by an Android intent.
@@ -222,6 +257,14 @@ pub enum InputEvent {
     /// the authorize URL of the failed attempt so a late failure of an older
     /// attempt cannot cancel a newer one.
     BrowserOpenFailed(AuthorizeUrl),
+    /// The platform could not write the explicit Copy/Cut identified by
+    /// `seq` to the clipboard. Carries no text (R-SEC-4): the UI keeps the
+    /// pending edit state and restores it when the sequence matches.
+    ClipboardWriteFailed(u64),
+    /// The platform wrote the explicit Copy/Cut identified by `seq`; the UI
+    /// drops the matching recovery record so pending records stay bounded by
+    /// the platform's write queue.
+    ClipboardWriteSucceeded(u64),
 }
 
 /// Login state of the Spotify account backing the UI.
@@ -247,6 +290,14 @@ pub enum PlatformAction {
     /// back as [`InputEvent::PasteText`]. Emitted only for an explicit user
     /// gesture (long-press on a text field, Ctrl+V / `KEYCODE_PASTE`).
     ReadClipboard,
+    /// Write text to the primary clipboard on the platform's UI thread
+    /// (explicit Copy/Cut action only, never background polling; the text
+    /// rides in the redacted [`ClipboardText`] and is never logged). `seq`
+    /// identifies the write so a failure restores exactly its UI state.
+    WriteClipboard {
+        text: ClipboardText,
+        seq: u64,
+    },
     RequestExit,
 }
 
@@ -317,9 +368,274 @@ struct PointerState {
     last_y: f32,
     last_time_ms: u64,
     travel: f32,
-    /// A long-press paste already ran for this press: the release must not
-    /// also run the tap action (it would re-focus and re-open the IME).
+    /// A long-press gesture already ran for this press: the release must not
+    /// also run the tap action (it would re-focus/re-place the caret and
+    /// re-open the IME, discarding a fresh selection).
     paste_fired: bool,
+    /// A long-press selection drag is in progress: moves extend the
+    /// selection instead of scrolling, until the finger lifts.
+    selecting: bool,
+    /// Field whose selection the drag extends.
+    selecting_field: Option<TextField>,
+}
+
+/// Which of the two text fields a text-editing operation targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextField {
+    ClientId,
+    Search,
+}
+
+/// Caret and selection of one text field, shared by both fields: the caret
+/// is a char index into the field text, `anchor` is the fixed end of a
+/// selection while the caret is its moving end. All indices are char
+/// indices (not bytes), clamped to the text length at every use so a
+/// shrunken field can never leave a stale caret.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TextEditState {
+    cursor: usize,
+    anchor: Option<usize>,
+}
+
+impl TextEditState {
+    /// The selection as a `(start, end)` char range, if the anchor and the
+    /// caret span at least one char.
+    fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        if anchor == self.cursor {
+            return None;
+        }
+        Some((anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    fn clamp(&mut self, len: usize) {
+        let cursor = self.cursor.min(len);
+        self.cursor = cursor;
+        self.anchor = self
+            .anchor
+            .map(|anchor| anchor.min(len))
+            .filter(|&anchor| anchor != cursor);
+    }
+
+    /// Caret at the end, no selection (the unfocus/reset state).
+    fn reset_end(&mut self, len: usize) {
+        self.cursor = len;
+        self.anchor = None;
+    }
+
+    fn select_range(&mut self, start: usize, end: usize) {
+        self.anchor = Some(start);
+        self.cursor = end;
+    }
+
+    fn select_all(&mut self, len: usize) {
+        self.anchor = Some(0);
+        self.cursor = len;
+    }
+
+    fn move_left(&mut self, extend: bool, len: usize) {
+        self.clamp(len);
+        if extend {
+            if self.anchor.is_none() && self.selection().is_none() {
+                self.anchor = Some(self.cursor);
+            }
+            self.cursor = self.cursor.saturating_sub(1);
+        } else if let Some((start, _)) = self.selection() {
+            self.cursor = start;
+            self.anchor = None;
+        } else {
+            self.anchor = None;
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+    }
+
+    fn move_right(&mut self, extend: bool, len: usize) {
+        self.clamp(len);
+        if extend {
+            if self.anchor.is_none() && self.selection().is_none() {
+                self.anchor = Some(self.cursor);
+            }
+            self.cursor = (self.cursor + 1).min(len);
+        } else if let Some((_, end)) = self.selection() {
+            self.cursor = end;
+            self.anchor = None;
+        } else {
+            self.anchor = None;
+            self.cursor = (self.cursor + 1).min(len);
+        }
+    }
+
+    fn move_home(&mut self, extend: bool, len: usize) {
+        self.clamp(len);
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        if !extend {
+            self.anchor = None;
+        }
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self, extend: bool, len: usize) {
+        self.clamp(len);
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        if !extend {
+            self.anchor = None;
+        }
+        self.cursor = len;
+    }
+
+    fn selected_text(&self, text: &str) -> String {
+        match self.selection() {
+            Some((start, end)) => text.chars().skip(start).take(end - start).collect(),
+            None => String::new(),
+        }
+    }
+
+    /// Deletes the selection from `text`, leaving the caret at its start.
+    /// Returns whether anything was deleted.
+    fn delete_selection(&mut self, text: &mut String) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        let byte_start = byte_index_of_char(text, start);
+        let byte_end = byte_index_of_char(text, end);
+        text.replace_range(byte_start..byte_end, "");
+        self.cursor = start;
+        self.anchor = None;
+        true
+    }
+
+    /// Replaces the selection (if any) with `inserted` at the caret.
+    fn insert(&mut self, text: &mut String, inserted: &str) {
+        self.clamp(text.chars().count());
+        self.delete_selection(text);
+        let at = byte_index_of_char(text, self.cursor);
+        text.insert_str(at, inserted);
+        self.cursor += inserted.chars().count();
+        self.anchor = None;
+    }
+
+    /// Deletes the selection, else the char before the caret.
+    fn delete_backward(&mut self, text: &mut String) -> bool {
+        self.clamp(text.chars().count());
+        if self.delete_selection(text) {
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let from = byte_index_of_char(text, self.cursor - 1);
+        let to = byte_index_of_char(text, self.cursor);
+        text.replace_range(from..to, "");
+        self.cursor -= 1;
+        true
+    }
+
+    /// Deletes the selection, else the char after the caret.
+    fn delete_forward(&mut self, text: &mut String) -> bool {
+        let len = text.chars().count();
+        self.clamp(len);
+        if self.delete_selection(text) {
+            return true;
+        }
+        if self.cursor >= len {
+            return false;
+        }
+        let from = byte_index_of_char(text, self.cursor);
+        let to = byte_index_of_char(text, self.cursor + 1);
+        text.replace_range(from..to, "");
+        true
+    }
+
+    /// The word at char `index`: the maximal run of alphanumeric or `_`
+    /// chars containing it, or the single char at `index` when it is not a
+    /// word char (punctuation/space long-press selects just that char).
+    /// An index at/past the end yields the empty range at the end.
+    fn word_range_at(text: &str, index: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        if index >= chars.len() {
+            return (chars.len(), chars.len());
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if !is_word(chars[index]) {
+            return (index, index + 1);
+        }
+        let mut start = index;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    }
+}
+
+/// State kept from each explicit Copy/Cut so a platform clipboard write
+/// failure can restore the field instead of silently losing the selection
+/// (or the cut text). Never formatted (it holds field text, R-SEC-3).
+struct ClipboardUndo {
+    seq: u64,
+    field: TextField,
+    /// Field text before the action.
+    text: String,
+    /// Edit state before the action (including selection direction).
+    pre_edit: TextEditState,
+    /// Field text after the optimistic Copy/Cut mutation; restore requires the
+    /// field to still hold exactly this text.
+    post_text: String,
+    /// Cursor/selection after the optimistic mutation; a later caret move or
+    /// selection wins over a late failure.
+    post_edit: TextEditState,
+    /// Edit generation after the optimistic mutation; any intervening edit,
+    /// caret move or refocus invalidates selection restoration.
+    post_epoch: u64,
+    /// True for Cut (the optimistic mutation removed text to recover).
+    is_cut: bool,
+    message: &'static str,
+}
+
+/// Pending clipboard undo entries are bounded to match the platform's
+/// pending-write FIFO (`MAX_PENDING_CLIPBOARD_WRITES`): a new Copy/Cut is
+/// rejected while the queue is full, so no pending recovery record is evicted.
+const MAX_PENDING_CLIPBOARD_UNDOS: usize = 8;
+
+/// Outcome of a settings save. `DeferredCut` means the save completed with
+/// the pre-Cut Client ID substituted on disk while the in-memory post-Cut
+/// value is still unconfirmed; callers that require the saved ID (login)
+/// must not proceed on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSave {
+    Saved,
+    DeferredCut,
+}
+
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Caps copied/cut text at the clipboard byte limit on a char boundary.
+fn truncate_clipboard_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// Byte offset of char `char_idx` in `text` (its length when past the end).
+fn byte_index_of_char(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 /// One notice-strip message: primary text and color, an optional second line
@@ -358,6 +674,11 @@ enum TapAction {
     Back,
     FocusSearch,
     ClearSearch,
+    /// Selection action chips (drawn only while a selection exists).
+    CopySelection,
+    CutSelection,
+    PasteSelection,
+    SelectAllText,
     /// Opens the album detail screen for the given album id.
     OpenAlbum(String),
     /// Opens the artist detail screen for the given artist id.
@@ -862,9 +1183,39 @@ pub struct SpotifastApp {
     history: Vec<Screen>,
     search_query: String,
     search_focused: bool,
+    /// Caret/selection of the search field (see [`TextEditState`]).
+    search_edit: TextEditState,
+    /// Monotonic edit/caret generation of the search field: a late clipboard
+    /// failure never restores a selection after any intervening edit or move.
+    search_edit_epoch: u64,
+    /// Logical x of the search text start, recorded at draw time for
+    /// tap-to-place hit-testing.
+    search_text_x: f32,
+    /// Maximum width the search text is drawn in, recorded at draw time so
+    /// hit-testing, caret and selection stop at the drawn (truncated) glyphs.
+    search_text_max_w: f32,
     scroll: [ScrollState; SCROLL_SLOTS],
     pointer: PointerState,
     client_id_focused: bool,
+    /// Caret/selection of the Client ID field (see [`TextEditState`]).
+    client_edit: TextEditState,
+    /// Monotonic edit/caret generation of the Client ID field.
+    client_edit_epoch: u64,
+    /// Logical x of the Client ID text start, recorded at draw time.
+    client_text_x: f32,
+    /// Maximum width the Client ID text is drawn in (see `search_text_max_w`).
+    client_text_max_w: f32,
+    /// This instance changed the Client ID since the last successful save;
+    /// account-transition resets only persist changes this instance owns.
+    client_id_edited: bool,
+    /// Recent explicit Copies/Cuts, restored if their platform clipboard
+    /// write fails (matched by sequence id).
+    clipboard_undos: Vec<ClipboardUndo>,
+    /// Next clipboard write sequence id (never reused within a session).
+    next_clipboard_seq: u64,
+    /// Platform actions produced outside `handle_input` (login/resume resets),
+    /// drained by the host via [`Self::take_platform_actions`].
+    pending_platform_actions: Vec<PlatformAction>,
     /// Shows the instruction row in Settings after tapping Sign in with an
     /// empty Client ID; cleared once a non-empty ID is entered, login starts,
     /// or the user leaves Settings.
@@ -994,9 +1345,21 @@ impl SpotifastApp {
             history: Vec::new(),
             search_query: String::new(),
             search_focused: false,
+            search_edit: TextEditState::default(),
+            search_edit_epoch: 0,
+            search_text_x: 0.0,
+            search_text_max_w: 0.0,
             scroll: [ScrollState::default(); SCROLL_SLOTS],
             pointer: PointerState::default(),
             client_id_focused: false,
+            client_edit: TextEditState::default(),
+            client_edit_epoch: 0,
+            client_text_x: 0.0,
+            client_id_edited: false,
+            client_text_max_w: 0.0,
+            clipboard_undos: Vec::new(),
+            next_clipboard_seq: 0,
+            pending_platform_actions: Vec::new(),
             client_id_hint: false,
             account_status,
             settings_error,
@@ -1134,6 +1497,402 @@ impl SpotifastApp {
         insets
     }
 
+    // -- shared text editing (both fields, one state machine) -------------
+
+    /// The field keyboard/selection operations apply to right now: the
+    /// focused Client ID, else the focused search field.
+    fn editable_field(&self) -> Option<TextField> {
+        if self.client_id_focused {
+            Some(TextField::ClientId)
+        } else if self.screen == Screen::Search && self.search_focused {
+            Some(TextField::Search)
+        } else {
+            None
+        }
+    }
+
+    fn field_text(&self, field: TextField) -> String {
+        match field {
+            TextField::ClientId => self.spotify.client_id(),
+            TextField::Search => self.search_query.clone(),
+        }
+    }
+
+    /// Stores `text` into `field` and runs the per-field change effects the
+    /// old append-only paths ran inline (search debounce/scroll, Client ID
+    /// hint). Filtering happens on insertion paths only, never here, so
+    /// copy/selection always operate on the raw stored text.
+    fn set_field_text(&mut self, field: TextField, text: String) {
+        match field {
+            TextField::ClientId => {
+                let non_empty = !text.trim().is_empty();
+                let changed = text != self.spotify.client_id();
+                self.spotify
+                    .update_settings(|settings| settings.client_id = text);
+                if changed {
+                    self.client_id_edited = true;
+                    // The authorize URL and the callback exchange bind the
+                    // Client ID used at launch: changing it afterwards would
+                    // let a fresh callback Activity redeem the code under a
+                    // different ID. Invalidate the pending attempt instead.
+                    if self.pending_login_state.is_some() {
+                        self.retire_browser_attempt();
+                    }
+                }
+                if non_empty {
+                    self.client_id_hint = false;
+                }
+            }
+            TextField::Search => {
+                self.search_query = text;
+                self.search_changed();
+                if self.search_query.is_empty() {
+                    self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
+                }
+            }
+        }
+        self.mark_field_edited(field);
+    }
+
+    fn edit_state_mut(&mut self, field: TextField) -> &mut TextEditState {
+        match field {
+            TextField::ClientId => &mut self.client_edit,
+            TextField::Search => &mut self.search_edit,
+        }
+    }
+
+    fn edit_state(&self, field: TextField) -> &TextEditState {
+        match field {
+            TextField::ClientId => &self.client_edit,
+            TextField::Search => &self.search_edit,
+        }
+    }
+
+    fn edit_epoch(&self, field: TextField) -> u64 {
+        match field {
+            TextField::ClientId => self.client_edit_epoch,
+            TextField::Search => self.search_edit_epoch,
+        }
+    }
+
+    fn mark_field_edited(&mut self, field: TextField) {
+        match field {
+            TextField::ClientId => self.client_edit_epoch = self.client_edit_epoch.wrapping_add(1),
+            TextField::Search => self.search_edit_epoch = self.search_edit_epoch.wrapping_add(1),
+        }
+    }
+
+    /// Logical x of the field's first text glyph, from the last draw.
+    fn field_text_x(&self, field: TextField) -> f32 {
+        match field {
+            TextField::ClientId => self.client_text_x,
+            TextField::Search => self.search_text_x,
+        }
+    }
+
+    /// Max width the field's text is drawn in, from the last draw.
+    fn field_text_max_w(&self, field: TextField) -> f32 {
+        match field {
+            TextField::ClientId => self.client_text_max_w,
+            TextField::Search => self.search_text_max_w,
+        }
+    }
+
+    fn field_text_scale(&self, field: TextField) -> f32 {
+        match field {
+            TextField::ClientId => CLIENT_ID_TEXT_SCALE,
+            TextField::Search => SEARCH_TEXT_SCALE,
+        }
+    }
+
+    /// Number of leading chars of `field` that are actually drawn (the field
+    /// truncates at its width).
+    fn visible_chars_in_field(&self, field: TextField) -> usize {
+        font::visible_char_count(
+            &self.field_text(field),
+            self.field_text_max_w(field),
+            self.field_text_scale(field),
+        )
+    }
+
+    /// Char index at a tap/drag x in `field`, hit-tested against real
+    /// glyph advances from the drawn text start and clamped to the drawn
+    /// prefix.
+    fn char_index_in_field(&self, field: TextField, x: f32) -> usize {
+        let text = self.field_text(field);
+        let scale = self.field_text_scale(field);
+        let visible = self.visible_chars_in_field(field);
+        font::char_index_at_x(&text, x - self.field_text_x(field), scale).min(visible)
+    }
+
+    /// Resets a field's caret/selection to the end of its text.
+    fn reset_field_edit(&mut self, field: TextField) {
+        let len = char_count(&self.field_text(field));
+        self.edit_state_mut(field).reset_end(len);
+    }
+
+    fn set_client_id_focused(&mut self, focused: bool) {
+        self.client_id_focused = focused;
+        if !focused {
+            self.reset_field_edit(TextField::ClientId);
+        }
+    }
+
+    fn set_search_focused(&mut self, focused: bool) {
+        self.search_focused = focused;
+        if !focused {
+            self.reset_field_edit(TextField::Search);
+        }
+    }
+
+    /// Inserts already-filtered text at the caret, replacing any selection.
+    fn insert_into_field(&mut self, field: TextField, inserted: &str) {
+        let mut text = self.field_text(field);
+        self.edit_state_mut(field).insert(&mut text, inserted);
+        self.set_field_text(field, text);
+        self.dirty = true;
+    }
+
+    /// Clears only the clipboard-owned failure notice when a new Copy/Cut
+    /// dispatches, leaving unrelated notices intact.
+    fn clear_clipboard_failure_notice(&mut self) {
+        if matches!(
+            self.live_status.as_deref(),
+            Some(
+                "Could not copy to the clipboard"
+                    | "Could not cut to the clipboard"
+                    | "Selection too long to cut"
+                    | "Clipboard busy, try again"
+            )
+        ) {
+            self.live_status = None;
+        }
+    }
+
+    /// Copy: writes the selection to the clipboard and collapses the caret
+    /// to the end of the copied range. No-op without a selection.
+    fn copy_selection(&mut self) -> Vec<PlatformAction> {
+        let Some(field) = self.editable_field() else {
+            return Vec::new();
+        };
+        if self.clipboard_undos.len() >= MAX_PENDING_CLIPBOARD_UNDOS {
+            self.live_status = Some("Clipboard busy, try again".to_string());
+            self.dirty = true;
+            return Vec::new();
+        }
+        let text = self.field_text(field);
+        let edit = self.edit_state_mut(field);
+        edit.clamp(char_count(&text));
+        let pre_edit = *edit;
+        let Some((_, end)) = edit.selection() else {
+            return Vec::new();
+        };
+        let copied = truncate_clipboard_bytes(edit.selected_text(&text), MAX_CLIPBOARD_BYTES);
+        if copied.is_empty() {
+            return Vec::new();
+        }
+        edit.cursor = end;
+        edit.anchor = None;
+        let post_edit = *edit;
+        self.mark_field_edited(field);
+        let post_epoch = self.edit_epoch(field);
+        let seq = self.next_clipboard_seq();
+        self.push_clipboard_undo(ClipboardUndo {
+            seq,
+            field,
+            text: text.clone(),
+            pre_edit,
+            post_text: text,
+            post_edit,
+            post_epoch,
+            is_cut: false,
+            message: "Could not copy to the clipboard",
+        });
+        self.clear_clipboard_failure_notice();
+        self.dirty = true;
+        vec![PlatformAction::WriteClipboard {
+            text: ClipboardText::new(copied),
+            seq,
+        }]
+    }
+
+    /// Cut: writes the selection to the clipboard, then deletes it. A
+    /// selection larger than the clipboard budget is rejected untouched:
+    /// never delete more text than the clipboard receives.
+    fn cut_selection(&mut self) -> Vec<PlatformAction> {
+        let Some(field) = self.editable_field() else {
+            return Vec::new();
+        };
+        if self.clipboard_undos.len() >= MAX_PENDING_CLIPBOARD_UNDOS {
+            self.live_status = Some("Clipboard busy, try again".to_string());
+            self.dirty = true;
+            return Vec::new();
+        }
+        let pre_text = self.field_text(field);
+        let mut text = pre_text.clone();
+        let edit = self.edit_state_mut(field);
+        edit.clamp(char_count(&text));
+        let pre_edit = *edit;
+        let Some((_, _)) = edit.selection() else {
+            return Vec::new();
+        };
+        let copied = edit.selected_text(&text);
+        if copied.is_empty() {
+            return Vec::new();
+        }
+        if copied.len() > MAX_CLIPBOARD_BYTES {
+            self.live_status = Some("Selection too long to cut".to_string());
+            self.dirty = true;
+            return Vec::new();
+        }
+        edit.delete_selection(&mut text);
+        let post_edit = *edit;
+        self.set_field_text(field, text.clone());
+        let post_epoch = self.edit_epoch(field);
+        let seq = self.next_clipboard_seq();
+        self.push_clipboard_undo(ClipboardUndo {
+            seq,
+            field,
+            text: pre_text,
+            pre_edit,
+            post_text: text,
+            post_edit,
+            post_epoch,
+            is_cut: true,
+            message: "Could not cut to the clipboard",
+        });
+        self.clear_clipboard_failure_notice();
+        self.dirty = true;
+        vec![PlatformAction::WriteClipboard {
+            text: ClipboardText::new(copied),
+            seq,
+        }]
+    }
+
+    fn next_clipboard_seq(&mut self) -> u64 {
+        self.next_clipboard_seq = self.next_clipboard_seq.wrapping_add(1);
+        self.next_clipboard_seq
+    }
+
+    fn push_clipboard_undo(&mut self, undo: ClipboardUndo) {
+        if self.clipboard_undos.len() >= MAX_PENDING_CLIPBOARD_UNDOS {
+            self.clipboard_undos.remove(0);
+        }
+        self.clipboard_undos.push(undo);
+    }
+
+    /// Restores the field from the Copy/Cut matching `seq` if the platform
+    /// reports that clipboard write failed, and surfaces a fixed error notice
+    /// (never the clipboard text, R-SEC-4). A stale failure (its sequence was
+    /// superseded or already handled) is ignored. A focused field restores
+    /// only when no edit, caret move or refocus intervened; an unfocused field
+    /// still recovers removed Cut text (without resurrecting a selection).
+    fn restore_after_clipboard_failure(&mut self, seq: u64) {
+        let Some(index) = self
+            .clipboard_undos
+            .iter()
+            .rposition(|undo| undo.seq == seq)
+        else {
+            if seq == 0 {
+                // Untagged lock-poisoned failure from the platform: report
+                // it, but no state can be restored without a sequence match.
+                self.live_status = Some("Could not write to the clipboard".to_string());
+                self.dirty = true;
+            }
+            return;
+        };
+        let undo = self.clipboard_undos.remove(index);
+        self.live_status = Some(undo.message.to_string());
+        let mut restored = false;
+        if self.field_text(undo.field) == undo.post_text
+            && self.edit_epoch(undo.field) == undo.post_epoch
+        {
+            if self.editable_field() == Some(undo.field) {
+                if *self.edit_state(undo.field) == undo.post_edit {
+                    if undo.is_cut {
+                        self.set_field_text(undo.field, undo.text);
+                    }
+                    // Restores the pre-action caret and selection direction.
+                    *self.edit_state_mut(undo.field) = undo.pre_edit;
+                    restored = true;
+                }
+            } else if undo.is_cut {
+                // Unfocus reset moved the caret; still recover the removed text,
+                // never resurrect a selection, and persist a Client ID.
+                self.set_field_text(undo.field, undo.text);
+                self.reset_field_edit(undo.field);
+                restored = true;
+                if undo.field == TextField::ClientId {
+                    self.persist_settings();
+                }
+            }
+        }
+        if !restored && undo.is_cut && undo.field == TextField::ClientId && !self.client_id_focused
+        {
+            // The edit intervened, so no text is restored — but the deferred
+            // save must still complete with the current (edited) value.
+            let _ = self.persist_settings();
+        }
+        self.dirty = true;
+    }
+
+    /// Drops the recovery record of a successful platform clipboard write and
+    /// completes any save deferred while that Cut was in flight.
+    fn acknowledge_clipboard_write(&mut self, seq: u64) {
+        if let Some(index) = self
+            .clipboard_undos
+            .iter()
+            .rposition(|undo| undo.seq == seq)
+        {
+            let undo = self.clipboard_undos.remove(index);
+            if undo.is_cut && undo.field == TextField::ClientId {
+                // Complete any save deferred while this Cut was in flight,
+                // even if the field was refocused since Done.
+                let _ = self.persist_settings();
+            }
+        }
+    }
+
+    /// Resets both fields' editing state on an account transition and drops
+    /// the soft keyboard if one of them was focused.
+    fn reset_text_editing_for_account_change(&mut self) {
+        let had_focus = self.client_id_focused || self.search_focused;
+        // Persist only changes this instance owns: an older Activity that
+        // never edited the Client ID must not overwrite newer shared
+        // settings with its stale snapshot. A pending Cut saves the pre-Cut
+        // value (see persist_settings). Retain pending Client ID Cut
+        // completion records so their outcome can still complete the deferred
+        // save; focus/selection reset below prevents any selection restore.
+        if self.client_id_edited {
+            let _ = self.persist_settings();
+        }
+        self.clipboard_undos
+            .retain(|undo| undo.field == TextField::ClientId && undo.is_cut);
+        self.set_client_id_focused(false);
+        self.set_search_focused(false);
+        if had_focus {
+            self.set_ime_inset(0.0);
+            self.pending_platform_actions
+                .push(PlatformAction::HideSoftKeyboard);
+        }
+    }
+
+    /// Platform actions produced outside `handle_input` (e.g. a login result
+    /// or resume unfocusing a field); the host drains them after each frame.
+    pub fn take_platform_actions(&mut self) -> Vec<PlatformAction> {
+        std::mem::take(&mut self.pending_platform_actions)
+    }
+
+    fn select_all_in_field(&mut self) {
+        let Some(field) = self.editable_field() else {
+            return;
+        };
+        let len = char_count(&self.field_text(field));
+        self.edit_state_mut(field).select_all(len);
+        self.mark_field_edited(field);
+        self.dirty = true;
+    }
+
     /// The area of the window a press must land in to be acted on: inside the
     /// side insets, below the header, and above the tab bar (plus mini player).
     ///
@@ -1163,6 +1922,8 @@ impl SpotifastApp {
                     last_time_ms: time_ms,
                     travel: 0.0,
                     paste_fired: false,
+                    selecting: false,
+                    selecting_field: None,
                 };
                 self.scroll_mut().velocity = 0.0;
                 self.dirty = true;
@@ -1175,6 +1936,20 @@ impl SpotifastApp {
                 let dx = x - self.pointer.last_x;
                 let dy = y - self.pointer.last_y;
                 self.pointer.travel += (dx * dx + dy * dy).sqrt();
+                // A selection drag moves the caret end of the selection
+                // (anchor fixed at long-press): it never scrolls.
+                if self.pointer.selecting {
+                    if let Some(field) = self.pointer.selecting_field {
+                        let index = self.char_index_in_field(field, x);
+                        self.edit_state_mut(field).cursor = index;
+                        self.mark_field_edited(field);
+                    }
+                    self.pointer.last_x = x;
+                    self.pointer.last_y = y;
+                    self.pointer.last_time_ms = time_ms;
+                    self.dirty = true;
+                    return actions;
+                }
                 let dt =
                     ((time_ms.saturating_sub(self.pointer.last_time_ms)).max(1)) as f32 / 1_000.0;
                 if self.pointer.travel > 4.0 && self.is_scrollable() {
@@ -1197,12 +1972,18 @@ impl SpotifastApp {
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
                 self.pointer.paste_fired = false;
+                // The selection itself survives the release (with its action
+                // chips); only the drag ends.
+                self.pointer.selecting = false;
+                self.pointer.selecting_field = None;
                 self.dirty = true;
             }
             InputEvent::PointerCancel => {
                 self.pointer.down = false;
                 self.pointer.travel = 0.0;
                 self.pointer.paste_fired = false;
+                self.pointer.selecting = false;
+                self.pointer.selecting_field = None;
                 self.dirty = true;
             }
             InputEvent::Scroll { delta_y } => {
@@ -1218,30 +1999,25 @@ impl SpotifastApp {
                 if self.client_id_focused {
                     if ch == '\n' || ch == '\r' {
                         // Enter/Done commits the Client ID and dismisses the IME.
-                        self.client_id_focused = false;
+                        self.set_client_id_focused(false);
                         self.persist_settings();
                         actions.push(PlatformAction::HideSoftKeyboard);
                         self.dirty = true;
                     } else if client_id_accepts(ch) {
-                        // Persisted on focus loss, not per keystroke: an fsync per
-                        // character would block the event loop.
-                        self.spotify
-                            .update_settings(|settings| settings.client_id.push(ch));
-                        if !self.spotify.client_id().trim().is_empty() {
-                            self.client_id_hint = false;
-                        }
-                        self.dirty = true;
+                        // Inserted at the caret (replacing any selection);
+                        // persisted on focus loss, not per keystroke: an
+                        // fsync per character would block the event loop.
+                        self.insert_into_field(TextField::ClientId, &ch.to_string());
                     }
                 } else if self.screen == Screen::Search {
                     if ch == '\n' || ch == '\r' {
                         // Enter searches immediately and dismisses the IME.
-                        self.search_focused = false;
+                        self.set_search_focused(false);
                         self.dispatch_live_search();
                         actions.push(PlatformAction::HideSoftKeyboard);
                     } else {
                         self.search_focused = true;
-                        self.search_query.push(ch);
-                        self.search_changed();
+                        self.insert_into_field(TextField::Search, &ch.to_string());
                     }
                     self.dirty = true;
                 }
@@ -1253,19 +2029,17 @@ impl SpotifastApp {
             InputEvent::PasteText(text) => {
                 if self.client_id_focused {
                     // Same filter as typing, applied to the whole string
-                    // before one atomic settings update.
+                    // before one atomic insert at the caret (replacing any
+                    // selection).
                     let accepted: String = text
                         .as_str()
                         .chars()
                         .filter(|&ch| client_id_accepts(ch))
                         .collect();
-                    if !accepted.is_empty() {
-                        self.spotify
-                            .update_settings(|settings| settings.client_id.push_str(&accepted));
-                        if !self.spotify.client_id().trim().is_empty() {
-                            self.client_id_hint = false;
-                        }
-                        self.dirty = true;
+                    if !accepted.is_empty()
+                        || self.edit_state(TextField::ClientId).selection().is_some()
+                    {
+                        self.insert_into_field(TextField::ClientId, &accepted);
                     }
                 } else if self.screen == Screen::Search && self.search_focused {
                     // The search field is single-line: drop line breaks and
@@ -1277,39 +2051,99 @@ impl SpotifastApp {
                         .chars()
                         .filter(|ch| !ch.is_control())
                         .collect();
-                    if !accepted.is_empty() {
-                        self.search_query.push_str(&accepted);
-                        self.search_changed();
+                    if !accepted.is_empty()
+                        || self.edit_state(TextField::Search).selection().is_some()
+                    {
+                        self.insert_into_field(TextField::Search, &accepted);
+                    }
+                }
+            }
+            InputEvent::CopyRequest => {
+                actions.extend(self.copy_selection());
+            }
+            InputEvent::CutRequest => {
+                actions.extend(self.cut_selection());
+            }
+            InputEvent::ClipboardWriteFailed(seq) => {
+                self.restore_after_clipboard_failure(seq);
+            }
+            InputEvent::ClipboardWriteSucceeded(seq) => {
+                self.acknowledge_clipboard_write(seq);
+            }
+            InputEvent::SelectAllRequest => {
+                self.select_all_in_field();
+            }
+            InputEvent::CursorLeft { extend_selection } => {
+                if let Some(field) = self.editable_field() {
+                    let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
+                    self.edit_state_mut(field).move_left(extend_selection, len);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
+                    self.dirty = true;
+                }
+            }
+            InputEvent::CursorRight { extend_selection } => {
+                if let Some(field) = self.editable_field() {
+                    let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
+                    self.edit_state_mut(field).move_right(extend_selection, len);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
+                    self.dirty = true;
+                }
+            }
+            InputEvent::CursorHome { extend_selection } => {
+                if let Some(field) = self.editable_field() {
+                    let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
+                    self.edit_state_mut(field).move_home(extend_selection, len);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
+                    self.dirty = true;
+                }
+            }
+            InputEvent::CursorEnd { extend_selection } => {
+                if let Some(field) = self.editable_field() {
+                    let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
+                    self.edit_state_mut(field).move_end(extend_selection, len);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
+                    self.dirty = true;
+                }
+            }
+            InputEvent::DeleteForward => {
+                if let Some(field) = self.editable_field() {
+                    let mut text = self.field_text(field);
+                    if self.edit_state_mut(field).delete_forward(&mut text) {
+                        self.set_field_text(field, text);
                         self.dirty = true;
                     }
                 }
             }
             InputEvent::Backspace => {
-                if self.client_id_focused {
-                    let mut popped = false;
-                    self.spotify
-                        .update_settings(|settings| popped = settings.client_id.pop().is_some());
-                    if popped {
+                if let Some(field) = self.editable_field() {
+                    let mut text = self.field_text(field);
+                    if self.edit_state_mut(field).delete_backward(&mut text) {
+                        // set_field_text resets the search scroll offset when
+                        // the query empties, as the clear button does.
+                        self.set_field_text(field, text);
                         self.dirty = true;
                     }
-                } else if self.screen == Screen::Search && self.search_focused {
-                    self.search_query.pop();
-                    self.search_changed();
-                    if self.search_query.is_empty() {
-                        // Results are gone: reset the retained offset, as the
-                        // clear button does, or the field stays under the header.
-                        self.scroll[Screen::Search.scroll_slot()] = ScrollState::default();
-                    }
-                    self.dirty = true;
                 }
             }
             InputEvent::BackKey => {
                 if self.client_id_focused {
-                    self.client_id_focused = false;
+                    self.set_client_id_focused(false);
                     self.persist_settings();
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if self.search_focused {
-                    self.search_focused = false;
+                    self.set_search_focused(false);
                     actions.push(PlatformAction::HideSoftKeyboard);
                 } else if let Some(previous) = self.history.pop() {
                     if previous != Screen::Settings {
@@ -1396,20 +2230,27 @@ impl SpotifastApp {
     /// gesture: the pointer is down and has not travelled past [`TAP_SLOP`].
     ///
     /// The platform host owns the timing (it knows the elapsed wall time) and
-    /// calls [`Self::long_press_paste`] once the hold threshold is reached.
+    /// calls [`Self::long_press_gesture`] once the hold threshold is reached.
     pub fn long_press_ready(&self) -> bool {
         self.pointer.down && self.pointer.travel < TAP_SLOP
     }
 
-    /// Runs the long-press paste gesture on the text field under the pointer:
-    /// focuses it (reusing the tap action, so the IME opens) and asks the
-    /// platform for the clipboard. Returns no action when the press is not on
-    /// a text field, or when the gesture is no longer a still press.
+    /// Runs the long-press gesture on the text field under the pointer.
+    /// Context decides, as in a normal text field:
     ///
-    /// This is the phone affordance: an IME's own paste menu commits text
-    /// through `commitText`, whose characters the NDK does not expose
-    /// (R-AND-9), so the app provides the gesture itself.
-    pub fn long_press_paste(&mut self) -> Vec<PlatformAction> {
+    /// - empty field, or a press at/past the last glyph: paste (focus the
+    ///   field, reusing the tap action so the IME opens, and ask the
+    ///   platform for the clipboard);
+    /// - a press on a glyph: select the word at the press point and arm the
+    ///   drag that extends/shrinks the selection until the finger lifts
+    ///   (the release keeps the selection and its action chips).
+    ///
+    /// Returns no action when the press is not on a text field, or when the
+    /// gesture is no longer a still press. This is the phone affordance: an
+    /// IME's own paste menu commits text through `commitText`, whose
+    /// characters the NDK does not expose (R-AND-9), so the app provides the
+    /// gesture itself.
+    pub fn long_press_gesture(&mut self) -> Vec<PlatformAction> {
         if !self.long_press_ready() {
             return Vec::new();
         }
@@ -1419,23 +2260,50 @@ impl SpotifastApp {
         if !self.visible_content_rect().contains(x, y) {
             return Vec::new();
         }
-        let on_text_field = self
+        let field = self
             .tap_targets
             .iter()
             .rev()
             .find(|target| target.rect.contains(x, y))
-            .is_some_and(|target| {
-                matches!(
-                    target.action,
-                    TapAction::FocusClientId | TapAction::FocusSearch
-                )
+            .and_then(|target| match target.action {
+                TapAction::FocusClientId => Some(TextField::ClientId),
+                TapAction::FocusSearch => Some(TextField::Search),
+                _ => None,
             });
-        if !on_text_field {
+        let Some(field) = field else {
             return Vec::new();
-        }
+        };
         self.pointer.paste_fired = true;
+        // Focus first (tap also places the caret at the press point, which
+        // the selection below supersedes).
         let mut actions = self.tap_at(x, y);
-        actions.push(PlatformAction::ReadClipboard);
+        let text = self.field_text(field);
+        let len = char_count(&text);
+        let scale = self.field_text_scale(field);
+        let visible = font::visible_char_count(&text, self.field_text_max_w(field), scale);
+        // Paste is decided by glyph bounds, not the caret midpoint: a press
+        // on the right half of the last glyph still lands on that glyph and
+        // selects its word; only a press at/past the drawn text end pastes.
+        let end_x = self.field_text_x(field) + font::x_for_char_index(&text, visible, scale);
+        if len == 0 || visible == 0 || x >= end_x {
+            actions.push(PlatformAction::ReadClipboard);
+        } else {
+            // Use the containing glyph, not the nearest caret midpoint: the
+            // right half of `b` in "ab cd" is inside `b`, but its nearest
+            // caret boundary is index 2 (the space).
+            let press_index = font::glyph_index_at_x(
+                &text,
+                x - self.field_text_x(field),
+                self.field_text_max_w(field),
+                scale,
+            )
+            .min(visible.saturating_sub(1));
+            let (start, end) = TextEditState::word_range_at(&text, press_index);
+            self.edit_state_mut(field).select_range(start, end);
+            self.mark_field_edited(field);
+            self.pointer.selecting = true;
+            self.pointer.selecting_field = Some(field);
+        }
         self.dirty = true;
         actions
     }
@@ -1520,7 +2388,7 @@ impl SpotifastApp {
             }
         }
         if screen != Screen::Settings && self.client_id_focused {
-            self.client_id_focused = false;
+            self.set_client_id_focused(false);
             self.persist_settings();
         }
         if screen != Screen::Settings {
@@ -1529,11 +2397,13 @@ impl SpotifastApp {
         let is_tab = screen.is_tab();
         let is_search = screen == Screen::Search;
         self.screen = screen;
+        // Any change away from Search (tab or detail) unfocuses its field:
+        // a dormant selection must never resurrect on return (R-UI-9).
+        if !is_search {
+            self.set_search_focused(false);
+        }
         if is_tab {
             self.history.clear();
-            if !is_search {
-                self.search_focused = false;
-            }
         } else if previous != self.screen {
             self.history.push(previous);
         }
@@ -1579,6 +2449,10 @@ impl SpotifastApp {
                 self.profile_warning = false;
                 // A new grant starts a new data session (R-AUTH-7).
                 self.clear_live_data();
+                // Text editing never carries a selection across accounts;
+                // an unfocused Client ID edit is still persisted first
+                // (every other unfocus path pairs the two, R-UI-2).
+                self.reset_text_editing_for_account_change();
                 self.request_screen_data();
             }
             Err(err) => {
@@ -1590,6 +2464,9 @@ impl SpotifastApp {
                     self.session_warning =
                         Some(format!("{} Profile unavailable, retry later.", err.message));
                     self.profile_warning = true;
+                    // The account is logged in: apply the same text-editing
+                    // reset as the Ok branch (R-UI-9).
+                    self.reset_text_editing_for_account_change();
                     self.request_screen_data();
                 } else {
                     self.account_status = AccountStatus::AuthError(err.message);
@@ -1602,10 +2479,47 @@ impl SpotifastApp {
     /// Mirrors the current settings into the client and persists them.
     ///
     /// Failure is surfaced in the settings feedback row, never swallowed.
-    fn persist_settings(&mut self) {
-        match self.spotify.save_settings() {
-            Ok(()) => self.settings_error = None,
-            Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
+    fn persist_settings(&mut self) -> SettingsSave {
+        // While a Client ID Cut write is still in flight, saving would commit
+        // the shortened text before the platform outcome is known: if the
+        // Activity dies in that window the cut text would be lost everywhere.
+        // Save a snapshot with the baseline Client ID from before the earliest
+        // pending Cut substituted instead, so independent settings stay
+        // durable and disk never holds the provisional deletion. Shared
+        // runtime configuration is never mutated. The write acknowledgement
+        // (success) or the failure restoration persists the final value.
+        // R-AND-9.
+        let baseline = self
+            .clipboard_undos
+            .iter()
+            .filter(|undo| undo.field == TextField::ClientId && undo.is_cut)
+            .min_by_key(|undo| undo.seq)
+            .map(|undo| undo.text.clone());
+        let saved = if let Some(baseline) = &baseline {
+            let mut snapshot = self.spotify.settings();
+            snapshot.client_id = baseline.clone();
+            self.spotify.save_settings_snapshot(&snapshot)
+        } else {
+            self.spotify.save_settings()
+        };
+        match saved {
+            Ok(()) => {
+                self.settings_error = None;
+                if baseline.is_none() {
+                    self.client_id_edited = false;
+                    SettingsSave::Saved
+                } else {
+                    SettingsSave::DeferredCut
+                }
+            }
+            Err(err) => {
+                self.settings_error = Some(format!("Could not save settings: {err}"));
+                if baseline.is_none() {
+                    SettingsSave::Saved
+                } else {
+                    SettingsSave::DeferredCut
+                }
+            }
         }
     }
 
@@ -1691,6 +2605,9 @@ impl SpotifastApp {
             // old session must never be applied to the new one.
             self.bump_session_gen();
             self.clear_live_data();
+            // Same reset as a login completing here (R-UI-9): no selection
+            // or unfocused edit crosses an account switch.
+            self.reset_text_editing_for_account_change();
             self.request_screen_data();
         }
     }
@@ -2815,26 +3732,40 @@ impl SpotifastApp {
         let mut actions = Vec::new();
         // Tapping outside the focused text field unfocuses it, persists
         // Settings edits, and dismisses the IME (Rule 2: shared across fields).
-        let keeping_client_id = matches!(
+        // Selection chips belong to the focused field: tapping one never
+        // unfocuses it (or dismisses the IME over the selection).
+        let on_chip = matches!(
             hit.as_ref().map(|(_, action)| action),
-            Some(TapAction::FocusClientId)
-        ) || (matches!(
-            hit.as_ref().map(|(_, action)| action),
-            Some(TapAction::AccountAction)
-        ) && !self.spotify.is_logged_in()
-            && self.spotify.client_id().trim().is_empty());
+            Some(
+                TapAction::CopySelection
+                    | TapAction::CutSelection
+                    | TapAction::PasteSelection
+                    | TapAction::SelectAllText
+            )
+        );
+        let keeping_client_id = on_chip
+            || matches!(
+                hit.as_ref().map(|(_, action)| action),
+                Some(TapAction::FocusClientId)
+            )
+            || (matches!(
+                hit.as_ref().map(|(_, action)| action),
+                Some(TapAction::AccountAction)
+            ) && !self.spotify.is_logged_in()
+                && self.spotify.client_id().trim().is_empty());
         if self.client_id_focused && !keeping_client_id {
-            self.client_id_focused = false;
+            self.set_client_id_focused(false);
             self.persist_settings();
             actions.push(PlatformAction::HideSoftKeyboard);
             self.dirty = true;
         }
-        let keeping_search = matches!(
-            hit.as_ref().map(|(_, action)| action),
-            Some(TapAction::FocusSearch | TapAction::ClearSearch)
-        );
+        let keeping_search = on_chip
+            || matches!(
+                hit.as_ref().map(|(_, action)| action),
+                Some(TapAction::FocusSearch | TapAction::ClearSearch)
+            );
         if self.search_focused && !keeping_search {
-            self.search_focused = false;
+            self.set_search_focused(false);
             actions.push(PlatformAction::HideSoftKeyboard);
             self.dirty = true;
         }
@@ -2978,6 +3909,8 @@ impl SpotifastApp {
                         self.account_status = AccountStatus::LoggedOut;
                     }
                     self.client_id_focused = true;
+                    self.reset_field_edit(TextField::ClientId);
+                    self.mark_field_edited(TextField::ClientId);
                     self.client_id_hint = true;
                     self.dirty = true;
                     actions.push(PlatformAction::ShowSoftKeyboard);
@@ -2985,8 +3918,15 @@ impl SpotifastApp {
                     self.client_id_hint = false;
                     // The browser leaves the app: persist the client id first
                     // and never start a login whose client id is not saved.
-                    self.persist_settings();
-                    if let Some(err) = self.settings_error.clone() {
+                    // A deferred Cut save leaves the pre-Cut ID on disk while
+                    // the authorize URL would use the in-memory one, so block
+                    // the launch until the clipboard write settles.
+                    let save = self.persist_settings();
+                    if save == SettingsSave::DeferredCut {
+                        self.account_status = AccountStatus::AuthError(
+                            "Clipboard operation still finishing. Try sign-in again.".to_string(),
+                        );
+                    } else if let Some(err) = self.settings_error.clone() {
                         self.account_status = AccountStatus::AuthError(err);
                     } else {
                         match self.spotify.try_begin_oauth_url() {
@@ -3008,7 +3948,27 @@ impl SpotifastApp {
             }
             TapAction::FocusClientId => {
                 self.client_id_focused = true;
+                // Tap-to-place: the caret lands on the tapped glyph (and any
+                // selection collapses), hit-tested on real advances.
+                let index = self.char_index_in_field(TextField::ClientId, x);
+                self.client_edit.cursor = index;
+                self.client_edit.anchor = None;
+                self.mark_field_edited(TextField::ClientId);
                 actions.push(PlatformAction::ShowSoftKeyboard);
+            }
+            TapAction::CopySelection => {
+                actions.extend(self.copy_selection());
+            }
+            TapAction::CutSelection => {
+                actions.extend(self.cut_selection());
+            }
+            TapAction::PasteSelection => {
+                // Resolved by the platform into PasteText, which replaces
+                // the selection through the field filter.
+                actions.push(PlatformAction::ReadClipboard);
+            }
+            TapAction::SelectAllText => {
+                self.select_all_in_field();
             }
             TapAction::Back => {
                 if let Some(previous) = self.history.pop() {
@@ -3022,10 +3982,16 @@ impl SpotifastApp {
             }
             TapAction::FocusSearch => {
                 self.search_focused = true;
+                let index = self.char_index_in_field(TextField::Search, x);
+                self.search_edit.cursor = index;
+                self.search_edit.anchor = None;
+                self.mark_field_edited(TextField::Search);
                 actions.push(PlatformAction::ShowSoftKeyboard);
             }
             TapAction::ClearSearch => {
                 self.search_query.clear();
+                self.search_edit = TextEditState::default();
+                self.mark_field_edited(TextField::Search);
                 self.live_search = None;
                 self.search_requested.clear();
                 self.search_due = None;
@@ -3242,6 +4208,7 @@ impl SpotifastApp {
         let full = self.full_rect();
         self.set_clip(full);
         self.draw_live_notice();
+        self.draw_selection_chips();
         self.draw_header();
         if self.screen != Screen::NowPlaying {
             self.draw_mini_player();
@@ -4065,44 +5032,146 @@ impl SpotifastApp {
             Rect::new(field.x + 12.0, field.y + 12.0, 24.0, 24.0),
             COLOR_TEXT_DIM,
         );
+        let text_x = field.x + 46.0;
+        self.search_text_x = text_x;
+        self.search_text_max_w = field.w - 70.0;
+        let text_y = field.y + 16.0;
         if self.search_query.is_empty() {
-            let placeholder = if self.search_focused {
-                "|"
+            if self.search_focused {
+                self.draw_field_caret(TextField::Search, text_x, text_y);
             } else {
-                "Artists, songs, albums"
-            };
-            self.text(
-                field.x + 46.0,
-                field.y + 16.0,
-                placeholder,
-                1.2,
-                if self.search_focused {
-                    COLOR_ACCENT
-                } else {
-                    COLOR_TEXT_FAINT
-                },
-            );
+                self.text(
+                    text_x,
+                    text_y,
+                    "Artists, songs, albums",
+                    SEARCH_TEXT_SCALE,
+                    COLOR_TEXT_FAINT,
+                );
+            }
         } else {
-            let query = if self.search_focused {
-                format!("{}|", self.search_query)
-            } else {
-                self.search_query.clone()
-            };
+            self.search_edit
+                .clamp(char_count(&self.search_query.clone()));
+            self.draw_field_selection(TextField::Search, text_x, text_y);
             self.text_max(
-                field.x + 46.0,
-                field.y + 16.0,
-                &query,
-                1.2,
+                text_x,
+                text_y,
+                &self.search_query.clone(),
+                SEARCH_TEXT_SCALE,
                 COLOR_TEXT,
                 field.w - 70.0,
             );
+            if self.search_focused {
+                self.draw_field_caret(TextField::Search, text_x, text_y);
+            }
             let clear = Rect::new(field.right() - 36.0, field.y + 12.0, 24.0, 24.0);
             self.circle_center(clear.center().0, clear.center().1, 22.0, 0x33FF_FFFF);
-            self.text_center(clear.center().0, clear.y + 7.0, "x", 1.0, COLOR_TEXT_DIM);
+            // Centre the x glyph's ink on the circle centre: the line-box
+            // top for a lowercase x sits well below its cap centre, which
+            // is what left the glyph visibly low in its button.
+            let (cx, cy) = clear.center();
+            self.text_center(
+                cx,
+                cy - font::glyph_center_y_offset('x', 1.0, self.dpi),
+                "x",
+                1.0,
+                COLOR_TEXT_DIM,
+            );
             let clear_tap = visible(clear);
             if clear_tap.w > 0.0 && clear_tap.h > 0.0 {
                 self.tap(clear_tap, TapAction::ClearSearch);
             }
+        }
+    }
+
+    /// Selection wash behind the selected run of `field` (drawn before the
+    /// glyphs so the text stays readable on top of it).
+    fn draw_field_selection(&mut self, field: TextField, text_x: f32, text_y: f32) {
+        let text = self.field_text(field);
+        let Some((start, end)) = self.edit_state(field).selection() else {
+            return;
+        };
+        let scale = self.field_text_scale(field);
+        let visible = font::visible_char_count(&text, self.field_text_max_w(field), scale);
+        let start = start.min(visible);
+        let end = end.min(visible);
+        if end <= start {
+            return;
+        }
+        let x0 = text_x + font::x_for_char_index(&text, start, scale);
+        let x1 = text_x + font::x_for_char_index(&text, end, scale);
+        self.rect(
+            Rect::new(x0, text_y, (x1 - x0).max(0.0), font::line_height(scale)),
+            COLOR_SELECTION,
+            2.0,
+        );
+    }
+
+    /// Caret bar at the field's cursor position (drawn after the glyphs).
+    fn draw_field_caret(&mut self, field: TextField, text_x: f32, text_y: f32) {
+        let text = self.field_text(field);
+        let edit = *self.edit_state(field);
+        let scale = self.field_text_scale(field);
+        let visible = font::visible_char_count(&text, self.field_text_max_w(field), scale);
+        let index = edit.cursor.min(visible);
+        let x = text_x + font::x_for_char_index(&text, index, scale);
+        self.rect(
+            Rect::new(x, text_y + 1.0, 2.0, font::line_height(scale) - 2.0),
+            COLOR_ACCENT,
+            1.0,
+        );
+    }
+
+    /// Floating Copy/Cut/Paste/All chips above the keyboard/tab bar while a
+    /// selection exists in the focused field. This is the selection
+    /// affordance for the GLES surface (no popup framework exists); chips
+    /// are drawn last so their hit rects win the reverse tap search.
+    fn draw_selection_chips(&mut self) {
+        let Some(field) = self.editable_field() else {
+            return;
+        };
+        let text = self.field_text(field);
+        let mut edit = *self.edit_state(field);
+        edit.clamp(char_count(&text));
+        if edit.selection().is_none() {
+            return;
+        }
+        const CHIP_H: f32 = 36.0;
+        const GAP: f32 = 8.0;
+        let labels = [
+            ("Copy", TapAction::CopySelection),
+            ("Cut", TapAction::CutSelection),
+            ("Paste", TapAction::PasteSelection),
+            ("All", TapAction::SelectAllText),
+        ];
+        let widths: Vec<f32> = labels
+            .iter()
+            .map(|(label, _)| font::measure_text(label, 1.0) + 28.0)
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + GAP * (labels.len() as f32 - 1.0);
+        let insets = self.effective_insets();
+        let mut y =
+            self.vh() - insets.bottom - self.tab_height() - self.mini_height() - CHIP_H - 12.0;
+        // Stay clear of the notice strip anchored at the same edge (its
+        // height formula mirrors draw_live_notice).
+        if let Some(notice) = self.notice() {
+            let width = (self.vw() - insets.left - insets.right - PAD * 2.0).max(0.0);
+            let (_, wrapped) = wrap_notice(&notice.text, width - 24.0);
+            let lines = 1 + usize::from(!wrapped.is_empty()) + usize::from(notice.detail.is_some());
+            y -= 40.0 + 19.0 * (lines.saturating_sub(1)) as f32 + 12.0;
+        }
+        let mut x = ((self.vw() - total) * 0.5).max(insets.left + PAD);
+        for ((label, action), width) in labels.iter().zip(widths.iter()) {
+            let chip = Rect::new(x, y, *width, CHIP_H);
+            self.rect(chip, COLOR_CARD, CHIP_H * 0.5);
+            self.text_center(
+                chip.x + chip.w * 0.5,
+                chip.y + CHIP_H * 0.5 - (font::cap_top_offset(1.0) + font::cap_height(1.0) * 0.5),
+                label,
+                1.0,
+                COLOR_TEXT,
+            );
+            self.tap(chip, action.clone());
+            x += width + GAP;
         }
     }
     fn draw_live_search(&mut self) {
@@ -5090,21 +6159,38 @@ impl SpotifastApp {
             1.1,
             COLOR_TEXT,
         );
-        let (shown, color) = if client_id.is_empty() {
+        let text_x = row.x + 14.0;
+        let text_y = row.y + 31.0;
+        self.client_text_x = text_x;
+        self.client_text_max_w = row.w - 28.0;
+        if client_id.is_empty() {
             if focused {
-                ("|".to_string(), COLOR_ACCENT)
+                self.draw_field_caret(TextField::ClientId, text_x, text_y);
             } else {
-                (
-                    "Tap to enter Spotify Client ID".to_string(),
+                self.text_max(
+                    text_x,
+                    text_y,
+                    "Tap to enter Spotify Client ID",
+                    CLIENT_ID_TEXT_SCALE,
                     COLOR_TEXT_FAINT,
-                )
+                    row.w - 28.0,
+                );
             }
-        } else if focused {
-            (format!("{client_id}|"), COLOR_TEXT)
         } else {
-            (client_id, COLOR_TEXT)
-        };
-        self.text_max(row.x + 14.0, row.y + 31.0, &shown, 1.0, color, row.w - 28.0);
+            self.client_edit.clamp(char_count(&client_id));
+            self.draw_field_selection(TextField::ClientId, text_x, text_y);
+            self.text_max(
+                text_x,
+                text_y,
+                &client_id,
+                CLIENT_ID_TEXT_SCALE,
+                COLOR_TEXT,
+                row.w - 28.0,
+            );
+            if focused {
+                self.draw_field_caret(TextField::ClientId, text_x, text_y);
+            }
+        }
         if focused {
             self.rect(
                 Rect::new(row.x + 14.0, row.bottom() - 7.0, row.w - 28.0, 2.0),
@@ -6424,7 +7510,7 @@ mod tests {
 
         app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
         assert!(app.long_press_ready());
-        let actions = app.long_press_paste();
+        let actions = app.long_press_gesture();
         assert!(actions.contains(&PlatformAction::ReadClipboard));
         assert!(app.client_id_focused);
         // The release is consumed: no second tap action on top of the paste.
@@ -6443,7 +7529,7 @@ mod tests {
             time_ms: 20,
         });
         assert!(!app.long_press_ready());
-        assert!(app.long_press_paste().is_empty());
+        assert!(app.long_press_gesture().is_empty());
         app.handle_input(InputEvent::PointerCancel);
 
         // A still press on a non-text area never asks for the clipboard.
@@ -6454,8 +7540,1162 @@ mod tests {
             y: ty,
             time_ms: 0,
         });
-        assert!(app.long_press_paste().is_empty());
+        assert!(app.long_press_gesture().is_empty());
         app.handle_input(InputEvent::PointerCancel);
+    }
+
+    /// Long-presses at a point inside the search field (dpi 1 layouts in
+    /// these tests, so physical == logical) and lifts the finger.
+    fn long_press_search_at(app: &mut SpotifastApp, char_index: usize) -> Vec<PlatformAction> {
+        let field = find_target(app, &TapAction::FocusSearch);
+        let x = app.search_text_x
+            + font::x_for_char_index(&app.search_query.clone(), char_index, SEARCH_TEXT_SCALE);
+        let y = field.center().1;
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        let actions = app.long_press_gesture();
+        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 600 });
+        actions
+    }
+
+    fn type_search(app: &mut SpotifastApp, text: &str) {
+        for ch in text.chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+    }
+
+    #[test]
+    fn tap_places_caret_and_typing_inserts_at_it() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "hello world");
+        let _ = app.tick_and_build_frame(0.016);
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let y = field.center().1;
+        let tap_at_index = |app: &mut SpotifastApp, index: usize| {
+            let x = app.search_text_x
+                + font::x_for_char_index(&app.search_query.clone(), index, SEARCH_TEXT_SCALE);
+            app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+            app.handle_input(InputEvent::PointerUp { x, y, time_ms: 10 });
+        };
+
+        // Mid-text tap: caret at the tapped glyph, typing inserts there.
+        tap_at_index(&mut app, 5);
+        assert_eq!(app.search_edit.cursor, 5);
+        assert_eq!(app.search_edit.selection(), None);
+        app.handle_input(InputEvent::TextInput('X'));
+        assert_eq!(app.search_query, "helloX world");
+        assert_eq!(app.search_edit.cursor, 6);
+
+        // Before the first glyph clamps to 0, past the last to the end.
+        tap_at_index(&mut app, 0);
+        assert_eq!(app.search_edit.cursor, 0);
+        tap_at_index(&mut app, 99);
+        assert_eq!(app.search_edit.cursor, app.search_query.chars().count());
+    }
+
+    #[test]
+    fn long_press_selects_word_then_drag_extends_it() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "hello brave world");
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Long-press inside "brave" (chars 6..11): word selected, no paste.
+        let actions = long_press_search_at(&mut app, 7);
+        assert!(!actions.contains(&PlatformAction::ReadClipboard));
+        assert_eq!(app.search_edit.selection(), Some((6, 11)));
+
+        // Dragging while still down extends the active end; release keeps it.
+        let drag_x = app.search_text_x
+            + font::x_for_char_index(&app.search_query.clone(), 14, SEARCH_TEXT_SCALE);
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let press_x = app.search_text_x
+            + font::x_for_char_index(&app.search_query.clone(), 7, SEARCH_TEXT_SCALE);
+        let y = field.center().1;
+        app.handle_input(InputEvent::PointerDown {
+            x: press_x,
+            y,
+            time_ms: 0,
+        });
+        let _ = app.long_press_gesture();
+        app.handle_input(InputEvent::PointerMove {
+            x: drag_x,
+            y,
+            time_ms: 100,
+        });
+        assert_eq!(app.search_edit.selection(), Some((6, 14)));
+        app.handle_input(InputEvent::PointerUp {
+            x: drag_x,
+            y,
+            time_ms: 200,
+        });
+        assert_eq!(app.search_edit.selection(), Some((6, 14)));
+        assert!(app.search_focused);
+
+        // The selection renders its action chips for the next frame.
+        let _ = app.tick_and_build_frame(0.016);
+        assert!(app
+            .tap_targets
+            .iter()
+            .any(|target| target.action == TapAction::CopySelection));
+        assert!(app
+            .draw_list
+            .cmds
+            .iter()
+            .any(|cmd| cmd.color0 == COLOR_SELECTION));
+    }
+
+    #[test]
+    fn selection_ops_replace_delete_and_move() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abcd");
+        // Left collapses/moves; Shift+Left extends from the caret.
+        app.handle_input(InputEvent::CursorLeft {
+            extend_selection: false,
+        });
+        assert_eq!(app.search_edit.cursor, 3);
+        app.handle_input(InputEvent::CursorLeft {
+            extend_selection: true,
+        });
+        assert_eq!(app.search_edit.selection(), Some((2, 3)));
+        // Plain Left collapses the selection to its start (Android-like).
+        app.handle_input(InputEvent::CursorLeft {
+            extend_selection: false,
+        });
+        assert_eq!(app.search_edit.cursor, 2);
+        assert_eq!(app.search_edit.selection(), None);
+        // Home + forward-delete, End + Shift selection, paste replaces it.
+        app.handle_input(InputEvent::CursorHome {
+            extend_selection: false,
+        });
+        app.handle_input(InputEvent::DeleteForward);
+        assert_eq!(app.search_query, "bcd");
+        assert_eq!(app.search_edit.cursor, 0);
+        app.handle_input(InputEvent::CursorEnd {
+            extend_selection: true,
+        });
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("Z")));
+        assert_eq!(app.search_query, "Z");
+        assert_eq!(app.search_edit.cursor, 1);
+        // Backspace with a selection deletes the selection, not one char.
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(app.search_edit.selection(), Some((0, 1)));
+        app.handle_input(InputEvent::Backspace);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.search_edit.selection(), None);
+    }
+
+    #[test]
+    fn copy_cut_and_paste_chips_drive_the_clipboard_seam() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "hello brave world");
+        let _ = long_press_search_at(&mut app, 7);
+        assert_eq!(app.search_edit.selection(), Some((6, 11)));
+        let _ = app.tick_and_build_frame(0.016);
+
+        // Copy: WriteClipboard carries the word, text intact, caret at end.
+        let copy = find_target(&app, &TapAction::CopySelection);
+        let actions = tap_rect(&mut app, copy);
+        assert_eq!(
+            actions,
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("brave"),
+                seq: 1,
+            }]
+        );
+        assert_eq!(app.search_query, "hello brave world");
+        assert_eq!(app.search_edit.cursor, 11);
+        assert_eq!(app.search_edit.selection(), None);
+        assert!(app.search_focused, "chip taps keep the field focused");
+
+        // Cut: same write, then the selection is deleted.
+        let _ = long_press_search_at(&mut app, 7);
+        let _ = app.tick_and_build_frame(0.016);
+        let cut = find_target(&app, &TapAction::CutSelection);
+        let actions = tap_rect(&mut app, cut);
+        assert_eq!(
+            actions,
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("brave"),
+                seq: 2,
+            }]
+        );
+        assert_eq!(app.search_query, "hello  world");
+        assert_eq!(app.search_edit.cursor, 6);
+
+        // Paste chip: asks for the clipboard; the delivered text replaces
+        // the selection.
+        app.handle_input(InputEvent::SelectAllRequest);
+        let _ = app.tick_and_build_frame(0.016);
+        let paste = find_target(&app, &TapAction::PasteSelection);
+        assert_eq!(
+            tap_rect(&mut app, paste),
+            vec![PlatformAction::ReadClipboard]
+        );
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("new query")));
+        assert_eq!(app.search_query, "new query");
+
+        // Copy with no selection anywhere is a no-op (no clipboard write).
+        app.handle_input(InputEvent::CursorEnd {
+            extend_selection: false,
+        });
+        assert!(app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert!(app.handle_input(InputEvent::CutRequest).is_empty());
+    }
+
+    #[test]
+    fn clipboard_write_failure_restores_copy_selection_and_cut_text() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "hello brave world");
+        let _ = long_press_search_at(&mut app, 7);
+        assert_eq!(app.search_edit.selection(), Some((6, 11)));
+
+        // Copy optimistically collapses; a write failure restores the
+        // selection and reports a fixed message without the copied text.
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("brave"),
+                seq: 1,
+            }]
+        );
+        assert_eq!(app.search_edit.selection(), None);
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_edit.selection(), Some((6, 11)));
+        assert_eq!(app.search_query, "hello brave world");
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+
+        // Cut optimistically deletes; a write failure restores text and
+        // selection so the cut text is never lost silently.
+        assert_eq!(
+            app.handle_input(InputEvent::CutRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("brave"),
+                seq: 2,
+            }]
+        );
+        assert_eq!(app.search_query, "hello  world");
+        app.handle_input(InputEvent::ClipboardWriteFailed(2));
+        assert_eq!(app.search_query, "hello brave world");
+        assert_eq!(app.search_edit.selection(), Some((6, 11)));
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not cut to the clipboard")
+        );
+
+        // If the user already edited the field, a late failure never
+        // clobbers that edit; only the notice is shown.
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("hello brave world"),
+                seq: 3,
+            }]
+        );
+        app.handle_input(InputEvent::TextInput('!'));
+        assert_eq!(app.search_query, "hello brave world!");
+        app.handle_input(InputEvent::ClipboardWriteFailed(3));
+        assert_eq!(app.search_query, "hello brave world!");
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+        // A failure with no matching pending write (e.g. already restored or
+        // superseded) is ignored and never shows a notice.
+        app.live_status = None;
+        app.handle_input(InputEvent::ClipboardWriteFailed(999));
+        assert_eq!(app.live_status, None);
+    }
+
+    #[test]
+    fn stale_clipboard_failure_after_caret_move_keeps_the_new_caret() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        // Copy collapsed the caret to index 3; moving it invalidates the
+        // snapshot, so a late failure must not resurrect the old selection.
+        app.handle_input(InputEvent::CursorLeft {
+            extend_selection: false,
+        });
+        assert_eq!(app.search_edit.cursor, 2);
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_edit.cursor, 2);
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+    }
+
+    #[test]
+    fn noop_caret_keys_after_cut_do_not_invalidate_recovery() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CutRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        assert_eq!(app.search_query, "");
+        // Empty field, caret at 0: none of these move the caret or change the
+        // edit state, so Cut recovery must still run.
+        for event in [
+            InputEvent::CursorLeft {
+                extend_selection: false,
+            },
+            InputEvent::CursorRight {
+                extend_selection: false,
+            },
+            InputEvent::CursorHome {
+                extend_selection: false,
+            },
+            InputEvent::CursorEnd {
+                extend_selection: false,
+            },
+        ] {
+            app.handle_input(event);
+        }
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_query, "abc");
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+    }
+
+    #[test]
+    fn successful_dispatch_clears_clipboard_rejection_notices_only() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+
+        app.live_status = Some("Clipboard busy, try again".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.live_status, None);
+
+        // Unrelated notices are left alone.
+        app.live_status = Some("Playlist created".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.live_status.as_deref(), Some("Playlist created"));
+
+        app.live_status = Some("Selection too long to cut".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CutRequest).is_empty());
+        assert_eq!(app.live_status, None);
+    }
+
+    #[test]
+    fn copy_failure_after_refocusing_at_the_same_caret_does_not_restore_old_selection() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        // Unfocus resets the caret to the end; refocusing after the last glyph
+        // lands on the same text and caret values as post-Copy.
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.search_focused);
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let x = app.search_text_x + font::x_for_char_index("abc", 3, SEARCH_TEXT_SCALE) + 1.0;
+        let y = field.center().1;
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 10 });
+        assert!(app.search_focused);
+        assert_eq!(app.search_edit.cursor, 3);
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(app.search_edit.cursor, 3);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+    }
+
+    #[test]
+    fn failed_copy_restores_backward_selection_direction() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        for _ in 0..3 {
+            app.handle_input(InputEvent::CursorLeft {
+                extend_selection: true,
+            });
+        }
+        assert_eq!(app.search_edit.anchor, Some(3));
+        assert_eq!(app.search_edit.cursor, 0);
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_edit.anchor, Some(3));
+        assert_eq!(app.search_edit.cursor, 0);
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+    }
+
+    #[test]
+    fn new_copy_clears_a_stale_clipboard_failure_notice() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        let _ = app.handle_input(InputEvent::CopyRequest);
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        assert!(matches!(
+            actions.as_slice(),
+            [PlatformAction::WriteClipboard { seq: 2, .. }]
+        ));
+        assert_eq!(app.live_status, None);
+    }
+
+    #[test]
+    fn long_press_on_right_half_of_glyph_selects_its_word() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "ab cd");
+        let _ = app.tick_and_build_frame(0.016);
+        // 1px left of the boundary after b: inside the right half of `b`,
+        // whose nearest caret boundary is index 2 (the space).
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let x = app.search_text_x + font::x_for_char_index("ab cd", 2, SEARCH_TEXT_SCALE) - 1.0;
+        let y = field.center().1;
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        let _ = app.long_press_gesture();
+        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 600 });
+        assert_eq!(app.search_edit.selection(), Some((0, 2)));
+    }
+
+    #[test]
+    fn cut_failure_after_edit_that_restores_text_does_not_restore_cut() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(app.search_query, "");
+        // Type and delete so the text returns to the post-Cut value, then
+        // unfocus: the intervening edit still invalidates Cut recovery.
+        app.handle_input(InputEvent::TextInput('x'));
+        assert_eq!(app.search_query, "x");
+        app.handle_input(InputEvent::Backspace);
+        assert_eq!(app.search_query, "");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.search_focused);
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.search_query, "");
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not cut to the clipboard")
+        );
+    }
+
+    #[test]
+    fn clipboard_admission_keeps_pending_cut_undo() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        for seq in 1..=7 {
+            app.handle_input(InputEvent::SelectAllRequest);
+            let actions = app.handle_input(InputEvent::CopyRequest);
+            assert_eq!(
+                actions,
+                vec![PlatformAction::WriteClipboard {
+                    text: ClipboardText::new("abc"),
+                    seq,
+                }]
+            );
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let cut_actions = app.handle_input(InputEvent::CutRequest);
+        let cut_seq = cut_actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(cut_seq, 8);
+        assert_eq!(app.search_query, "");
+        assert_eq!(app.clipboard_undos.len(), MAX_PENDING_CLIPBOARD_UNDOS);
+
+        // A ninth action is rejected before mutating, so the pending cut's
+        // undo record is never evicted.
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "zz".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.spotify.client_id(), "zz");
+        assert_eq!(app.client_edit.selection(), Some((0, 2)));
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Clipboard busy, try again")
+        );
+
+        // A success acknowledgement frees one slot for a new write.
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(1));
+        assert_eq!(app.clipboard_undos.len(), 7);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        assert!(matches!(
+            actions.as_slice(),
+            [PlatformAction::WriteClipboard { seq: 9, .. }]
+        ));
+        assert_eq!(app.clipboard_undos.len(), 8);
+
+        // The retained cut undo still recovers the removed Search text even
+        // though the field is unfocused and another field is active.
+        app.handle_input(InputEvent::ClipboardWriteFailed(cut_seq));
+        assert_eq!(app.search_query, "abc");
+        assert_eq!(app.clipboard_undos.len(), 7);
+    }
+
+    #[test]
+    fn client_id_cut_failure_after_unfocus_persists_restored_value() {
+        let dir = TestDir::new("cut-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        // Persist the typed ID first so the on-disk value is the pre-Cut one.
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(app.spotify.client_id(), "");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        // The unfocus save is deferred while the Cut write is in flight: the
+        // on-disk value is still the pre-Cut ID.
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        // The delayed write failure restores the text and persists it, so a
+        // restart keeps the recovered Client ID.
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.spotify.client_id(), "abc-123");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+    }
+
+    #[test]
+    fn client_id_cut_success_after_unfocus_persists_shortened_value() {
+        let dir = TestDir::new("cut-success-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        // The success acknowledgement completes the deferred save.
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn pending_cut_save_substitutes_pre_cut_value_and_reports_deferred() {
+        let dir = TestDir::new("cut-deferred-save");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(app.persist_settings(), SettingsSave::Saved);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        // Save reports the deferral and disk keeps the pre-Cut value, while
+        // the in-memory field stays post-Cut.
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(app.spotify.client_id(), "");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+
+        // A second Cut before the first settles: the disk baseline stays the
+        // value before the earliest pending Cut.
+        for ch in "xy".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq2 = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("second cut emits WriteClipboard");
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+
+        // The first acknowledgement completes only its own deferral: disk
+        // advances to the second Cut's pre-Cut value.
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "xy");
+
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq2));
+        assert_eq!(app.persist_settings(), SettingsSave::Saved);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn failed_cut_after_edit_and_unfocus_persists_current_value() {
+        let dir = TestDir::new("cut-failure-edit-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        // Edit after the Cut, then unfocus: disk still holds the pre-Cut value.
+        app.handle_input(InputEvent::TextInput('x'));
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        // The failure must not restore the cut text over the edit, and must
+        // persist the current edited value so a restart keeps it.
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.spotify.client_id(), "x");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "x");
+    }
+
+    #[test]
+    fn client_id_change_invalidates_pending_login_attempt() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.pending_login_state = Some("state-1".to_string());
+        app.pending_authorize_url = Some(AuthorizeUrl::new(
+            "https://accounts.spotify.com/authorize?state=1",
+        ));
+        // Editing the Client ID after launch invalidates the attempt so a
+        // callback Activity cannot redeem the code under a different ID.
+        app.handle_input(InputEvent::TextInput('d'));
+        assert_eq!(app.spotify.client_id(), "abcd");
+        assert_eq!(app.pending_login_state, None);
+        assert_eq!(app.pending_authorize_url, None);
+    }
+
+    #[test]
+    fn copy_text_is_capped_at_the_clipboard_byte_limit() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        app.search_focused = true;
+        let long = "a".repeat(MAX_CLIPBOARD_BYTES + 100);
+        app.handle_input(InputEvent::PasteText(ClipboardText::new(&long)));
+        assert_eq!(app.search_query.len(), MAX_CLIPBOARD_BYTES + 100);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        let copied = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("copy emits WriteClipboard");
+        assert_eq!(copied.len(), MAX_CLIPBOARD_BYTES);
+        assert_eq!(app.search_query.len(), MAX_CLIPBOARD_BYTES + 100);
+
+        // Cutting more than the clipboard can hold is rejected untouched:
+        // never delete text the clipboard did not receive.
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(app.handle_input(InputEvent::CutRequest).is_empty());
+        assert_eq!(app.search_query.len(), MAX_CLIPBOARD_BYTES + 100);
+        assert!(app.edit_state(TextField::Search).selection().is_some());
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Selection too long to cut")
+        );
+    }
+
+    #[test]
+    fn filtered_empty_paste_still_replaces_the_selection() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "hello");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(app.search_edit.selection(), Some((0, 5)));
+        // Control-only clipboard text filters to empty, yet replacing the
+        // selection with the filtered result deletes it (like Android).
+        app.handle_input(InputEvent::PasteText(ClipboardText::new("\n\t")));
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(app.search_edit.cursor, 0);
+
+        // Same in the Client ID field: spaces/newlines are filtered out.
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        app.handle_input(InputEvent::PasteText(ClipboardText::new(" \n")));
+        assert_eq!(app.spotify.client_id(), "");
+        assert_eq!(app.client_edit.selection(), None);
+    }
+
+    #[test]
+    fn delete_ops_clamp_stale_indices_before_touching_text() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.search_focused = true;
+        // Stale selection far past the text: Backspace clamps to the real
+        // text, deletes the last char, and never leaves a stale cursor.
+        app.search_edit = TextEditState {
+            cursor: 99,
+            anchor: Some(98),
+        };
+        app.handle_input(InputEvent::Backspace);
+        assert_eq!(app.search_query, "ab");
+        assert_eq!(app.search_edit.cursor, 2);
+        assert_eq!(app.search_edit.selection(), None);
+        // Stale cursor past the text: forward delete is a clean no-op.
+        app.search_edit = TextEditState {
+            cursor: 99,
+            anchor: None,
+        };
+        app.handle_input(InputEvent::DeleteForward);
+        assert_eq!(app.search_query, "ab");
+        assert_eq!(app.search_edit.cursor, 2);
+        // A stale selection spanning the text clamps and deletes exactly it.
+        app.search_edit = TextEditState {
+            cursor: 99,
+            anchor: Some(0),
+        };
+        app.handle_input(InputEvent::Backspace);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.search_edit.cursor, 0);
+    }
+
+    #[test]
+    fn overlong_field_text_clamps_caret_selection_and_hit_testing() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        let long = "W".repeat(80);
+        type_search(&mut app, &long);
+        let _ = app.tick_and_build_frame(0.016);
+        let visible = app.visible_chars_in_field(TextField::Search);
+        assert!(visible > 0 && visible < long.chars().count());
+        let text_end = app.search_text_x
+            + font::x_for_char_index(&app.search_query, visible, SEARCH_TEXT_SCALE);
+        assert!(text_end <= app.search_text_x + app.search_text_max_w + 0.01);
+        // Tap at the right edge of the field never places the caret past the
+        // drawn prefix.
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let index = app.char_index_in_field(TextField::Search, field.right() - 4.0);
+        assert!(index <= visible);
+        // Selection wash stops at the drawn limit (Select All covers the
+        // invisible tail, but the wash never paints past the field).
+        app.handle_input(InputEvent::SelectAllRequest);
+        let _ = app.tick_and_build_frame(0.016);
+        let washes: Vec<_> = app
+            .draw_list
+            .cmds
+            .iter()
+            .filter(|cmd| cmd.color0 == COLOR_SELECTION)
+            .collect();
+        assert_eq!(washes.len(), 1);
+        let wash = washes[0];
+        assert!(wash.x + wash.w <= app.search_text_x + app.search_text_max_w + 0.01);
+        // Long-press past the drawn end of an overlong Client ID field pastes
+        // instead of selecting invisible text.
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in long.chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let visible = app.visible_chars_in_field(TextField::ClientId);
+        assert!(visible > 0 && visible < long.chars().count());
+        let press_x = row.right() - 2.0;
+        assert!(app.char_index_in_field(TextField::ClientId, press_x) <= visible);
+        app.handle_input(InputEvent::PointerDown {
+            x: press_x,
+            y: row.center().1,
+            time_ms: 0,
+        });
+        let actions = app.long_press_gesture();
+        assert!(actions.contains(&PlatformAction::ReadClipboard));
+        app.handle_input(InputEvent::PointerUp {
+            x: press_x,
+            y: row.center().1,
+            time_ms: 600,
+        });
+        assert_eq!(app.client_edit.selection(), None);
+    }
+
+    #[test]
+    fn account_transition_resets_fields_and_hides_keyboard() {
+        let dir = TestDir::new("account-reset");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        assert!(app.client_id_focused);
+        // A session adopted on resume resets the field state and asks the
+        // platform to hide the keyboard that belonged to it.
+        let tokens = spotifast_spotify::auth::AuthTokens {
+            access_token: "AT".into(),
+            refresh_token: Some("RT".into()),
+            expires_at_unix: u64::MAX,
+            token_type: "Bearer".into(),
+            scope: String::new(),
+        };
+        spotifast_spotify::auth::save_tokens(&dir.path(), &tokens).unwrap();
+        app.on_resume();
+        assert!(!app.client_id_focused);
+        assert_eq!(app.client_edit.selection(), None);
+        assert_eq!(app.client_edit.cursor, 7);
+        assert_eq!(
+            app.take_platform_actions(),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        // Login completing with a profile warning (Err while logged in) takes
+        // the same reset and HideSoftKeyboard path.
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "xyz".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        assert!(app.client_id_focused);
+        app.apply_login_result(Err(WorkError {
+            message: "Profile unavailable".to_string(),
+            session_expired: false,
+            kind: WorkErrorKind::Other,
+            retry_after_secs: None,
+        }));
+        assert!(app.profile_warning);
+        assert!(!app.client_id_focused);
+        assert_eq!(app.client_edit.selection(), None);
+        assert_eq!(
+            app.take_platform_actions(),
+            vec![PlatformAction::HideSoftKeyboard]
+        );
+        assert!(app.take_platform_actions().is_empty());
+    }
+
+    #[test]
+    fn long_press_at_end_of_text_still_pastes() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "ab");
+        let _ = app.tick_and_build_frame(0.016);
+        // Past the last glyph (index 2 == len): paste, like the empty field.
+        let actions = long_press_search_at(&mut app, 2);
+        assert!(actions.contains(&PlatformAction::ReadClipboard));
+        assert_eq!(app.search_edit.selection(), None);
+    }
+
+    #[test]
+    fn edit_state_resets_on_unfocus_clear_and_screen_change() {
+        let dir = TestDir::new("edit-reset");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        let _ = long_press_search_at(&mut app, 1);
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+
+        // Tap away: unfocused, selection gone, caret reset to the end.
+        app.handle_input(InputEvent::PointerDown {
+            x: 55.0,
+            y: 605.0,
+            time_ms: 0,
+        });
+        app.handle_input(InputEvent::PointerUp {
+            x: 55.0,
+            y: 605.0,
+            time_ms: 10,
+        });
+        assert!(!app.search_focused);
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(app.search_edit.cursor, 3);
+
+        // Clear (x): query and edit state reset, focus kept.
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let _ = tap_rect(&mut app, field);
+        let _ = app.tick_and_build_frame(0.016);
+        let clear = find_target(&app, &TapAction::ClearSearch);
+        let _ = tap_rect(&mut app, clear);
+        assert!(app.search_query.is_empty());
+        assert_eq!(app.search_edit.cursor, 0);
+        assert_eq!(app.search_edit.selection(), None);
+        assert!(app.search_focused);
+
+        // Client ID shares the same state machine: typing replaces a
+        // selection, Back unfocuses and resets (and persists).
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(app.client_edit.selection(), Some((0, 7)));
+        app.handle_input(InputEvent::TextInput('x'));
+        assert_eq!(app.spotify.client_id(), "x");
+        app.handle_input(InputEvent::SelectAllRequest);
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(app.client_edit.selection(), None);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "x");
+    }
+
+    #[test]
+    fn search_clear_glyph_is_centred_on_its_button() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "ab");
+        let _ = app.tick_and_build_frame(0.016);
+        let clear = find_target(&app, &TapAction::ClearSearch);
+        let (cx, cy) = clear.center();
+        // The `x` glyph quad is the only glyph ink inside the button; its
+        // centre must sit on the button centre (field optical centre).
+        let ink = app
+            .draw_list
+            .cmds
+            .iter()
+            .filter(|cmd| cmd.kind == DrawKind::GlyphRect.as_u32())
+            .map(|cmd| (cmd.x + cmd.w * 0.5, cmd.y + cmd.h * 0.5))
+            .filter(|(gx, gy)| clear.contains(*gx, *gy))
+            .collect::<Vec<_>>();
+        assert_eq!(ink.len(), 1, "expected the single x glyph, got {ink:?}");
+        assert!(
+            (ink[0].0 - cx).abs() < 1.6 && (ink[0].1 - cy).abs() < 1.6,
+            "x centre {:?} vs button centre ({cx}, {cy})",
+            ink[0]
+        );
+    }
+
+    #[test]
+    fn long_press_on_right_half_of_last_glyph_selects_it() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "ab");
+        let _ = app.tick_and_build_frame(0.016);
+        // 1dp left of the text end: inside the last glyph, past its caret
+        // midpoint — a glyph press, so it selects instead of pasting.
+        let field = find_target(&app, &TapAction::FocusSearch);
+        let x = app.search_text_x
+            + font::x_for_char_index(&app.search_query.clone(), 2, SEARCH_TEXT_SCALE)
+            - 1.0;
+        let y = field.center().1;
+        app.handle_input(InputEvent::PointerDown { x, y, time_ms: 0 });
+        let actions = app.long_press_gesture();
+        app.handle_input(InputEvent::PointerUp { x, y, time_ms: 600 });
+        assert!(!actions.contains(&PlatformAction::ReadClipboard));
+        assert_eq!(app.search_edit.selection(), Some((0, 2)));
+    }
+
+    #[test]
+    fn screen_change_away_from_search_resets_its_edit_state() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        let _ = long_press_search_at(&mut app, 1);
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+        // A detail screen is not a tab: the reset must still fire.
+        app.set_screen(Screen::NowPlaying);
+        assert!(!app.search_focused);
+        assert_eq!(app.search_edit.selection(), None);
+        // Returning does not resurrect the dormant selection.
+        app.set_screen(Screen::Search);
+        assert_eq!(app.search_edit.selection(), None);
+    }
+
+    #[test]
+    fn multibyte_text_selects_and_copies_by_char_index() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "éclair \u{1F600}");
+        let _ = app.tick_and_build_frame(0.016);
+        // Word select spans the multibyte first char by char index.
+        let _ = long_press_search_at(&mut app, 0);
+        assert_eq!(app.search_edit.selection(), Some((0, 6)));
+        // Select-all copy carries the raw string, emoji included.
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        assert_eq!(
+            actions,
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("éclair \u{1F600}"),
+                seq: 1,
+            }]
+        );
+        // Typing over a fresh selection keeps byte boundaries intact.
+        app.handle_input(InputEvent::SelectAllRequest);
+        app.handle_input(InputEvent::TextInput('ü'));
+        assert_eq!(app.search_query, "ü");
     }
 
     #[test]

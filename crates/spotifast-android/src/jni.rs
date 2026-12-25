@@ -45,8 +45,24 @@ pub const CLIPBOARD_GET_PRIMARY_CLIP_SIG: &str = "()Landroid/content/ClipData;";
 pub const CLIPDATA_GET_ITEM_AT_SIG: &str = "(I)Landroid/content/ClipData$Item;";
 /// `ClipData.Item.getText()` signature.
 pub const CLIPDATA_ITEM_GET_TEXT_SIG: &str = "()Ljava/lang/CharSequence;";
-/// Upper bound on clipboard text bytes copied into Rust from JNI (Rule 5).
+/// `ClipData.newPlainText(CharSequence, CharSequence)` static signature
+/// (verified against `android.jar`).
+pub const CLIPDATA_NEW_PLAIN_TEXT_SIG: &str =
+    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;";
+/// `ClipboardManager.setPrimaryClip(ClipData)` signature (verified against
+/// `android.jar`).
+pub const CLIPBOARD_SET_PRIMARY_CLIP_SIG: &str = "(Landroid/content/ClipData;)V";
+/// `ClipData` class name for the static `newPlainText` factory.
+pub const CLIPDATA_CLASS: &str = "android/content/ClipData";
+/// Upper bound on clipboard text bytes (standard UTF-8) exchanged with the
+/// clipboard in either direction (Rule 5).
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+/// Raw modified-UTF-8 bytes the read path may copy for `MAX_CLIPBOARD_BYTES`
+/// of decoded text: MUTF-8 is at most 2x standard UTF-8 (NUL is `C0 80`;
+/// supplementary chars are 1.5x), so the decoded result is then capped at
+/// `MAX_CLIPBOARD_BYTES` to match the write path's budget.
+#[cfg(any(target_os = "android", test))]
+const MAX_CLIPBOARD_MUTF8_BYTES: usize = MAX_CLIPBOARD_BYTES * 2;
 
 /// Platform seam for reading the primary clipboard on explicit user paste
 /// (allows unit tests on Linux to assert paste dispatch without a JVM).
@@ -54,6 +70,13 @@ pub trait ClipboardSeam {
     /// Reads the current primary clip text, or `None` when absent/unavailable.
     /// Implementations must never poll in the background or log the text.
     fn read_clipboard(&mut self) -> Option<String>;
+
+    /// Writes `text` as the new primary clip (explicit Copy/Cut only).
+    /// Implementations must never log the text. The default reports failure
+    /// so read-only test doubles stay valid without a write path.
+    fn write_clipboard(&mut self, _text: &str) -> bool {
+        false
+    }
 }
 
 /// Platform seam for showing/hiding the soft keyboard (allows unit tests on
@@ -349,6 +372,30 @@ pub unsafe fn new_string_utf(env: *mut JEnv, value: &str) -> JString {
     }
 }
 
+/// `NewStringUTF` from pre-encoded modified UTF-8 bytes (see
+/// [`encode_modified_utf8`]); clears exceptions on failure.
+///
+/// # Safety
+/// `env` must be a valid `JNIEnv*` for the calling thread.
+#[cfg(target_os = "android")]
+pub unsafe fn new_string_mutf8(env: *mut JEnv, bytes: &[u8]) -> JString {
+    // SAFETY: env validity is the caller's contract.
+    unsafe {
+        let Ok(c_value) = std::ffi::CString::new(bytes) else {
+            return std::ptr::null_mut();
+        };
+        let Some(f) = table(env).and_then(|t| t.new_string_utf) else {
+            return std::ptr::null_mut();
+        };
+        let string = f(env, c_value.as_ptr());
+        if string.is_null() || exception_pending(env) {
+            clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+        string
+    }
+}
+
 /// `GetObjectClass` (slot 31).
 ///
 /// # Safety
@@ -618,6 +665,31 @@ pub fn decode_modified_utf8(bytes: &[u8]) -> String {
         }
     }
     String::from_utf16_lossy(&units)
+}
+
+/// Encodes a Rust string as JNI modified UTF-8 (MUTF-8) for `NewStringUTF`:
+/// the exact inverse of [`decode_modified_utf8`]. NUL becomes `C0 80` and
+/// supplementary characters become CESU-8 surrogate pairs, neither of which
+/// standard UTF-8 bytes may carry into a JNI string. The result has no NUL
+/// terminator; wrap it in a `CString` before passing it to the VM.
+pub fn encode_modified_utf8(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for unit in text.encode_utf16() {
+        match unit {
+            0 => bytes.extend_from_slice(&[0xC0, 0x80]),
+            0x0001..=0x007F => bytes.push(unit as u8),
+            0x0080..=0x07FF => {
+                bytes.push(0xC0 | (unit >> 6) as u8);
+                bytes.push(0x80 | (unit & 0x3F) as u8);
+            }
+            _ => {
+                bytes.push(0xE0 | (unit >> 12) as u8);
+                bytes.push(0x80 | ((unit >> 6) & 0x3F) as u8);
+                bytes.push(0x80 | (unit & 0x3F) as u8);
+            }
+        }
+    }
+    bytes
 }
 
 /// Moves `end` back off an incomplete CESU-8 surrogate pair.
@@ -1161,7 +1233,16 @@ pub unsafe fn set_soft_keyboard_visible_jni(
 }
 
 /// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
-pub fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
+pub fn truncate_utf8_bytes(text: String, max_bytes: usize) -> String {
+    let end = utf8_prefix(&text, max_bytes).len();
+    let mut text = text;
+    text.truncate(end);
+    text
+}
+
+/// Borrowed prefix of `text` at most `max_bytes` long, ending on a char
+/// boundary. Lets callers bound a borrowed string without first cloning it.
+fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -1169,8 +1250,7 @@ pub fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
     while !text.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    text.truncate(end);
-    text
+    &text[..end]
 }
 
 /// Reads the primary clipboard item as plain text on the **main UI thread**.
@@ -1304,14 +1384,115 @@ pub unsafe fn read_clipboard_text(env: *mut JEnv, activity: JObject) -> Option<S
                 return None;
             }
             locals.push(text_obj);
-            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_BYTES)?;
-            Some(text)
+            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_MUTF8_BYTES)?;
+            Some(truncate_utf8_bytes(text, MAX_CLIPBOARD_BYTES))
         })();
         for local in locals {
             delete_local_ref(env, local);
         }
         let _ = clear_pending_exception(env);
         result
+    }
+}
+
+/// Writes `text` as the primary clip on the **main UI thread** via
+/// `ClipData.newPlainText` + `ClipboardManager.setPrimaryClip`.
+///
+/// Only invoked in response to an explicit Copy/Cut action. Never logs the
+/// text (Rule 5 / R-SEC-4); the caller bounds it. Returns whether the clip
+/// was set without a pending exception.
+///
+/// # Safety
+/// `env` must be valid for the calling (main) thread and `activity` a live
+/// ref to the `NativeActivity` instance usable from it.
+#[cfg(target_os = "android")]
+pub unsafe fn write_clipboard_text(env: *mut JEnv, activity: JObject, text: &str) -> bool {
+    if env.is_null() || activity.is_null() {
+        return false;
+    }
+    // SAFETY: env/activity non-null checked above; validity on main thread is
+    // the caller's contract.
+    unsafe {
+        let mut locals: Vec<JObject> = Vec::new();
+        let result = (|| -> bool {
+            let bounded = utf8_prefix(text, MAX_CLIPBOARD_BYTES);
+            let activity_class = get_object_class(env, activity);
+            if activity_class.is_null() {
+                return false;
+            }
+            locals.push(activity_class);
+            let service_name = new_string_utf(env, CLIPBOARD_SERVICE);
+            if service_name.is_null() {
+                return false;
+            }
+            locals.push(service_name);
+            let clipboard = call_object_method_a(
+                env,
+                activity,
+                get_method_id(
+                    env,
+                    activity_class,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                ),
+                &[JValue { l: service_name }],
+            );
+            if clipboard.is_null() {
+                return false;
+            }
+            locals.push(clipboard);
+            let clip_data_class = find_class(env, CLIPDATA_CLASS);
+            if clip_data_class.is_null() {
+                return false;
+            }
+            locals.push(clip_data_class);
+            let label = new_string_utf(env, "Spotifast");
+            if label.is_null() {
+                return false;
+            }
+            locals.push(label);
+            let value = new_string_mutf8(env, &encode_modified_utf8(bounded));
+            if value.is_null() {
+                return false;
+            }
+            locals.push(value);
+            let clip_data = call_static_object_method_a(
+                env,
+                clip_data_class,
+                get_static_method_id(
+                    env,
+                    clip_data_class,
+                    "newPlainText",
+                    CLIPDATA_NEW_PLAIN_TEXT_SIG,
+                ),
+                &[JValue { l: label }, JValue { l: value }],
+            );
+            if clip_data.is_null() {
+                return false;
+            }
+            locals.push(clip_data);
+            let clipboard_class = get_object_class(env, clipboard);
+            if clipboard_class.is_null() {
+                return false;
+            }
+            locals.push(clipboard_class);
+            call_void_method_a(
+                env,
+                clipboard,
+                get_method_id(
+                    env,
+                    clipboard_class,
+                    "setPrimaryClip",
+                    CLIPBOARD_SET_PRIMARY_CLIP_SIG,
+                ),
+                &[JValue { l: clip_data }],
+            )
+        })();
+        for local in locals {
+            delete_local_ref(env, local);
+        }
+        let had_exception = clear_pending_exception(env);
+        result && !had_exception
     }
 }
 
@@ -1778,6 +1959,37 @@ mod tests {
     }
 
     #[test]
+    fn modified_utf8_encoding_round_trips_nul_and_non_bmp_chars() {
+        // Encoding is the exact inverse of decoding, including the two
+        // cases where standard UTF-8 bytes would corrupt a JNI string.
+        for text in ["plain", "a\0b", "\u{1F600} tail", "éß", ""] {
+            assert_eq!(decode_modified_utf8(&encode_modified_utf8(text)), text);
+        }
+        assert_eq!(encode_modified_utf8("a\0b"), vec![0x61, 0xC0, 0x80, 0x62]);
+        assert_eq!(
+            encode_modified_utf8("\u{1F600}"),
+            vec![0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]
+        );
+        assert!(!encode_modified_utf8("a\0b").contains(&0));
+    }
+
+    #[test]
+    fn modified_utf8_read_budget_covers_the_decoded_clipboard_budget() {
+        // 800 emoji are 3200 standard UTF-8 bytes (inside the 4096 budget)
+        // and 4800 MUTF-8 bytes; the read path must copy enough raw MUTF-8
+        // bytes to decode them all before applying the decoded cap.
+        let emoji = "\u{1F600}".repeat(800);
+        assert!(emoji.len() <= MAX_CLIPBOARD_BYTES);
+        let encoded = encode_modified_utf8(&emoji);
+        assert_eq!(encoded.len(), 4800);
+        assert!(encoded.len() <= MAX_CLIPBOARD_MUTF8_BYTES);
+        assert_eq!(decode_modified_utf8(&encoded), emoji);
+        // NUL is the worst case: 1 standard UTF-8 byte -> 2 MUTF-8 bytes.
+        let nuls = "\0".repeat(MAX_CLIPBOARD_BYTES);
+        assert_eq!(encode_modified_utf8(&nuls).len(), MAX_CLIPBOARD_MUTF8_BYTES);
+    }
+
+    #[test]
     fn surrogate_cap_never_splits_a_pair() {
         // "😀" = high surrogate D83D then low DE00, 3 MUTF-8 bytes each.
         let emoji = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
@@ -1798,6 +2010,12 @@ mod tests {
         // 'é' is 2 bytes; capping at 3 bytes must drop the partial character.
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 3), "ab");
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 4), "abé");
+        // The borrowed prefix used by the clipboard write caps before any
+        // allocation and keeps char boundaries.
+        assert_eq!(utf8_prefix("abcdef", 3), "abc");
+        assert_eq!(utf8_prefix("abé", 3), "ab");
+        assert_eq!(utf8_prefix("abc", 10), "abc");
+        assert_eq!(utf8_prefix("", 0), "");
     }
 
     #[test]

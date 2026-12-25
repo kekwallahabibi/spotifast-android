@@ -372,6 +372,127 @@ pub fn measure_text_bold(text: &str, scale: f32) -> f32 {
     measure_text_impl(text, scale, true)
 }
 
+/// Number of leading characters of a single-line string that [`push_text`]
+/// actually draws inside `max_width` (same truncation rule: a glyph that
+/// would cross the limit stops the line). `max_width <= 0` means unbounded.
+pub fn visible_char_count(text: &str, max_width: f32, scale: f32) -> usize {
+    if scale <= 0.0 {
+        return 0;
+    }
+    let face = &advances()[0];
+    let mut pen = 0.0_f32;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                pen = 0.0;
+                count += 1;
+            }
+            '\r' => {
+                count += 1;
+            }
+            _ => {
+                let Some(glyph) = face.glyph(ch) else {
+                    count += 1;
+                    continue;
+                };
+                let advance = glyph.advance * scale;
+                if max_width > 0.0 && pen + advance > max_width {
+                    break;
+                }
+                pen += advance;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Pen offset (px from the text start) of the caret before char `char_idx`
+/// of a single-line string at `scale`, using real per-glyph advances.
+/// Characters without a glyph advance by zero, matching [`measure_text`].
+pub fn x_for_char_index(text: &str, char_idx: usize, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let face = &advances()[0];
+    text.chars()
+        .take(char_idx)
+        .map(|ch| face.glyph(ch).map_or(0.0, |glyph| glyph.advance * scale))
+        .sum()
+}
+
+/// Char index of the drawn glyph whose advance span contains pen offset `x`,
+/// clamped to the drawn prefix (`visible_char_count`). Used by long-press
+/// word selection so pressing the right half of a glyph selects that glyph's
+/// word instead of the following character.
+pub fn glyph_index_at_x(text: &str, x: f32, max_width: f32, scale: f32) -> usize {
+    if scale <= 0.0 {
+        return 0;
+    }
+    let face = &advances()[0];
+    let mut pen = 0.0_f32;
+    let mut visible = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        match ch {
+            '\n' => {
+                pen = 0.0;
+                visible += 1;
+            }
+            '\r' => {
+                visible += 1;
+            }
+            _ => {
+                let Some(glyph) = face.glyph(ch) else {
+                    visible += 1;
+                    continue;
+                };
+                let advance = glyph.advance * scale;
+                if max_width > 0.0 && pen + advance > max_width {
+                    break;
+                }
+                if x < pen + advance {
+                    return index;
+                }
+                pen += advance;
+                visible += 1;
+            }
+        }
+    }
+    visible
+}
+
+/// Char index whose caret boundary is nearest to pen offset `x` (the same
+/// coordinate [`x_for_char_index`] returns): before the first glyph is 0,
+/// past the last glyph is the char count.
+pub fn char_index_at_x(text: &str, x: f32, scale: f32) -> usize {
+    if scale <= 0.0 {
+        return 0;
+    }
+    let face = &advances()[0];
+    let mut pen = 0.0_f32;
+    for (index, ch) in text.chars().enumerate() {
+        let advance = face.glyph(ch).map_or(0.0, |glyph| glyph.advance * scale);
+        if x < pen + advance * 0.5 {
+            return index;
+        }
+        pen += advance;
+    }
+    text.chars().count()
+}
+
+/// Vertical centre of `ch`'s ink measured down from the line-box top at
+/// `scale`, for optical centring of single glyphs (the clear button's `x`
+/// sits lower than caps of the same size, so cap-height centring is off).
+/// Uses the atlas bucket for `dpi`, the same bucket the glyph is drawn from.
+pub fn glyph_center_y_offset(ch: char, scale: f32, dpi: f32) -> f32 {
+    let atlas = atlas_for_bucket(AtlasBucket::for_dpi(dpi));
+    match atlas.face(false).glyph(ch) {
+        Some(glyph) if glyph.h > 0.0 => (glyph.y_off + glyph.h * 0.5) * scale,
+        _ => cap_top_offset(scale) + cap_height(scale) * 0.5,
+    }
+}
+
 /// Height of a single line of text at `scale`.
 pub fn line_height(scale: f32) -> f32 {
     LINE_HEIGHT * scale
@@ -769,6 +890,89 @@ mod tests {
             .unwrap();
         assert_eq!(dl.cmds[0].uv_x, bold.uv.0);
         assert_eq!(dl.cmds[0].texture_id, ATLAS_TEXTURE_ID);
+    }
+
+    #[test]
+    fn caret_hit_test_uses_real_advances() {
+        // "Wi": W is wide, i is narrow — boundaries are glyph midpoints,
+        // not a monospace grid.
+        let w_w = measure_text("W", 1.0);
+        let w_i = measure_text("i", 1.0);
+        assert!(w_w > w_i * 2.0, "fixture needs a wide/narrow contrast");
+        assert_eq!(char_index_at_x("Wi", -5.0, 1.0), 0, "before first glyph");
+        assert_eq!(char_index_at_x("Wi", 0.0, 1.0), 0);
+        assert_eq!(char_index_at_x("Wi", w_w * 0.49, 1.0), 0);
+        assert_eq!(char_index_at_x("Wi", w_w * 0.51, 1.0), 1);
+        assert_eq!(char_index_at_x("Wi", w_w + w_i * 0.49, 1.0), 1);
+        assert_eq!(char_index_at_x("Wi", w_w + w_i * 0.51, 1.0), 2, "past last");
+        assert_eq!(char_index_at_x("Wi", 10_000.0, 1.0), 2);
+        assert_eq!(char_index_at_x("", 10.0, 1.0), 0);
+        // Caret offsets round-trip the boundary positions.
+        assert_eq!(x_for_char_index("Wi", 0, 1.0), 0.0);
+        assert!((x_for_char_index("Wi", 1, 1.0) - w_w).abs() < 1e-3);
+        assert!((x_for_char_index("Wi", 2, 1.0) - (w_w + w_i)).abs() < 1e-3);
+        assert!((x_for_char_index("Wi", 9, 1.0) - (w_w + w_i)).abs() < 1e-3);
+        // Scale applies to both directions.
+        assert_eq!(char_index_at_x("Wi", w_w * 2.0 * 0.51, 2.0), 1);
+        assert!((x_for_char_index("Wi", 1, 2.0) - w_w * 2.0).abs() < 1e-3);
+        // The containing glyph stays on a glyph's right half, unlike the
+        // nearest caret boundary.
+        assert_eq!(glyph_index_at_x("Wi", -5.0, 0.0, 1.0), 0);
+        assert_eq!(glyph_index_at_x("Wi", w_w * 0.9, 0.0, 1.0), 0);
+        assert_eq!(glyph_index_at_x("Wi", w_w + w_i * 0.1, 0.0, 1.0), 1);
+        assert_eq!(glyph_index_at_x("Wi", w_w + w_i, 0.0, 1.0), 2);
+        assert_eq!(
+            glyph_index_at_x("Wi", w_w + w_i * 0.5, w_w + w_i * 0.2, 1.0),
+            1,
+            "clamped to the drawn prefix"
+        );
+    }
+
+    #[test]
+    fn visible_char_count_matches_the_drawn_prefix() {
+        // The limit stops the line at the first glyph that would cross it.
+        let width = measure_text("Wi", 1.0);
+        assert_eq!(visible_char_count("Wi", width - 0.01, 1.0), 1);
+        assert_eq!(visible_char_count("Wi", width, 1.0), 2);
+        assert_eq!(visible_char_count("Wi", 0.0, 1.0), 2, "0 is unbounded");
+        assert_eq!(visible_char_count("Wi", -1.0, 1.0), 2);
+        assert_eq!(visible_char_count("Wi", 0.0, 0.0), 0);
+        assert_eq!(visible_char_count("", 10.0, 1.0), 0);
+        assert_eq!(
+            visible_char_count("abc", measure_text("a", 1.0) - 0.01, 1.0),
+            0
+        );
+        // A newline resets the pen like push_text_impl does: the first line
+        // does not shrink the width left for the second.
+        let w_a = measure_text("a", 1.0);
+        let w_b = measure_text("b", 1.0);
+        assert!(visible_char_count("a\nb", w_a.max(w_b) + 0.1, 1.0) == 3);
+        // A carriage return and unsupported glyphs are counted with zero
+        // advance (push_text_impl skips them without drawing).
+        assert!(atlas().face(false).glyph('\u{4E2D}').is_none());
+        assert_eq!(
+            visible_char_count("a\rb", measure_text("ab", 1.0) + 0.001, 1.0),
+            3
+        );
+        assert_eq!(
+            visible_char_count("a\u{4E2D}b", measure_text("ab", 1.0) + 0.001, 1.0),
+            3
+        );
+    }
+
+    #[test]
+    fn lowercase_x_centre_sits_below_cap_centre() {
+        // The clear-button invariant: optical centring must use the x
+        // glyph's own ink centre, not the cap-height centre.
+        for dpi in [1.0, 2.0, 2.625] {
+            let x_centre = glyph_center_y_offset('x', 1.0, dpi);
+            let cap_centre = cap_top_offset(1.0) + cap_height(1.0) * 0.5;
+            assert!(
+                x_centre > cap_centre + 0.5,
+                "dpi {dpi}: x centre {x_centre} vs cap centre {cap_centre}"
+            );
+            assert!(x_centre < LINE_HEIGHT);
+        }
     }
 
     #[test]

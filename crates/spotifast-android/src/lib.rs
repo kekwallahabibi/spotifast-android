@@ -17,19 +17,24 @@ pub mod egl_gles3;
 pub mod ffi;
 pub mod jni;
 
+#[cfg(any(target_os = "android", test))]
+use spotifast_ui::app::SpotifastApp;
 use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
 
+#[cfg(any(target_os = "android", test))]
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ffi::{
-    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
-    AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
-    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET,
-    AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
-    AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
-    AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
-    AMOTION_EVENT_ACTION_UP,
+    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_COMMA,
+    AKEYCODE_DEL, AKEYCODE_DPAD_LEFT, AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_EQUALS,
+    AKEYCODE_FORWARD_DEL, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS, AKEYCODE_MOVE_END,
+    AKEYCODE_MOVE_HOME, AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD,
+    AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V,
+    AKEYCODE_X, AKEY_EVENT_ACTION_DOWN, AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
+    AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+    AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
+    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -91,8 +96,10 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 /// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
 /// [`InputEvent::Backspace`], `KEYCODE_ENTER` / `NUMPAD_ENTER` →
 /// [`InputEvent::TextInput('\n')`], Ctrl+V / `KEYCODE_PASTE` →
-/// [`InputEvent::PasteRequest`], printable keycodes →
-/// [`InputEvent::TextInput`]. Key-up events produce nothing.
+/// [`InputEvent::PasteRequest`], Ctrl+C/X/A → copy/cut/select-all requests,
+/// `DPAD_LEFT/RIGHT` + `MOVE_HOME/END` → caret moves (Shift extends the
+/// selection), `FORWARD_DEL` → [`InputEvent::DeleteForward`], printable
+/// keycodes → [`InputEvent::TextInput`]. Key-up events produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
     // Only a real key press is interpreted. `ACTION_MULTIPLE` carries IME
     // `commitText` bursts whose characters the NDK does not expose
@@ -110,6 +117,25 @@ pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<
         // the request is handled, never polled here.
         AKEYCODE_PASTE => Some(InputEvent::PasteRequest),
         AKEYCODE_V if ctrl => Some(InputEvent::PasteRequest),
+        // Explicit copy/cut/select-all only: the write runs on the UI thread
+        // when the UI emits WriteClipboard, never polled here.
+        AKEYCODE_C if ctrl => Some(InputEvent::CopyRequest),
+        AKEYCODE_X if ctrl => Some(InputEvent::CutRequest),
+        AKEYCODE_A if ctrl => Some(InputEvent::SelectAllRequest),
+        // Hardware-keyboard caret keys; Shift extends the selection.
+        AKEYCODE_DPAD_LEFT => Some(InputEvent::CursorLeft {
+            extend_selection: shift,
+        }),
+        AKEYCODE_DPAD_RIGHT => Some(InputEvent::CursorRight {
+            extend_selection: shift,
+        }),
+        AKEYCODE_MOVE_HOME => Some(InputEvent::CursorHome {
+            extend_selection: shift,
+        }),
+        AKEYCODE_MOVE_END => Some(InputEvent::CursorEnd {
+            extend_selection: shift,
+        }),
+        AKEYCODE_FORWARD_DEL => Some(InputEvent::DeleteForward),
         _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
     }
 }
@@ -140,6 +166,19 @@ pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKey
             seam.hide_soft_keyboard();
             true
         }
+        _ => false,
+    }
+}
+
+/// Routes `WriteClipboard` platform actions through `seam` on the main
+/// thread. Returns `true` when the action was a clipboard write (the seam
+/// reports whether the clip was actually set). The text is never logged.
+pub fn dispatch_clipboard_write(
+    action: &PlatformAction,
+    seam: &mut impl jni::ClipboardSeam,
+) -> bool {
+    match action {
+        PlatformAction::WriteClipboard { text, .. } => seam.write_clipboard(text.as_str()),
         _ => false,
     }
 }
@@ -175,6 +214,11 @@ const IME_CMD_INSETS: u8 = b'I';
 /// (explicit paste gesture only) and deliver it as `PasteText`.
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_PASTE: u8 = b'P';
+/// Byte command for the main-thread self-pipe: write the pending clipboard
+/// slot (explicit Copy/Cut only). The text itself travels through the
+/// shared slot, never through the 1-byte pipe, and is never logged.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_WRITE_CLIPBOARD: u8 = b'W';
 
 /// Collapses a drained batch of IME pipe bytes to the last request
 /// (`None` when the batch held no command).
@@ -461,6 +505,185 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     }
 }
 
+/// Orders input events behind an in-flight explicit paste: events that arrive
+/// between the paste request and its clipboard result are deferred and later
+/// replayed in FIFO order. Released by `Command::PasteResolved` on success or
+/// by [`Self::on_read_dispatch_failed`] if the self-pipe write itself failed.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct PasteInputGate {
+    pending: bool,
+    deferred: VecDeque<InputEvent>,
+    /// Paste results retired by `clear` while their read was in flight: the
+    /// next N `PasteText` inputs and N `PasteResolved` completions belong to
+    /// retired reads and must be dropped without releasing a newer gate.
+    retired_texts: usize,
+    retired_resolutions: usize,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl PasteInputGate {
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    fn should_defer(&self, event: &InputEvent) -> bool {
+        // Clipboard write outcomes are platform completions, not user input:
+        // they always deliver immediately so a pending Cut can settle (ack,
+        // failure restore, deferred save) even behind an in-flight paste.
+        self.pending
+            && !matches!(
+                event,
+                InputEvent::PasteText(_)
+                    | InputEvent::ClipboardWriteSucceeded(_)
+                    | InputEvent::ClipboardWriteFailed(_)
+            )
+    }
+
+    fn defer(&mut self, event: InputEvent) {
+        self.deferred.push_back(event);
+    }
+
+    fn note_read_requested(&mut self) {
+        self.pending = true;
+    }
+
+    fn on_paste_resolved(&mut self) {
+        self.pending = false;
+    }
+
+    fn on_read_dispatch_failed(&mut self) {
+        self.pending = false;
+    }
+
+    /// Drops the pending flag and every deferred user-input event (e.g. the
+    /// session changed while a paste was in flight: queued keystrokes must
+    /// not be replayed into the new session). Clipboard write outcomes are
+    /// retained for replay. The in-flight read, if any, is retired: its
+    /// `PasteText` and `PasteResolved` still arrive and are dropped by
+    /// `consume_retired_text` / `consume_retired_resolution`.
+    fn clear(&mut self) {
+        if self.pending {
+            self.retired_texts += 1;
+            self.retired_resolutions += 1;
+        }
+        self.pending = false;
+        self.deferred.retain(|event| {
+            matches!(
+                event,
+                InputEvent::ClipboardWriteSucceeded(_) | InputEvent::ClipboardWriteFailed(_)
+            )
+        });
+    }
+
+    /// Whether this `PasteText` belongs to a retired read (drop it).
+    fn consume_retired_text(&mut self) -> bool {
+        if self.retired_texts > 0 {
+            self.retired_texts -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether this `PasteResolved` belongs to a retired read (ignore it; it
+    /// must not release a newer read's gate).
+    fn consume_retired_resolution(&mut self) -> bool {
+        if self.retired_resolutions > 0 {
+            self.retired_resolutions -= 1;
+            // A retired read that returned no text sends its completion
+            // without a preceding PasteText; keep the paired counters in
+            // step so the next real paste is not mistaken for the retired one.
+            self.retired_texts = self.retired_texts.saturating_sub(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_deferred(&mut self) -> Option<InputEvent> {
+        self.deferred.pop_front()
+    }
+
+    fn take_deferred(&mut self) -> Vec<InputEvent> {
+        self.deferred.drain(..).collect()
+    }
+}
+
+/// Delivers one input event to the app, updating the long-press tracking and
+/// appending its platform actions. Returns whether the event asked for a
+/// clipboard read (so later input can be deferred behind it).
+#[cfg(any(target_os = "android", test))]
+fn deliver_input_event(
+    app: &mut SpotifastApp,
+    event: InputEvent,
+    actions: &mut Vec<PlatformAction>,
+    press_since: &mut Option<Instant>,
+    press_handled: &mut bool,
+    now: Instant,
+) -> bool {
+    let paste_requested = matches!(&event, InputEvent::PasteRequest);
+    // A new press starts a new long-press window, and a release/cancel ends
+    // it, even when one batch carries the whole gesture.
+    match &event {
+        InputEvent::PointerDown { .. } => {
+            *press_since = Some(now);
+            *press_handled = false;
+        }
+        InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+            *press_since = None;
+            *press_handled = false;
+        }
+        _ => {}
+    }
+    let produced = app.handle_input(event);
+    let read_requested = paste_requested
+        || produced
+            .iter()
+            .any(|action| matches!(action, PlatformAction::ReadClipboard));
+    actions.extend(produced);
+    if paste_requested {
+        // Resolved via the IME self-pipe (or serialized fallback).
+        actions.push(PlatformAction::ReadClipboard);
+    }
+    read_requested
+}
+
+/// Delivers one input command and, when the self-pipe is unavailable, runs its
+/// platform actions inline before the next input command (serialized no-pipe
+/// fallback). Returns whether the inline clipboard-read dispatch failed.
+#[cfg(any(target_os = "android", test))]
+#[allow(clippy::too_many_arguments)]
+fn deliver_input_command<F>(
+    app: &mut SpotifastApp,
+    event: InputEvent,
+    actions: &mut Vec<PlatformAction>,
+    press_since: &mut Option<Instant>,
+    press_handled: &mut bool,
+    now: Instant,
+    paste_gate: &mut PasteInputGate,
+    ime_write: i32,
+    dispatch_inline: F,
+) -> bool
+where
+    F: FnOnce(&mut SpotifastApp, &[PlatformAction]) -> bool,
+{
+    let read_requested = deliver_input_event(app, event, actions, press_since, press_handled, now);
+    if read_requested && ime_write >= 0 {
+        paste_gate.note_read_requested();
+    }
+    if ime_write < 0 && !actions.is_empty() {
+        let failed = dispatch_inline(app, actions);
+        actions.clear();
+        return failed;
+    }
+    false
+}
+
 #[cfg(target_os = "android")]
 mod platform {
     use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp};
@@ -479,11 +702,13 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
-        motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
-        DeepLinkDedup, GestureStep, ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
-        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW,
+        classify_callback_intent, coalesce_ime_bytes, deliver_input_command, deliver_input_event,
+        gesture_pointer_index, key_event_to_input, motion_action_to_input, nanos_to_ms,
+        resolve_paste, scroll_delta_to_input, CallbackIntent, DeepLinkDedup, GestureStep,
+        ImeInsetWatch, PasteInputGate, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
+        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
     };
+    use jni_helpers::ClipboardSeam as _;
 
     /// Self-pipe looper ident ('SWAK').
     const IDENT_WAKE: c_int = 0x5357_414b;
@@ -491,6 +716,9 @@ mod platform {
     const IDENT_INPUT: c_int = 0x5357_494e;
     /// Main-thread IME command pipe looper ident ('SIME').
     const IDENT_IME: c_int = 0x5349_4d45;
+    /// Upper bound on queued explicit clipboard writes waiting for the
+    /// main-thread callback; oldest are dropped first (last write wins).
+    const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
@@ -518,6 +746,9 @@ mod platform {
         /// bars plus the transient IME inset.
         Insets(PlatformInsets),
         Input(InputEvent),
+        /// The main thread finished resolving an explicit paste request (with
+        /// or without text): input events that arrived behind it can run now.
+        PasteResolved,
         /// OAuth callback URI delivered by an activity intent.
         DeepLink(String),
         /// A `spotifast://` intent that is not the registered redirect URI.
@@ -571,6 +802,10 @@ mod platform {
         /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
         ime_slot: *mut ImeCallbackSlot,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
+        /// Clipboard writes awaiting the main thread (explicit Copy/Cut only),
+        /// each tagged with its UI sequence id: the event thread pushes, the
+        /// main thread pops in order and writes. Contents are never logged.
+        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -610,6 +845,7 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
+        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
     }
@@ -740,6 +976,53 @@ mod platform {
             // SAFETY: the input callback runs on the main thread, so env and
             // the global activity reference are valid for JNI calls here.
             unsafe { jni_helpers::read_clipboard_text(self.env, self.activity) }
+        }
+
+        fn write_clipboard(&mut self, text: &str) -> bool {
+            // SAFETY: same main-thread contract as read_clipboard.
+            unsafe { jni_helpers::write_clipboard_text(self.env, self.activity, text) }
+        }
+    }
+
+    /// Writes the pending explicit Copy/Cut text to the clipboard on the
+    /// main thread. Returns `true` when there was nothing to write or the
+    /// write succeeded; on failure the UI is told so it can restore the
+    /// field (never logging the text, R-AND-9).
+    ///
+    /// # Safety
+    /// Must run on the Android main UI thread while `state` is live.
+    unsafe fn write_pending_clipboard(state: &AppState) -> bool {
+        let pending = match state.pending_clipboard_write.lock() {
+            Ok(mut queue) => queue.pop_front(),
+            Err(_) => {
+                log_error("clipboard write failed: stage=queue_lock_poisoned");
+                // The sequence id is inside the poisoned lock; the UI still
+                // gets a fixed error notice (seq 0 matches no pending write).
+                state.send(Command::Input(InputEvent::ClipboardWriteFailed(0)));
+                return false;
+            }
+        };
+        let Some((seq, text)) = pending else {
+            return true;
+        };
+        let act = state.act;
+        let env = if act.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: caller guarantees `act` is the live activity on this thread.
+            unsafe { (*act).env }
+        };
+        let mut clipboard = MainThreadClipboard {
+            env,
+            activity: state.activity_global,
+        };
+        if clipboard.write_clipboard(&text) {
+            state.send(Command::Input(InputEvent::ClipboardWriteSucceeded(seq)));
+            true
+        } else {
+            log_error("clipboard write failed: stage=set_primary_clip");
+            state.send(Command::Input(InputEvent::ClipboardWriteFailed(seq)));
+            false
         }
     }
 
@@ -879,6 +1162,8 @@ mod platform {
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
+            let pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>> =
+                Arc::new(Mutex::new(VecDeque::new()));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -890,6 +1175,7 @@ mod platform {
                 ime_read: ime_fds[0],
                 ime_slot: std::ptr::null_mut(),
                 pending_browser_urls: Arc::clone(&pending_browser_urls),
+                pending_clipboard_write: Arc::clone(&pending_clipboard_write),
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
@@ -945,6 +1231,7 @@ mod platform {
                 wake_read: fds[0],
                 ime_write,
                 pending_browser_urls,
+                pending_clipboard_write,
                 rx,
                 shared,
             };
@@ -1253,7 +1540,8 @@ mod platform {
         let mut latest: Option<bool> = None;
         let mut drain_browser = false;
         let mut query_insets = false;
-        let mut read_clipboard = false;
+        // Clipboard commands (write/paste) keep their exact arrival order.
+        let mut clipboard_cmds: Vec<u8> = Vec::new();
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1272,9 +1560,12 @@ mod platform {
             if chunk.contains(&IME_CMD_INSETS) {
                 query_insets = true;
             }
-            if chunk.contains(&IME_CMD_PASTE) {
-                read_clipboard = true;
-            }
+            clipboard_cmds.extend(
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|&byte| byte == IME_CMD_PASTE || byte == IME_CMD_WRITE_CLIPBOARD),
+            );
         }
         if drain_browser {
             // SAFETY: `state` was loaded non-null above on the main thread and
@@ -1353,25 +1644,38 @@ mod platform {
                 }
             }
         }
-        if read_clipboard {
-            // Explicit paste gesture: the clipboard is read here, on the main
-            // UI thread, and the bounded text is handed to the event thread as
-            // one atomic insertion. Contents are never logged (R-AND-9).
-            // SAFETY: same contract as the block above.
+        // Clipboard write/read commands run in their exact FIFO order: a
+        // Copy followed by a Paste in the same drain writes before reading,
+        // while a Paste followed by a later Copy reads the old clip first.
+        // Repeated paste requests each read once.
+        for cmd in clipboard_cmds {
+            // SAFETY: `state` was loaded non-null above on the main thread and
+            // cb_on_destroy clears the slot before dropping AppState.
             unsafe {
                 let state = &*state;
-                let act = state.act;
-                let env = if act.is_null() {
-                    std::ptr::null_mut()
+                if cmd == IME_CMD_WRITE_CLIPBOARD {
+                    // Explicit Copy/Cut: take the queued text and set it as
+                    // the primary clip here. Contents are never logged.
+                    write_pending_clipboard(state);
                 } else {
-                    (*act).env
-                };
-                let mut clipboard = MainThreadClipboard {
-                    env,
-                    activity: state.activity_global,
-                };
-                if let Some(input) = resolve_paste(&mut clipboard) {
-                    state.send(Command::Input(input));
+                    // Explicit paste gesture: read the clipboard here, on the
+                    // main UI thread, and hand the bounded text to the event
+                    // thread as one atomic insertion. Contents are never logged.
+                    let act = state.act;
+                    let env = if act.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        (*act).env
+                    };
+                    let mut clipboard = MainThreadClipboard {
+                        env,
+                        activity: state.activity_global,
+                    };
+                    if let Some(input) = resolve_paste(&mut clipboard) {
+                        state.send(Command::Input(input));
+                    }
+                    // Release any input events deferred behind this paste.
+                    state.send(Command::PasteResolved);
                 }
             }
         }
@@ -1424,23 +1728,12 @@ mod platform {
                     let keycode = AKeyEvent_getKeyCode(event);
                     let meta = AKeyEvent_getMetaState(event);
                     match key_event_to_input(action, keycode, meta) {
-                        Some(InputEvent::PasteRequest) => {
-                            // The clipboard read runs here, on the main UI
-                            // thread, only for an explicit paste gesture:
-                            // no polling, and the text is never logged.
-                            let act = state.act;
-                            let (env, activity) = if act.is_null() {
-                                (std::ptr::null_mut(), std::ptr::null_mut())
-                            } else {
-                                ((*act).env, state.activity_global)
-                            };
-                            let mut clipboard = MainThreadClipboard { env, activity };
-                            if let Some(input) = resolve_paste(&mut clipboard) {
-                                state.send(Command::Input(input));
-                            }
-                            1
-                        }
                         Some(input) => {
+                            // Includes PasteRequest: it travels through the
+                            // event-thread FIFO so an earlier Copy/Cut command is
+                            // dispatched before the read. With a self-pipe the
+                            // clipboard read happens on the main thread; without
+                            // one it runs through the serialized fallback below.
                             state.send(Command::Input(input));
                             1
                         }
@@ -1519,7 +1812,9 @@ mod platform {
         activity_global: JObject,
         ime_write: c_int,
         pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
-    ) {
+        pending_clipboard_write: &Arc<Mutex<VecDeque<(u64, String)>>>,
+    ) -> bool {
+        let mut read_dispatch_failed = false;
         let mut ime = PipeImeSeam { act, ime_write };
         let mut browser = PipeBrowserSeam {
             vm,
@@ -1548,6 +1843,106 @@ mod platform {
                 PlatformAction::OpenBrowser(_)
                 | PlatformAction::ShowSoftKeyboard
                 | PlatformAction::HideSoftKeyboard => {}
+                PlatformAction::WriteClipboard { text, seq } => {
+                    // Explicit Copy/Cut only: hand the text to the main
+                    // thread through the shared FIFO + pipe byte (the pipe
+                    // itself carries no text). Contents are never logged.
+                    let mut dispatched = false;
+                    let mut report_failure = false;
+                    if ime_write >= 0 {
+                        match pending_clipboard_write.lock() {
+                            Ok(mut queue) => {
+                                if queue.len() >= MAX_PENDING_CLIPBOARD_WRITES {
+                                    // Reject this write instead of evicting an
+                                    // older payload: its W byte would stay in
+                                    // the pipe and desync payloads from commands.
+                                    drop(queue);
+                                    log_error("clipboard write failed: stage=queue_full");
+                                    report_failure = true;
+                                } else {
+                                    queue.push_back((*seq, text.as_str().to_string()));
+                                    drop(queue);
+                                    let byte = [IME_CMD_WRITE_CLIPBOARD];
+                                    // SAFETY: ime_write is our O_NONBLOCK pipe
+                                    // write end, kept open until cb_on_destroy
+                                    // joins this thread.
+                                    let written = unsafe {
+                                        write(ime_write, byte.as_ptr() as *const c_void, 1)
+                                    };
+                                    if written == 1 {
+                                        dispatched = true;
+                                    } else {
+                                        // Only drop/report when this write is
+                                        // still queued: if the main thread
+                                        // already took it, that thread owns the
+                                        // outcome (and its failure report).
+                                        let still_ours = match pending_clipboard_write.lock() {
+                                            Ok(mut queue) => {
+                                                let before = queue.len();
+                                                queue.retain(|(pending_seq, _)| {
+                                                    *pending_seq != *seq
+                                                });
+                                                queue.len() != before
+                                            }
+                                            Err(_) => true,
+                                        };
+                                        log_error(
+                                            "clipboard write request failed: stage=pipe_write",
+                                        );
+                                        if still_ours {
+                                            report_failure = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                log_error("clipboard write failed: stage=queue_lock_poisoned");
+                                report_failure = true;
+                            }
+                        }
+                    }
+                    if !dispatched && ime_write < 0 {
+                        // No self-pipe: write from this thread through an
+                        // attached JNI env (the PipeBrowserSeam fallback
+                        // shape). Still an explicit user action above.
+                        // SAFETY: vm/activity_global come from onCreate;
+                        // attach is balanced.
+                        unsafe {
+                            match jni_helpers::attach_current_thread(vm) {
+                                None => {
+                                    log_error(
+                                        "clipboard write failed: stage=attach_current_thread",
+                                    );
+                                    report_failure = true;
+                                }
+                                Some(env) => {
+                                    let ok = {
+                                        let mut clipboard = MainThreadClipboard {
+                                            env,
+                                            activity: activity_global,
+                                        };
+                                        crate::dispatch_clipboard_write(action, &mut clipboard)
+                                    };
+                                    jni_helpers::detach_current_thread(vm);
+                                    if ok {
+                                        let _ = app.handle_input(
+                                            InputEvent::ClipboardWriteSucceeded(*seq),
+                                        );
+                                    } else {
+                                        log_error("clipboard write failed: stage=set_primary_clip");
+                                        report_failure = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if report_failure {
+                        // The write definitely did not happen: tell the UI so
+                        // it restores the optimistic Copy/Cut instead of
+                        // losing the text silently.
+                        let _ = app.handle_input(InputEvent::ClipboardWriteFailed(*seq));
+                    }
+                }
                 PlatformAction::ReadClipboard => {
                     if ime_write >= 0 {
                         let byte = [IME_CMD_PASTE];
@@ -1557,13 +1952,34 @@ mod platform {
                             unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
                         if written != 1 {
                             log_error("paste request write failed");
+                            read_dispatch_failed = true;
                         }
                     } else {
-                        // No self-pipe: the main thread cannot be poked. The
-                        // user can still paste with hardware Ctrl+V (read in
-                        // the input callback) and the IME inset recovers on
-                        // the next lifecycle callback (R-AND-6).
-                        log_error("paste request dropped: IME pipe unavailable");
+                        // No self-pipe: run the read through the same
+                        // serialized event-thread path as the write fallback,
+                        // so Copy-before-Paste ordering still holds (R-AND-9).
+                        // SAFETY: vm/activity_global come from onCreate; attach
+                        // is balanced.
+                        unsafe {
+                            match jni_helpers::attach_current_thread(vm) {
+                                None => {
+                                    log_error("paste request failed: stage=attach_current_thread")
+                                }
+                                Some(env) => {
+                                    let input = {
+                                        let mut clipboard = MainThreadClipboard {
+                                            env,
+                                            activity: activity_global,
+                                        };
+                                        resolve_paste(&mut clipboard)
+                                    };
+                                    jni_helpers::detach_current_thread(vm);
+                                    if let Some(input) = input {
+                                        let _ = app.handle_input(input);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 PlatformAction::RequestExit => {
@@ -1576,6 +1992,7 @@ mod platform {
                 }
             }
         }
+        read_dispatch_failed
     }
 
     /// Display density via JNI (`DisplayMetrics.density`), falling back to
@@ -1830,6 +2247,7 @@ mod platform {
             wake_read,
             ime_write,
             pending_browser_urls,
+            pending_clipboard_write,
             rx,
             shared,
         } = args;
@@ -1876,7 +2294,12 @@ mod platform {
             // Long-press paste: timing of the current press (the app owns the
             // pointer state, this loop owns the clock).
             let mut press_since: Option<Instant> = None;
-            let mut press_pasted = false;
+            let mut press_handled = false;
+            // Input events that arrived after a paste request but before its
+            // asynchronous clipboard read resolved: they run in order after the
+            // paste result instead of overtaking it (e.g. Enter unfocusing the
+            // field before PasteText arrives).
+            let mut paste_gate = PasteInputGate::default();
 
             while !destroyed {
                 let now = Instant::now();
@@ -1915,6 +2338,16 @@ mod platform {
                 let mut commands: Vec<Command> = Vec::new();
                 while let Ok(command) = rx.try_recv() {
                     commands.push(command);
+                }
+                if !paste_gate.is_pending() && paste_gate.has_deferred() {
+                    // A read dispatch failure released the gate: replay the
+                    // deferred input in FIFO order before newer commands.
+                    let deferred: Vec<Command> = paste_gate
+                        .take_deferred()
+                        .into_iter()
+                        .map(Command::Input)
+                        .collect();
+                    commands.splice(0..0, deferred);
                 }
                 for command in commands {
                     match command {
@@ -1993,59 +2426,144 @@ mod platform {
                             // The activity underneath a callback instance must
                             // pick up the persisted login on return.
                             app.on_resume();
+                            // A session change invalidates input queued behind
+                            // an in-flight paste: never replay it into the
+                            // newly adopted session, and cancel any gesture
+                            // whose deferred release is being discarded.
+                            let _ = app.handle_input(InputEvent::PointerCancel);
+                            press_since = None;
+                            press_handled = false;
+                            paste_gate.clear();
+                            actions
+                                .retain(|action| !matches!(action, PlatformAction::ReadClipboard));
                         }
                         Command::Destroy => {
                             destroyed = true;
                         }
                         Command::Input(event) => {
-                            // A new press starts a new long-press window, and a
-                            // release/cancel ends it, even when one batch
-                            // carries the whole gesture (tap-tap sequences).
-                            match &event {
-                                InputEvent::PointerDown { .. } => {
-                                    press_since = Some(now);
-                                    press_pasted = false;
-                                }
-                                InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
-                                    press_since = None;
-                                    press_pasted = false;
-                                }
-                                _ => {}
+                            if matches!(&event, InputEvent::PasteText(_))
+                                && paste_gate.consume_retired_text()
+                            {
+                                // Result of a read retired by a session change:
+                                // drop it instead of inserting into the new session.
+                                continue;
                             }
-                            actions.extend(app.handle_input(event));
+                            if paste_gate.should_defer(&event) {
+                                paste_gate.defer(event);
+                                continue;
+                            }
+                            let read_failed = deliver_input_command(
+                                &mut app,
+                                event,
+                                &mut actions,
+                                &mut press_since,
+                                &mut press_handled,
+                                now,
+                                &mut paste_gate,
+                                ime_write,
+                                |app, batch| {
+                                    dispatch_actions(
+                                        batch,
+                                        app,
+                                        act,
+                                        vm,
+                                        activity_global,
+                                        ime_write,
+                                        &pending_browser_urls,
+                                        &pending_clipboard_write,
+                                    )
+                                },
+                            );
+                            if read_failed {
+                                paste_gate.on_read_dispatch_failed();
+                            }
+                        }
+                        Command::PasteResolved => {
+                            if paste_gate.consume_retired_resolution() {
+                                // Completion of a retired read: must not
+                                // release a newer read's gate. Its deferred
+                                // input stays queued behind the newer read.
+                                continue;
+                            }
+                            paste_gate.on_paste_resolved();
+                            // Run only the events that arrived before/behind this
+                            // paste, stopping again at the next paste request.
+                            while let Some(event) = paste_gate.pop_deferred() {
+                                let read_requested = deliver_input_event(
+                                    &mut app,
+                                    event,
+                                    &mut actions,
+                                    &mut press_since,
+                                    &mut press_handled,
+                                    now,
+                                );
+                                if read_requested && ime_write >= 0 {
+                                    paste_gate.note_read_requested();
+                                    break;
+                                }
+                            }
                         }
                         Command::DeepLink(uri) => {
                             if deep_links.accept(&uri) {
                                 discard_pending_browser_urls(&pending_browser_urls);
                                 retire_buffered_browser_actions(&mut actions);
+                                let _ = app.handle_input(InputEvent::PointerCancel);
+                                press_since = None;
+                                press_handled = false;
+                                paste_gate.clear();
+                                actions.retain(|action| {
+                                    !matches!(action, PlatformAction::ReadClipboard)
+                                });
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
                         Command::CallbackRejected => {
                             if deep_links.accept_rejection() {
+                                let _ = app.handle_input(InputEvent::PointerCancel);
+                                press_since = None;
+                                press_handled = false;
+                                paste_gate.clear();
+                                actions.retain(|action| {
+                                    !matches!(action, PlatformAction::ReadClipboard)
+                                });
                                 actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
                             }
                         }
                     }
                 }
 
-                // Long-press paste (R-AND-9): a still press on a text field
-                // held past the threshold asks for the clipboard once.
+                // Long-press gesture (R-AND-9): a still press on a text field
+                // held past the threshold pastes (empty/at-end) or selects
+                // the word under the press, exactly once.
                 if app.long_press_ready() {
                     let start = *press_since.get_or_insert(now);
-                    if !press_pasted
+                    // Skip while a clipboard read is in flight: selecting now
+                    // would let the pending paste replace the fresh selection.
+                    // `press_since` is kept, so a still-held press stays due and
+                    // the gesture runs once the paste resolves.
+                    if !paste_gate.is_pending()
+                        && !press_handled
                         && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
                     {
-                        press_pasted = true;
-                        actions.extend(app.long_press_paste());
+                        press_handled = true;
+                        actions.extend(app.long_press_gesture());
                     }
                 } else {
                     press_since = None;
-                    press_pasted = false;
+                    press_handled = false;
+                }
+
+                if ime_write >= 0
+                    && actions
+                        .iter()
+                        .any(|action| matches!(action, PlatformAction::ReadClipboard))
+                {
+                    // A clipboard read is in flight: keep later input behind it.
+                    paste_gate.note_read_requested();
                 }
 
                 if !actions.is_empty() {
-                    dispatch_actions(
+                    let read_dispatch_failed = dispatch_actions(
                         &actions,
                         &mut app,
                         act,
@@ -2053,7 +2571,13 @@ mod platform {
                         activity_global,
                         ime_write,
                         &pending_browser_urls,
+                        &pending_clipboard_write,
                     );
+                    if read_dispatch_failed {
+                        // The read never reached the main thread, so no
+                        // PasteResolved will come: release deferred input now.
+                        paste_gate.on_read_dispatch_failed();
+                    }
                     // An IME show/hide animates its inset: query once now
                     // (the pipe callback does that) and once after the
                     // animation would have settled.
@@ -2094,6 +2618,35 @@ mod platform {
                                 FrameOutcome::Drawn => force_frame = false,
                                 FrameOutcome::Skipped => {}
                                 FrameOutcome::ContextLost => context_lost = true,
+                            }
+                        }
+                        // Actions produced outside `handle_input` (login or
+                        // resume focus resets) are dispatched like input ones.
+                        let pending = app.take_platform_actions();
+                        if !pending.is_empty() {
+                            let _ = dispatch_actions(
+                                &pending,
+                                &mut app,
+                                act,
+                                vm,
+                                activity_global,
+                                ime_write,
+                                &pending_browser_urls,
+                                &pending_clipboard_write,
+                            );
+                            if ime_write >= 0
+                                && pending.iter().any(|action| {
+                                    matches!(
+                                        action,
+                                        PlatformAction::ShowSoftKeyboard
+                                            | PlatformAction::HideSoftKeyboard
+                                    )
+                                })
+                            {
+                                insets_retry = IME_INSETS_RETRY_DELAYS_MS
+                                    .iter()
+                                    .map(|ms| Instant::now() + Duration::from_millis(*ms))
+                                    .collect();
                             }
                         }
                     }
@@ -2155,9 +2708,11 @@ mod platform {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_PASTE, AKEYCODE_SPACE,
-        AKEYCODE_V, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP,
-        AMETA_CTRL_ON, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_DEL, AKEYCODE_DPAD_LEFT,
+        AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_FORWARD_DEL, AKEYCODE_MOVE_END,
+        AKEYCODE_MOVE_HOME, AKEYCODE_PASTE, AKEYCODE_SPACE, AKEYCODE_V, AKEYCODE_X,
+        AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP, AMETA_CTRL_ON,
+        AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
         AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
     };
     use spotifast_ui::app::AuthorizeUrl;
@@ -2265,6 +2820,234 @@ mod tests {
     }
 
     #[test]
+    fn caret_and_selection_keys_map_with_ctrl_and_shift() {
+        // Ctrl+C/X/A are clipboard/selection requests, not letters.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, AMETA_CTRL_ON),
+            Some(InputEvent::CopyRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_X, AMETA_CTRL_ON),
+            Some(InputEvent::CutRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, AMETA_CTRL_ON),
+            Some(InputEvent::SelectAllRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, 0),
+            Some(InputEvent::TextInput('c'))
+        );
+        // Arrows/Home/End move the caret; Shift extends the selection.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_LEFT, 0),
+            Some(InputEvent::CursorLeft {
+                extend_selection: false
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_RIGHT, AMETA_SHIFT_ON),
+            Some(InputEvent::CursorRight {
+                extend_selection: true
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_HOME, 0),
+            Some(InputEvent::CursorHome {
+                extend_selection: false
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_END, AMETA_SHIFT_ON),
+            Some(InputEvent::CursorEnd {
+                extend_selection: true
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_FORWARD_DEL, 0),
+            Some(InputEvent::DeleteForward)
+        );
+        // Key-up caret keys produce nothing.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_DPAD_LEFT, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_write_routes_through_the_seam_once() {
+        struct RecordingClipboard {
+            written: Vec<String>,
+        }
+        impl jni::ClipboardSeam for RecordingClipboard {
+            fn read_clipboard(&mut self) -> Option<String> {
+                None
+            }
+            fn write_clipboard(&mut self, text: &str) -> bool {
+                self.written.push(text.to_string());
+                true
+            }
+        }
+        let mut clipboard = RecordingClipboard {
+            written: Vec::new(),
+        };
+        let action = PlatformAction::WriteClipboard {
+            text: ClipboardText::new("hello"),
+            seq: 7,
+        };
+        assert!(dispatch_clipboard_write(&action, &mut clipboard));
+        assert_eq!(clipboard.written, vec!["hello".to_string()]);
+        // Non-write actions never touch the clipboard.
+        assert!(!dispatch_clipboard_write(
+            &PlatformAction::ReadClipboard,
+            &mut clipboard
+        ));
+        assert_eq!(clipboard.written.len(), 1);
+        // Debug redacts the copied text (R-SEC-3).
+        assert!(!format!("{action:?}").contains("hello"));
+    }
+
+    #[test]
+    fn paste_gate_defers_and_releases_in_order_on_resolve_and_dispatch_failure() {
+        let mut gate = PasteInputGate::default();
+        assert!(!gate.should_defer(&InputEvent::BackKey));
+        gate.note_read_requested();
+        assert!(gate.is_pending());
+        assert!(gate.should_defer(&InputEvent::TextInput('a')));
+        assert!(gate.should_defer(&InputEvent::BackKey));
+        assert!(!gate.should_defer(&InputEvent::PasteText(ClipboardText::new("x"))));
+        gate.defer(InputEvent::TextInput('a'));
+        gate.defer(InputEvent::BackKey);
+        assert!(gate.has_deferred());
+        // Paste result releases deferred input in original FIFO order.
+        gate.on_paste_resolved();
+        assert!(!gate.is_pending());
+        assert_eq!(gate.pop_deferred(), Some(InputEvent::TextInput('a')));
+        assert_eq!(gate.pop_deferred(), Some(InputEvent::BackKey));
+        assert_eq!(gate.pop_deferred(), None);
+        // A failed read dispatch also releases the gate (no PasteResolved
+        // will arrive) and keeps the deferred order.
+        gate.note_read_requested();
+        gate.defer(InputEvent::TextInput('b'));
+        gate.defer(InputEvent::BackKey);
+        gate.on_read_dispatch_failed();
+        assert!(!gate.is_pending());
+        assert_eq!(
+            gate.take_deferred(),
+            vec![InputEvent::TextInput('b'), InputEvent::BackKey]
+        );
+        // A session change clears the gate: user input never replays into the
+        // new session, clipboard write outcomes survive for replay, and the
+        // in-flight read is retired so its late result/completion are dropped
+        // without releasing a newer read's gate.
+        assert!(!gate.should_defer(&InputEvent::ClipboardWriteSucceeded(9)));
+        gate.note_read_requested();
+        gate.defer(InputEvent::TextInput('c'));
+        gate.defer(InputEvent::ClipboardWriteSucceeded(9));
+        gate.clear();
+        assert!(!gate.is_pending());
+        assert_eq!(
+            gate.take_deferred(),
+            vec![InputEvent::ClipboardWriteSucceeded(9)]
+        );
+        assert!(!gate.should_defer(&InputEvent::TextInput('d')));
+        assert!(gate.consume_retired_text());
+        assert!(!gate.consume_retired_text());
+        assert!(gate.consume_retired_resolution());
+        assert!(!gate.consume_retired_resolution());
+        // A retired read that returned no text sends only its completion:
+        // consuming it must not leave a stale text retirement behind.
+        gate.note_read_requested();
+        gate.clear();
+        assert!(gate.consume_retired_resolution());
+        assert!(!gate.consume_retired_text());
+        assert!(!gate.consume_retired_resolution());
+    }
+
+    #[test]
+    fn no_pipe_input_batch_dispatches_copy_before_paste() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "spotifast-android-nopipe-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SpotifastApp::new(dir.clone());
+        app.set_screen(spotifast_ui::app::Screen::Search);
+        for ch in "abc".chars() {
+            let _ = app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let mut actions = Vec::new();
+        let mut press_since = None;
+        let mut press_handled = false;
+        let mut paste_gate = PasteInputGate::default();
+        let now = Instant::now();
+        let mut clipboard = "old".to_string();
+        // One no-pipe command batch: Copy then Paste. Copy's WriteClipboard
+        // must dispatch before Paste's ReadClipboard runs.
+        for event in [InputEvent::CopyRequest, InputEvent::PasteRequest] {
+            let read_failed = deliver_input_command(
+                &mut app,
+                event,
+                &mut actions,
+                &mut press_since,
+                &mut press_handled,
+                now,
+                &mut paste_gate,
+                -1,
+                |app, batch| {
+                    for action in batch {
+                        match action {
+                            PlatformAction::WriteClipboard { text, .. } => {
+                                clipboard = text.as_str().to_string();
+                            }
+                            PlatformAction::ReadClipboard => {
+                                let _ = app.handle_input(InputEvent::PasteText(
+                                    ClipboardText::new(clipboard.clone()),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                },
+            );
+            assert!(!read_failed);
+        }
+        // If the paste read ran before the copy write dispatched, this is
+        // still "old" (the pre-fix stale-clipboard result).
+        assert_eq!(clipboard, "abc");
+        assert!(actions.is_empty(), "no-pipe actions dispatch inline");
+        // Copying the whole field afterwards proves the paste saw "abc",
+        // producing "abcabc" rather than pasting the stale "old" clip.
+        app.handle_input(InputEvent::SelectAllRequest);
+        let _ = deliver_input_command(
+            &mut app,
+            InputEvent::CopyRequest,
+            &mut actions,
+            &mut press_since,
+            &mut press_handled,
+            now,
+            &mut paste_gate,
+            -1,
+            |_app, batch| {
+                for action in batch {
+                    if let PlatformAction::WriteClipboard { text, .. } = action {
+                        clipboard = text.as_str().to_string();
+                    }
+                }
+                false
+            },
+        );
+        assert_eq!(clipboard, "abcabc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn callback_intents_classify_accept_reject_and_ignore() {
         assert_eq!(
             classify_callback_intent("spotifast://callback?code=c&state=s"),
@@ -2346,6 +3129,12 @@ mod tests {
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_INSETS]), None);
         // A paste request never changes the show/hide coalescing.
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_PASTE]), None);
+        // A clipboard-write request likewise rides the pipe byte-only.
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD]), None);
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD, IME_CMD_SHOW]),
+            Some(true)
+        );
         assert_eq!(
             coalesce_ime_bytes(&[IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_PASTE]),
             Some(true)
