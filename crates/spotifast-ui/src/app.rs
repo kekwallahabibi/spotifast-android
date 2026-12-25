@@ -604,6 +604,16 @@ struct ClipboardUndo {
 /// rejected while the queue is full, so no pending recovery record is evicted.
 const MAX_PENDING_CLIPBOARD_UNDOS: usize = 8;
 
+/// Outcome of a settings save. `DeferredCut` means the save completed with
+/// the pre-Cut Client ID substituted on disk while the in-memory post-Cut
+/// value is still unconfirmed; callers that require the saved ID (login)
+/// must not proceed on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSave {
+    Saved,
+    DeferredCut,
+}
+
 fn char_count(text: &str) -> usize {
     text.chars().count()
 }
@@ -1821,10 +1831,13 @@ impl SpotifastApp {
     /// the soft keyboard if one of them was focused.
     fn reset_text_editing_for_account_change(&mut self) {
         let had_focus = self.client_id_focused || self.search_focused;
-        // Persist before dropping recovery records: a pending Cut defers the
-        // save (see persist_settings), leaving the pre-Cut value on disk.
-        self.persist_settings();
-        self.clipboard_undos.clear();
+        // Persist before dropping recovery records: a pending Cut saves the
+        // pre-Cut value (see persist_settings). Retain pending Client ID Cut
+        // completion records so their outcome can still complete the deferred
+        // save; focus/selection reset below prevents any selection restore.
+        let _ = self.persist_settings();
+        self.clipboard_undos
+            .retain(|undo| undo.field == TextField::ClientId && undo.is_cut);
         self.set_client_id_focused(false);
         self.set_search_focused(false);
         if had_focus {
@@ -2436,23 +2449,43 @@ impl SpotifastApp {
     /// Mirrors the current settings into the client and persists them.
     ///
     /// Failure is surfaced in the settings feedback row, never swallowed.
-    fn persist_settings(&mut self) {
+    fn persist_settings(&mut self) -> SettingsSave {
         // While a Client ID Cut write is still in flight, saving would commit
         // the shortened text before the platform outcome is known: if the
         // Activity dies in that window the cut text would be lost everywhere.
-        // Defer the save; the write acknowledgement (success) or the failure
-        // restoration persists the final value. R-AND-9.
-        let pending_cut = self.clipboard_undos.iter().any(|undo| {
-            undo.field == TextField::ClientId
-                && undo.is_cut
-                && undo.post_text == self.spotify.client_id()
-        });
-        if pending_cut {
-            return;
+        // Save every setting with the pre-Cut Client ID substituted instead,
+        // so independent settings stay durable and disk never holds the
+        // provisional deletion. The write acknowledgement (success) or the
+        // failure restoration persists the final value. R-AND-9.
+        let current = self.spotify.client_id();
+        let pending_cut = self
+            .clipboard_undos
+            .iter()
+            .rposition(|undo| {
+                undo.field == TextField::ClientId && undo.is_cut && undo.post_text == current
+            })
+            .map(|index| self.clipboard_undos[index].text.clone());
+        if let Some(pre_cut) = pending_cut {
+            self.spotify
+                .update_settings(|settings| settings.client_id = pre_cut);
+            let saved = self.spotify.save_settings();
+            self.spotify
+                .update_settings(|settings| settings.client_id = current);
+            match saved {
+                Ok(()) => self.settings_error = None,
+                Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
+            }
+            return SettingsSave::DeferredCut;
         }
         match self.spotify.save_settings() {
-            Ok(()) => self.settings_error = None,
-            Err(err) => self.settings_error = Some(format!("Could not save settings: {err}")),
+            Ok(()) => {
+                self.settings_error = None;
+                SettingsSave::Saved
+            }
+            Err(err) => {
+                self.settings_error = Some(format!("Could not save settings: {err}"));
+                SettingsSave::Saved
+            }
         }
     }
 
@@ -3851,8 +3884,15 @@ impl SpotifastApp {
                     self.client_id_hint = false;
                     // The browser leaves the app: persist the client id first
                     // and never start a login whose client id is not saved.
-                    self.persist_settings();
-                    if let Some(err) = self.settings_error.clone() {
+                    // A deferred Cut save leaves the pre-Cut ID on disk while
+                    // the authorize URL would use the in-memory one, so block
+                    // the launch until the clipboard write settles.
+                    let save = self.persist_settings();
+                    if save == SettingsSave::DeferredCut {
+                        self.account_status = AccountStatus::AuthError(
+                            "Clipboard operation still finishing. Try sign-in again.".to_string(),
+                        );
+                    } else if let Some(err) = self.settings_error.clone() {
                         self.account_status = AccountStatus::AuthError(err);
                     } else {
                         match self.spotify.try_begin_oauth_url() {
@@ -8118,6 +8158,41 @@ mod tests {
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
         // The success acknowledgement completes the deferred save.
         app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn pending_cut_save_substitutes_pre_cut_value_and_reports_deferred() {
+        let dir = TestDir::new("cut-deferred-save");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(app.persist_settings(), SettingsSave::Saved);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        // Save reports the deferral and disk keeps the pre-Cut value, while
+        // the in-memory field stays post-Cut.
+        assert_eq!(app.persist_settings(), SettingsSave::DeferredCut);
+        assert_eq!(app.spotify.client_id(), "");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        app.handle_input(InputEvent::ClipboardWriteSucceeded(seq));
+        assert_eq!(app.persist_settings(), SettingsSave::Saved);
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
     }
 

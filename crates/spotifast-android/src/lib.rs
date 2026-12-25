@@ -514,6 +514,11 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
 struct PasteInputGate {
     pending: bool,
     deferred: VecDeque<InputEvent>,
+    /// Paste results retired by `clear` while their read was in flight: the
+    /// next N `PasteText` inputs and N `PasteResolved` completions belong to
+    /// retired reads and must be dropped without releasing a newer gate.
+    retired_texts: usize,
+    retired_resolutions: usize,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -527,7 +532,16 @@ impl PasteInputGate {
     }
 
     fn should_defer(&self, event: &InputEvent) -> bool {
-        self.pending && !matches!(event, InputEvent::PasteText(_))
+        // Clipboard write outcomes are platform completions, not user input:
+        // they always deliver immediately so a pending Cut can settle (ack,
+        // failure restore, deferred save) even behind an in-flight paste.
+        self.pending
+            && !matches!(
+                event,
+                InputEvent::PasteText(_)
+                    | InputEvent::ClipboardWriteSucceeded(_)
+                    | InputEvent::ClipboardWriteFailed(_)
+            )
     }
 
     fn defer(&mut self, event: InputEvent) {
@@ -546,12 +560,45 @@ impl PasteInputGate {
         self.pending = false;
     }
 
-    /// Drops the pending flag and every deferred event (e.g. the session
-    /// changed while a paste was in flight: queued keystrokes must not be
-    /// replayed into the new session).
+    /// Drops the pending flag and every deferred user-input event (e.g. the
+    /// session changed while a paste was in flight: queued keystrokes must
+    /// not be replayed into the new session). Clipboard write outcomes are
+    /// retained for replay. The in-flight read, if any, is retired: its
+    /// `PasteText` and `PasteResolved` still arrive and are dropped by
+    /// `consume_retired_text` / `consume_retired_resolution`.
     fn clear(&mut self) {
+        if self.pending {
+            self.retired_texts += 1;
+            self.retired_resolutions += 1;
+        }
         self.pending = false;
-        self.deferred.clear();
+        self.deferred.retain(|event| {
+            matches!(
+                event,
+                InputEvent::ClipboardWriteSucceeded(_) | InputEvent::ClipboardWriteFailed(_)
+            )
+        });
+    }
+
+    /// Whether this `PasteText` belongs to a retired read (drop it).
+    fn consume_retired_text(&mut self) -> bool {
+        if self.retired_texts > 0 {
+            self.retired_texts -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether this `PasteResolved` belongs to a retired read (ignore it; it
+    /// must not release a newer read's gate).
+    fn consume_retired_resolution(&mut self) -> bool {
+        if self.retired_resolutions > 0 {
+            self.retired_resolutions -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     fn pop_deferred(&mut self) -> Option<InputEvent> {
@@ -2377,13 +2424,24 @@ mod platform {
                             app.on_resume();
                             // A session change invalidates input queued behind
                             // an in-flight paste: never replay it into the
-                            // newly adopted session.
+                            // newly adopted session, and cancel any gesture
+                            // whose deferred release is being discarded.
+                            let _ = app.handle_input(InputEvent::PointerCancel);
+                            press_since = None;
+                            press_handled = false;
                             paste_gate.clear();
                         }
                         Command::Destroy => {
                             destroyed = true;
                         }
                         Command::Input(event) => {
+                            if matches!(&event, InputEvent::PasteText(_))
+                                && paste_gate.consume_retired_text()
+                            {
+                                // Result of a read retired by a session change:
+                                // drop it instead of inserting into the new session.
+                                continue;
+                            }
                             if paste_gate.should_defer(&event) {
                                 paste_gate.defer(event);
                                 continue;
@@ -2415,6 +2473,12 @@ mod platform {
                             }
                         }
                         Command::PasteResolved => {
+                            if paste_gate.consume_retired_resolution() {
+                                // Completion of a retired read: must not
+                                // release a newer read's gate. Its deferred
+                                // input stays queued behind the newer read.
+                                continue;
+                            }
                             paste_gate.on_paste_resolved();
                             // Run only the events that arrived before/behind this
                             // paste, stopping again at the next paste request.
@@ -2437,12 +2501,18 @@ mod platform {
                             if deep_links.accept(&uri) {
                                 discard_pending_browser_urls(&pending_browser_urls);
                                 retire_buffered_browser_actions(&mut actions);
+                                let _ = app.handle_input(InputEvent::PointerCancel);
+                                press_since = None;
+                                press_handled = false;
                                 paste_gate.clear();
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
                         Command::CallbackRejected => {
                             if deep_links.accept_rejection() {
+                                let _ = app.handle_input(InputEvent::PointerCancel);
+                                press_since = None;
+                                press_handled = false;
                                 paste_gate.clear();
                                 actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
                             }
@@ -2854,15 +2924,25 @@ mod tests {
             gate.take_deferred(),
             vec![InputEvent::TextInput('b'), InputEvent::BackKey]
         );
-        // A session change clears the gate: nothing replays into the new
-        // session, and later input is no longer deferred.
+        // A session change clears the gate: user input never replays into the
+        // new session, clipboard write outcomes survive for replay, and the
+        // in-flight read is retired so its late result/completion are dropped
+        // without releasing a newer read's gate.
+        assert!(!gate.should_defer(&InputEvent::ClipboardWriteSucceeded(9)));
         gate.note_read_requested();
         gate.defer(InputEvent::TextInput('c'));
+        gate.defer(InputEvent::ClipboardWriteSucceeded(9));
         gate.clear();
         assert!(!gate.is_pending());
-        assert!(!gate.has_deferred());
-        assert_eq!(gate.pop_deferred(), None);
+        assert_eq!(
+            gate.take_deferred(),
+            vec![InputEvent::ClipboardWriteSucceeded(9)]
+        );
         assert!(!gate.should_defer(&InputEvent::TextInput('d')));
+        assert!(gate.consume_retired_text());
+        assert!(!gate.consume_retired_text());
+        assert!(gate.consume_retired_resolution());
+        assert!(!gate.consume_retired_resolution());
     }
 
     #[test]
