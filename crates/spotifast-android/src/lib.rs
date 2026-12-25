@@ -532,6 +532,9 @@ mod platform {
     const IDENT_INPUT: c_int = 0x5357_494e;
     /// Main-thread IME command pipe looper ident ('SIME').
     const IDENT_IME: c_int = 0x5349_4d45;
+    /// Upper bound on queued explicit clipboard writes waiting for the
+    /// main-thread callback; oldest are dropped first (last write wins).
+    const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
@@ -612,10 +615,10 @@ mod platform {
         /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
         ime_slot: *mut ImeCallbackSlot,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
-        /// Clipboard text awaiting the main-thread write (explicit Copy/Cut
-        /// only): the event thread stores it, the main thread takes and
-        /// writes it. Contents are never logged.
-        pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>>,
+        /// Clipboard writes awaiting the main thread (explicit Copy/Cut only),
+        /// each tagged with its UI sequence id: the event thread pushes, the
+        /// main thread pops in order and writes. Contents are never logged.
+        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -655,7 +658,7 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>>,
+        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
     }
@@ -803,7 +806,7 @@ mod platform {
     /// Must run on the Android main UI thread while `state` is live.
     unsafe fn write_pending_clipboard(state: &AppState) -> bool {
         let pending = match state.pending_clipboard_write.lock() {
-            Ok(mut slot) => slot.take(),
+            Ok(mut queue) => queue.pop_front(),
             Err(_) => {
                 log_error("clipboard write failed: stage=queue_lock_poisoned");
                 // The sequence id is inside the poisoned lock; the UI still
@@ -971,8 +974,8 @@ mod platform {
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
-            let pending_clipboard_write: Arc<Mutex<Option<(u64, String)>>> =
-                Arc::new(Mutex::new(None));
+            let pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>> =
+                Arc::new(Mutex::new(VecDeque::new()));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -1349,8 +1352,8 @@ mod platform {
         let mut latest: Option<bool> = None;
         let mut drain_browser = false;
         let mut query_insets = false;
-        let mut read_clipboard = false;
-        let mut write_clipboard = false;
+        // Clipboard commands (write/paste) keep their exact arrival order.
+        let mut clipboard_cmds: Vec<u8> = Vec::new();
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1369,12 +1372,12 @@ mod platform {
             if chunk.contains(&IME_CMD_INSETS) {
                 query_insets = true;
             }
-            if chunk.contains(&IME_CMD_PASTE) {
-                read_clipboard = true;
-            }
-            if chunk.contains(&IME_CMD_WRITE_CLIPBOARD) {
-                write_clipboard = true;
-            }
+            clipboard_cmds.extend(
+                chunk
+                    .iter()
+                    .copied()
+                    .filter(|&byte| byte == IME_CMD_PASTE || byte == IME_CMD_WRITE_CLIPBOARD),
+            );
         }
         if drain_browser {
             // SAFETY: `state` was loaded non-null above on the main thread and
@@ -1453,39 +1456,36 @@ mod platform {
                 }
             }
         }
-        // Writes drain before reads: a Copy and a Paste-chip queued in one
-        // drain must paste the just-copied text, not the old clip. (The
-        // reverse order cannot be queued in one drain: a paste completes
-        // through the event thread before any new selection exists.)
-        if write_clipboard {
-            // Explicit Copy/Cut: take the queued text and set it as the
-            // primary clip here, on the main UI thread. Contents are
-            // never logged (R-AND-9).
-            // SAFETY: same contract as the block above.
+        // Clipboard write/read commands run in their exact FIFO order: a
+        // Copy followed by a Paste in the same drain writes before reading,
+        // while a Paste followed by a later Copy reads the old clip first.
+        // Repeated paste requests each read once.
+        for cmd in clipboard_cmds {
+            // SAFETY: `state` was loaded non-null above on the main thread and
+            // cb_on_destroy clears the slot before dropping AppState.
             unsafe {
                 let state = &*state;
-                write_pending_clipboard(state);
-            }
-        }
-        if read_clipboard {
-            // Explicit paste gesture: the clipboard is read here, on the main
-            // UI thread, and the bounded text is handed to the event thread as
-            // one atomic insertion. Contents are never logged (R-AND-9).
-            // SAFETY: same contract as the block above.
-            unsafe {
-                let state = &*state;
-                let act = state.act;
-                let env = if act.is_null() {
-                    std::ptr::null_mut()
+                if cmd == IME_CMD_WRITE_CLIPBOARD {
+                    // Explicit Copy/Cut: take the queued text and set it as
+                    // the primary clip here. Contents are never logged.
+                    write_pending_clipboard(state);
                 } else {
-                    (*act).env
-                };
-                let mut clipboard = MainThreadClipboard {
-                    env,
-                    activity: state.activity_global,
-                };
-                if let Some(input) = resolve_paste(&mut clipboard) {
-                    state.send(Command::Input(input));
+                    // Explicit paste gesture: read the clipboard here, on the
+                    // main UI thread, and hand the bounded text to the event
+                    // thread as one atomic insertion. Contents are never logged.
+                    let act = state.act;
+                    let env = if act.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        (*act).env
+                    };
+                    let mut clipboard = MainThreadClipboard {
+                        env,
+                        activity: state.activity_global,
+                    };
+                    if let Some(input) = resolve_paste(&mut clipboard) {
+                        state.send(Command::Input(input));
+                    }
                 }
             }
         }
@@ -1638,7 +1638,7 @@ mod platform {
         activity_global: JObject,
         ime_write: c_int,
         pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: &Arc<Mutex<Option<(u64, String)>>>,
+        pending_clipboard_write: &Arc<Mutex<VecDeque<(u64, String)>>>,
     ) {
         let mut ime = PipeImeSeam { act, ime_write };
         let mut browser = PipeBrowserSeam {
@@ -1670,15 +1670,18 @@ mod platform {
                 | PlatformAction::HideSoftKeyboard => {}
                 PlatformAction::WriteClipboard { text, seq } => {
                     // Explicit Copy/Cut only: hand the text to the main
-                    // thread through the shared slot + pipe byte (the pipe
+                    // thread through the shared FIFO + pipe byte (the pipe
                     // itself carries no text). Contents are never logged.
                     let mut dispatched = false;
                     let mut report_failure = false;
                     if ime_write >= 0 {
                         match pending_clipboard_write.lock() {
-                            Ok(mut slot) => {
-                                *slot = Some((*seq, text.as_str().to_string()));
-                                drop(slot);
+                            Ok(mut queue) => {
+                                queue.push_back((*seq, text.as_str().to_string()));
+                                while queue.len() > MAX_PENDING_CLIPBOARD_WRITES {
+                                    queue.pop_front();
+                                }
+                                drop(queue);
                                 let byte = [IME_CMD_WRITE_CLIPBOARD];
                                 // SAFETY: ime_write is our O_NONBLOCK pipe
                                 // write end, kept open until cb_on_destroy
@@ -1688,20 +1691,15 @@ mod platform {
                                 if written == 1 {
                                     dispatched = true;
                                 } else {
-                                    // Only drop/report when the slot still
-                                    // belongs to this write: if the main
-                                    // thread already took it, that thread owns
-                                    // the outcome (and its failure report).
+                                    // Only drop/report when this write is still
+                                    // queued: if the main thread already took
+                                    // it, that thread owns the outcome (and its
+                                    // failure report).
                                     let still_ours = match pending_clipboard_write.lock() {
-                                        Ok(mut slot) => {
-                                            if slot.as_ref().is_some_and(|(pending_seq, _)| {
-                                                *pending_seq == *seq
-                                            }) {
-                                                *slot = None;
-                                                true
-                                            } else {
-                                                false
-                                            }
+                                        Ok(mut queue) => {
+                                            let before = queue.len();
+                                            queue.retain(|(pending_seq, _)| *pending_seq != *seq);
+                                            queue.len() != before
                                         }
                                         Err(_) => true,
                                     };

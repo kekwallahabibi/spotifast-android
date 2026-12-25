@@ -330,8 +330,47 @@ pub fn run() -> Result<(), String> {
     let (clear_list, _) = app.tick_and_build_frame(0.0);
     assert_text_within_content(clear_list, WIDTH, HEIGHT, DPI_SCALE, Insets::default())
         .map_err(|e| format!("12-search-clear.png: {e}"))?;
-    if !clear_list.cmds.iter().any(|cmd| cmd.color0 == 0x33FF_FFFF) {
-        return Err("12-search-clear.png: clear button circle was not drawn".to_string());
+    let clear_circle = clear_list
+        .cmds
+        .iter()
+        .find(|cmd| cmd.kind == DrawKind::Circle.as_u32() && cmd.color0 == 0x33FF_FFFF)
+        .ok_or_else(|| "12-search-clear.png: clear button circle was not drawn".to_string())?;
+    let clear_centre = (
+        clear_circle.x + clear_circle.w * 0.5,
+        clear_circle.y + clear_circle.h * 0.5,
+    );
+    let inside_circle: Vec<_> = clear_list
+        .cmds
+        .iter()
+        .filter(|cmd| {
+            if cmd.kind != DrawKind::GlyphRect.as_u32() {
+                return false;
+            }
+            let gx = cmd.x + cmd.w * 0.5;
+            let gy = cmd.y + cmd.h * 0.5;
+            gx >= clear_circle.x
+                && gx <= clear_circle.x + clear_circle.w
+                && gy >= clear_circle.y
+                && gy <= clear_circle.y + clear_circle.h
+        })
+        .collect();
+    if inside_circle.len() != 1 {
+        return Err(format!(
+            "12-search-clear.png: expected the x glyph inside the clear circle, found {} glyphs",
+            inside_circle.len()
+        ));
+    }
+    let x_centre = (
+        inside_circle[0].x + inside_circle[0].w * 0.5,
+        inside_circle[0].y + inside_circle[0].h * 0.5,
+    );
+    let tolerance = 1.6 * DPI_SCALE;
+    if (x_centre.0 - clear_centre.0).abs() > tolerance
+        || (x_centre.1 - clear_centre.1).abs() > tolerance
+    {
+        return Err(format!(
+            "12-search-clear.png: x glyph centre {x_centre:?} is off circle centre {clear_centre:?}"
+        ));
     }
     let clear_img = renderer.render(clear_list);
     let clear_png = encode_png(&clear_img);
@@ -383,7 +422,7 @@ pub fn run() -> Result<(), String> {
     if !sel_list.cmds.iter().any(|cmd| cmd.color0 == 0x801D_B954) {
         return Err("13-search-selection.png: selection highlight was not drawn".to_string());
     }
-    let chips: Vec<_> = sel_list
+    let mut chips: Vec<_> = sel_list
         .cmds
         .iter()
         .filter(|cmd| {
@@ -403,10 +442,35 @@ pub fn run() -> Result<(), String> {
     if chips.iter().any(|cmd| (cmd.y - chip_y).abs() > 0.5) {
         return Err("13-search-selection.png: action chips are not in one row".to_string());
     }
-    let mut chip_x: Vec<f32> = chips.iter().map(|cmd| cmd.x).collect();
-    chip_x.sort_by(f32::total_cmp);
-    if chip_x.windows(2).any(|pair| pair[1] - pair[0] < 1.0) {
+    chips.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if chips.windows(2).any(|pair| pair[1].x - pair[0].x < 1.0) {
         return Err("13-search-selection.png: action chips overlap".to_string());
+    }
+    // Each chip's width must match its label (+ horizontal padding), and its
+    // label glyphs must be drawn inside it.
+    for (chip, label) in chips.iter().zip(["Copy", "Cut", "Paste", "All"]) {
+        let expected_w = (spotifast_ui::font::measure_text(label, 1.0) + 28.0) * DPI_SCALE;
+        if (chip.w - expected_w).abs() > 0.5 {
+            return Err(format!(
+                "13-search-selection.png: chip {label:?} width {} != expected {expected_w}",
+                chip.w
+            ));
+        }
+        let has_label = sel_list.cmds.iter().any(|cmd| {
+            if cmd.kind != DrawKind::GlyphRect.as_u32()
+                || cmd.color0 != spotifast_ui::app::COLOR_TEXT
+            {
+                return false;
+            }
+            let gx = cmd.x + cmd.w * 0.5;
+            let gy = cmd.y + cmd.h * 0.5;
+            gx >= chip.x && gx <= chip.x + chip.w && gy >= chip.y && gy <= chip.y + chip.h
+        });
+        if !has_label {
+            return Err(format!(
+                "13-search-selection.png: chip {label:?} has no drawn label"
+            ));
+        }
     }
     let sel_img = renderer.render(sel_list);
     let sel_png = encode_png(&sel_img);

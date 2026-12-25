@@ -61,6 +61,8 @@ const COLOR_SELECTION: u32 = 0x801D_B954;
 const SEARCH_TEXT_SCALE: f32 = 1.2;
 /// Text scale of the Client ID field (hit-testing uses the same constant).
 const CLIENT_ID_TEXT_SCALE: f32 = 1.0;
+/// Maximum clipboard text bytes (mirrors `spotifast-android::jni::MAX_CLIPBOARD_BYTES`).
+const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Public event types
@@ -582,6 +584,9 @@ struct ClipboardUndo {
     /// Field text after the optimistic Copy/Cut mutation; the restore only
     /// runs while the field still holds exactly this text.
     post_text: String,
+    /// Cursor/selection after the optimistic mutation; a later caret move or
+    /// selection wins over a late failure.
+    post_edit: TextEditState,
     message: &'static str,
 }
 
@@ -591,6 +596,19 @@ const MAX_PENDING_CLIPBOARD_UNDOS: usize = 8;
 
 fn char_count(text: &str) -> usize {
     text.chars().count()
+}
+
+/// Caps copied/cut text at the clipboard byte limit on a char boundary.
+fn truncate_clipboard_bytes(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
 }
 
 /// Byte offset of char `char_idx` in `text` (its length when past the end).
@@ -1590,12 +1608,13 @@ impl SpotifastApp {
         let Some((start, end)) = edit.selection() else {
             return Vec::new();
         };
-        let copied = edit.selected_text(&text);
+        let copied = truncate_clipboard_bytes(edit.selected_text(&text), MAX_CLIPBOARD_BYTES);
         if copied.is_empty() {
             return Vec::new();
         }
         edit.cursor = end;
         edit.anchor = None;
+        let post_edit = *edit;
         let seq = self.next_clipboard_seq();
         self.push_clipboard_undo(ClipboardUndo {
             seq,
@@ -1603,6 +1622,7 @@ impl SpotifastApp {
             text: text.clone(),
             selection: (start, end),
             post_text: text,
+            post_edit,
             message: "Could not copy to the clipboard",
         });
         self.dirty = true;
@@ -1624,11 +1644,12 @@ impl SpotifastApp {
         let Some((start, end)) = edit.selection() else {
             return Vec::new();
         };
-        let copied = edit.selected_text(&text);
+        let copied = truncate_clipboard_bytes(edit.selected_text(&text), MAX_CLIPBOARD_BYTES);
         if copied.is_empty() {
             return Vec::new();
         }
         edit.delete_selection(&mut text);
+        let post_edit = *edit;
         self.set_field_text(field, text.clone());
         let seq = self.next_clipboard_seq();
         self.push_clipboard_undo(ClipboardUndo {
@@ -1637,6 +1658,7 @@ impl SpotifastApp {
             text: pre_text,
             selection: (start, end),
             post_text: text,
+            post_edit,
             message: "Could not cut to the clipboard",
         });
         self.dirty = true;
@@ -1679,13 +1701,19 @@ impl SpotifastApp {
         };
         let undo = self.clipboard_undos.remove(index);
         self.live_status = Some(undo.message.to_string());
-        if self.field_text(undo.field) == undo.post_text {
+        if self.field_text(undo.field) == undo.post_text
+            && *self.edit_state(undo.field) == undo.post_edit
+        {
             self.set_field_text(undo.field, undo.text);
             if self.editable_field() == Some(undo.field) {
                 self.edit_state_mut(undo.field)
                     .select_range(undo.selection.0, undo.selection.1);
             } else {
                 self.reset_field_edit(undo.field);
+                if undo.field == TextField::ClientId {
+                    // The earlier unfocus persisted the post-cut value.
+                    self.persist_settings();
+                }
             }
         }
         self.dirty = true;
@@ -4823,7 +4851,7 @@ impl SpotifastApp {
             let (cx, cy) = clear.center();
             self.text_center(
                 cx,
-                cy - font::glyph_center_y_offset('x', 1.0),
+                cy - font::glyph_center_y_offset('x', 1.0, self.dpi),
                 "x",
                 1.0,
                 COLOR_TEXT_DIM,
@@ -7576,6 +7604,91 @@ mod tests {
         app.live_status = None;
         app.handle_input(InputEvent::ClipboardWriteFailed(999));
         assert_eq!(app.live_status, None);
+    }
+
+    #[test]
+    fn stale_clipboard_failure_after_caret_move_keeps_the_new_caret() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CopyRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        // Copy collapsed the caret to index 3; moving it invalidates the
+        // snapshot, so a late failure must not resurrect the old selection.
+        app.handle_input(InputEvent::CursorLeft {
+            extend_selection: false,
+        });
+        assert_eq!(app.search_edit.cursor, 2);
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_edit.cursor, 2);
+        assert_eq!(app.search_edit.selection(), None);
+        assert_eq!(
+            app.live_status.as_deref(),
+            Some("Could not copy to the clipboard")
+        );
+    }
+
+    #[test]
+    fn client_id_cut_failure_after_unfocus_persists_restored_value() {
+        let dir = TestDir::new("cut-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        assert_eq!(app.spotify.client_id(), "");
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+        // The delayed write failure restores the text and persists it, so a
+        // restart keeps the recovered Client ID.
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.spotify.client_id(), "abc-123");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+    }
+
+    #[test]
+    fn copy_text_is_capped_at_the_clipboard_byte_limit() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        app.search_focused = true;
+        let long = "a".repeat(MAX_CLIPBOARD_BYTES + 100);
+        app.handle_input(InputEvent::PasteText(ClipboardText::new(&long)));
+        assert_eq!(app.search_query.len(), MAX_CLIPBOARD_BYTES + 100);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CopyRequest);
+        let copied = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("copy emits WriteClipboard");
+        assert_eq!(copied.len(), MAX_CLIPBOARD_BYTES);
+        assert_eq!(app.search_query.len(), MAX_CLIPBOARD_BYTES + 100);
     }
 
     #[test]

@@ -1226,7 +1226,16 @@ pub unsafe fn set_soft_keyboard_visible_jni(
 }
 
 /// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
-pub fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
+pub fn truncate_utf8_bytes(text: String, max_bytes: usize) -> String {
+    let end = utf8_prefix(&text, max_bytes).len();
+    let mut text = text;
+    text.truncate(end);
+    text
+}
+
+/// Borrowed prefix of `text` at most `max_bytes` long, ending on a char
+/// boundary. Lets callers bound a borrowed string without first cloning it.
+fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -1234,8 +1243,7 @@ pub fn truncate_utf8_bytes(mut text: String, max_bytes: usize) -> String {
     while !text.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    text.truncate(end);
-    text
+    &text[..end]
 }
 
 /// Reads the primary clipboard item as plain text on the **main UI thread**.
@@ -1400,7 +1408,7 @@ pub unsafe fn write_clipboard_text(env: *mut JEnv, activity: JObject, text: &str
     unsafe {
         let mut locals: Vec<JObject> = Vec::new();
         let result = (|| -> bool {
-            let bounded = truncate_utf8_bytes(text.to_string(), MAX_CLIPBOARD_BYTES);
+            let bounded = utf8_prefix(text, MAX_CLIPBOARD_BYTES);
             let activity_class = get_object_class(env, activity);
             if activity_class.is_null() {
                 return false;
@@ -1436,7 +1444,7 @@ pub unsafe fn write_clipboard_text(env: *mut JEnv, activity: JObject, text: &str
                 return false;
             }
             locals.push(label);
-            let value = new_string_mutf8(env, &encode_modified_utf8(&bounded));
+            let value = new_string_mutf8(env, &encode_modified_utf8(bounded));
             if value.is_null() {
                 return false;
             }
@@ -1979,6 +1987,12 @@ mod tests {
         // 'é' is 2 bytes; capping at 3 bytes must drop the partial character.
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 3), "ab");
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 4), "abé");
+        // The borrowed prefix used by the clipboard write caps before any
+        // allocation and keeps char boundaries.
+        assert_eq!(utf8_prefix("abcdef", 3), "abc");
+        assert_eq!(utf8_prefix("abé", 3), "ab");
+        assert_eq!(utf8_prefix("abc", 10), "abc");
+        assert_eq!(utf8_prefix("", 0), "");
     }
 
     #[test]

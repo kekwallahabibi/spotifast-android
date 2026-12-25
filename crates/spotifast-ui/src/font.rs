@@ -444,8 +444,10 @@ pub fn char_index_at_x(text: &str, x: f32, scale: f32) -> usize {
 /// Vertical centre of `ch`'s ink measured down from the line-box top at
 /// `scale`, for optical centring of single glyphs (the clear button's `x`
 /// sits lower than caps of the same size, so cap-height centring is off).
-pub fn glyph_center_y_offset(ch: char, scale: f32) -> f32 {
-    match atlas().face(false).glyph(ch) {
+/// Uses the atlas bucket for `dpi`, the same bucket the glyph is drawn from.
+pub fn glyph_center_y_offset(ch: char, scale: f32, dpi: f32) -> f32 {
+    let atlas = atlas_for_bucket(AtlasBucket::for_dpi(dpi));
+    match atlas.face(false).glyph(ch) {
         Some(glyph) if glyph.h > 0.0 => (glyph.y_off + glyph.h * 0.5) * scale,
         _ => cap_top_offset(scale) + cap_height(scale) * 0.5,
     }
@@ -911,13 +913,15 @@ mod tests {
     fn lowercase_x_centre_sits_below_cap_centre() {
         // The clear-button invariant: optical centring must use the x
         // glyph's own ink centre, not the cap-height centre.
-        let x_centre = glyph_center_y_offset('x', 1.0);
-        let cap_centre = cap_top_offset(1.0) + cap_height(1.0) * 0.5;
-        assert!(
-            x_centre > cap_centre + 0.5,
-            "x centre {x_centre} vs cap centre {cap_centre}"
-        );
-        assert!(x_centre < LINE_HEIGHT);
+        for dpi in [1.0, 2.0, 2.625] {
+            let x_centre = glyph_center_y_offset('x', 1.0, dpi);
+            let cap_centre = cap_top_offset(1.0) + cap_height(1.0) * 0.5;
+            assert!(
+                x_centre > cap_centre + 0.5,
+                "dpi {dpi}: x centre {x_centre} vs cap centre {cap_centre}"
+            );
+            assert!(x_centre < LINE_HEIGHT);
+        }
     }
 
     #[test]
