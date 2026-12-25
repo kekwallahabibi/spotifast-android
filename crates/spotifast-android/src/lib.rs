@@ -17,6 +17,8 @@ pub mod egl_gles3;
 pub mod ffi;
 pub mod jni;
 
+#[cfg(any(target_os = "android", test))]
+use spotifast_ui::app::SpotifastApp;
 use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
 
 #[cfg(any(target_os = "android", test))]
@@ -553,6 +555,76 @@ impl PasteInputGate {
     }
 }
 
+/// Delivers one input event to the app, updating the long-press tracking and
+/// appending its platform actions. Returns whether the event asked for a
+/// clipboard read (so later input can be deferred behind it).
+#[cfg(any(target_os = "android", test))]
+fn deliver_input_event(
+    app: &mut SpotifastApp,
+    event: InputEvent,
+    actions: &mut Vec<PlatformAction>,
+    press_since: &mut Option<Instant>,
+    press_handled: &mut bool,
+    now: Instant,
+) -> bool {
+    let paste_requested = matches!(&event, InputEvent::PasteRequest);
+    // A new press starts a new long-press window, and a release/cancel ends
+    // it, even when one batch carries the whole gesture.
+    match &event {
+        InputEvent::PointerDown { .. } => {
+            *press_since = Some(now);
+            *press_handled = false;
+        }
+        InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
+            *press_since = None;
+            *press_handled = false;
+        }
+        _ => {}
+    }
+    let produced = app.handle_input(event);
+    let read_requested = paste_requested
+        || produced
+            .iter()
+            .any(|action| matches!(action, PlatformAction::ReadClipboard));
+    actions.extend(produced);
+    if paste_requested {
+        // Resolved via the IME self-pipe (or serialized fallback).
+        actions.push(PlatformAction::ReadClipboard);
+    }
+    read_requested
+}
+
+/// Delivers one input command and, when the self-pipe is unavailable, runs its
+/// platform actions inline before the next input command (serialized no-pipe
+/// fallback). Returns whether the inline clipboard-read dispatch failed.
+#[cfg(any(target_os = "android", test))]
+#[allow(clippy::too_many_arguments)]
+fn deliver_input_command<F>(
+    app: &mut SpotifastApp,
+    event: InputEvent,
+    actions: &mut Vec<PlatformAction>,
+    press_since: &mut Option<Instant>,
+    press_handled: &mut bool,
+    now: Instant,
+    paste_gate: &mut PasteInputGate,
+    ime_write: i32,
+    dispatch_inline: F,
+) -> bool
+where
+    F: FnOnce(&mut SpotifastApp, &[PlatformAction]) -> bool,
+{
+    let read_requested = deliver_input_event(app, event, actions, press_since, press_handled, now);
+    if read_requested && ime_write >= 0 {
+        paste_gate.note_read_requested();
+    }
+    if ime_write < 0 && !actions.is_empty() {
+        let failed = dispatch_inline(app, actions);
+        actions.clear();
+        return failed;
+    }
+    false
+}
+
 #[cfg(target_os = "android")]
 mod platform {
     use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp};
@@ -571,10 +643,11 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
-        motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
-        DeepLinkDedup, GestureStep, ImeInsetWatch, PasteInputGate, PlatformInsets, IME_CMD_HIDE,
-        IME_CMD_INSETS, IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
+        classify_callback_intent, coalesce_ime_bytes, deliver_input_command, deliver_input_event,
+        gesture_pointer_index, key_event_to_input, motion_action_to_input, nanos_to_ms,
+        resolve_paste, scroll_delta_to_input, CallbackIntent, DeepLinkDedup, GestureStep,
+        ImeInsetWatch, PasteInputGate, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
+        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
     };
     use jni_helpers::ClipboardSeam as _;
 
@@ -1863,44 +1936,6 @@ mod platform {
         read_dispatch_failed
     }
 
-    /// Delivers one input event to the app, updating the long-press tracking
-    /// and appending its platform actions. Returns whether the event asked
-    /// for a clipboard read (so later input can be deferred behind it).
-    fn deliver_input_event(
-        app: &mut SpotifastApp,
-        event: InputEvent,
-        actions: &mut Vec<PlatformAction>,
-        press_since: &mut Option<Instant>,
-        press_handled: &mut bool,
-        now: Instant,
-    ) -> bool {
-        let paste_requested = matches!(&event, InputEvent::PasteRequest);
-        // A new press starts a new long-press window, and a release/cancel
-        // ends it, even when one batch carries the whole gesture.
-        match &event {
-            InputEvent::PointerDown { .. } => {
-                *press_since = Some(now);
-                *press_handled = false;
-            }
-            InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
-                *press_since = None;
-                *press_handled = false;
-            }
-            _ => {}
-        }
-        let produced = app.handle_input(event);
-        let read_requested = paste_requested
-            || produced
-                .iter()
-                .any(|action| matches!(action, PlatformAction::ReadClipboard));
-        actions.extend(produced);
-        if paste_requested {
-            // Resolved via the IME self-pipe (or serialized fallback).
-            actions.push(PlatformAction::ReadClipboard);
-        }
-        read_requested
-    }
-
     /// Display density via JNI (`DisplayMetrics.density`), falling back to
     /// a width-derived scale so layout stays phone-proportioned.
     fn query_density(vm: *mut JavaVm, activity_global: JObject, width_px: u32) -> f32 {
@@ -2341,32 +2376,30 @@ mod platform {
                                 paste_gate.defer(event);
                                 continue;
                             }
-                            let read_requested = deliver_input_event(
+                            let read_failed = deliver_input_command(
                                 &mut app,
                                 event,
                                 &mut actions,
                                 &mut press_since,
                                 &mut press_handled,
                                 now,
+                                &mut paste_gate,
+                                ime_write,
+                                |app, batch| {
+                                    dispatch_actions(
+                                        batch,
+                                        app,
+                                        act,
+                                        vm,
+                                        activity_global,
+                                        ime_write,
+                                        &pending_browser_urls,
+                                        &pending_clipboard_write,
+                                    )
+                                },
                             );
-                            if read_requested && ime_write >= 0 {
-                                paste_gate.note_read_requested();
-                            }
-                            if ime_write < 0 && !actions.is_empty() {
-                                // No self-pipe: clipboard reads/writes run
-                                // synchronously on this thread, so dispatch each
-                                // command's actions before later input commands.
-                                let _ = dispatch_actions(
-                                    &actions,
-                                    &mut app,
-                                    act,
-                                    vm,
-                                    activity_global,
-                                    ime_write,
-                                    &pending_browser_urls,
-                                    &pending_clipboard_write,
-                                );
-                                actions.clear();
+                            if read_failed {
+                                paste_gate.on_read_dispatch_failed();
                             }
                         }
                         Command::PasteResolved => {
@@ -2802,6 +2835,87 @@ mod tests {
             gate.take_deferred(),
             vec![InputEvent::TextInput('b'), InputEvent::BackKey]
         );
+    }
+
+    #[test]
+    fn no_pipe_input_batch_dispatches_copy_before_paste() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "spotifast-android-nopipe-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SpotifastApp::new(dir.clone());
+        app.set_screen(spotifast_ui::app::Screen::Search);
+        for ch in "abc".chars() {
+            let _ = app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::SelectAllRequest);
+        let mut actions = Vec::new();
+        let mut press_since = None;
+        let mut press_handled = false;
+        let mut paste_gate = PasteInputGate::default();
+        let now = Instant::now();
+        let mut clipboard = "old".to_string();
+        // One no-pipe command batch: Copy then Paste. Copy's WriteClipboard
+        // must dispatch before Paste's ReadClipboard runs.
+        for event in [InputEvent::CopyRequest, InputEvent::PasteRequest] {
+            let read_failed = deliver_input_command(
+                &mut app,
+                event,
+                &mut actions,
+                &mut press_since,
+                &mut press_handled,
+                now,
+                &mut paste_gate,
+                -1,
+                |app, batch| {
+                    for action in batch {
+                        match action {
+                            PlatformAction::WriteClipboard { text, .. } => {
+                                clipboard = text.as_str().to_string();
+                            }
+                            PlatformAction::ReadClipboard => {
+                                let _ = app.handle_input(InputEvent::PasteText(
+                                    ClipboardText::new(clipboard.clone()),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                },
+            );
+            assert!(!read_failed);
+            assert!(actions.is_empty(), "no-pipe actions dispatch inline");
+        }
+        assert_eq!(clipboard, "abc");
+        // Copying the whole field afterwards proves the paste saw "abc",
+        // producing "abcabc" rather than pasting the stale "old" clip.
+        app.handle_input(InputEvent::SelectAllRequest);
+        let _ = deliver_input_command(
+            &mut app,
+            InputEvent::CopyRequest,
+            &mut actions,
+            &mut press_since,
+            &mut press_handled,
+            now,
+            &mut paste_gate,
+            -1,
+            |_app, batch| {
+                for action in batch {
+                    if let PlatformAction::WriteClipboard { text, .. } = action {
+                        clipboard = text.as_str().to_string();
+                    }
+                }
+                false
+            },
+        );
+        assert_eq!(clipboard, "abcabc");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
