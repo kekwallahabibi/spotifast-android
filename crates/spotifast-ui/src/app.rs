@@ -1803,6 +1803,7 @@ impl SpotifastApp {
         };
         let undo = self.clipboard_undos.remove(index);
         self.live_status = Some(undo.message.to_string());
+        let mut restored = false;
         if self.field_text(undo.field) == undo.post_text
             && self.edit_epoch(undo.field) == undo.post_epoch
         {
@@ -1813,16 +1814,24 @@ impl SpotifastApp {
                     }
                     // Restores the pre-action caret and selection direction.
                     *self.edit_state_mut(undo.field) = undo.pre_edit;
+                    restored = true;
                 }
             } else if undo.is_cut {
                 // Unfocus reset moved the caret; still recover the removed text,
                 // never resurrect a selection, and persist a Client ID.
                 self.set_field_text(undo.field, undo.text);
                 self.reset_field_edit(undo.field);
+                restored = true;
                 if undo.field == TextField::ClientId {
                     self.persist_settings();
                 }
             }
+        }
+        if !restored && undo.is_cut && undo.field == TextField::ClientId && !self.client_id_focused
+        {
+            // The edit intervened, so no text is restored — but the deferred
+            // save must still complete with the current (edited) value.
+            let _ = self.persist_settings();
         }
         self.dirty = true;
     }
@@ -8243,6 +8252,43 @@ mod tests {
         app.handle_input(InputEvent::ClipboardWriteSucceeded(seq2));
         assert_eq!(app.persist_settings(), SettingsSave::Saved);
         assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "");
+    }
+
+    #[test]
+    fn failed_cut_after_edit_and_unfocus_persists_current_value() {
+        let dir = TestDir::new("cut-failure-edit-persist");
+        let mut app = SpotifastApp::new(dir.path());
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Settings);
+        let _ = app.tick_and_build_frame(0.016);
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        for ch in "abc-123".chars() {
+            app.handle_input(InputEvent::TextInput(ch));
+        }
+        app.handle_input(InputEvent::BackKey);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        let row = find_target(&app, &TapAction::FocusClientId);
+        let _ = tap_rect(&mut app, row);
+        app.handle_input(InputEvent::SelectAllRequest);
+        let actions = app.handle_input(InputEvent::CutRequest);
+        let seq = actions
+            .iter()
+            .find_map(|action| match action {
+                PlatformAction::WriteClipboard { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .expect("cut emits WriteClipboard");
+        // Edit after the Cut, then unfocus: disk still holds the pre-Cut value.
+        app.handle_input(InputEvent::TextInput('x'));
+        app.handle_input(InputEvent::BackKey);
+        assert!(!app.client_id_focused);
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "abc-123");
+        // The failure must not restore the cut text over the edit, and must
+        // persist the current edited value so a restart keeps it.
+        app.handle_input(InputEvent::ClipboardWriteFailed(seq));
+        assert_eq!(app.spotify.client_id(), "x");
+        assert_eq!(SpotifastApp::new(dir.path()).spotify.client_id(), "x");
     }
 
     #[test]
