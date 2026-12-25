@@ -1633,7 +1633,12 @@ impl SpotifastApp {
     fn clear_clipboard_failure_notice(&mut self) {
         if matches!(
             self.live_status.as_deref(),
-            Some("Could not copy to the clipboard" | "Could not cut to the clipboard")
+            Some(
+                "Could not copy to the clipboard"
+                    | "Could not cut to the clipboard"
+                    | "Selection too long to cut"
+                    | "Clipboard busy, try again"
+            )
         ) {
             self.live_status = None;
         }
@@ -2022,32 +2027,44 @@ impl SpotifastApp {
             InputEvent::CursorLeft { extend_selection } => {
                 if let Some(field) = self.editable_field() {
                     let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
                     self.edit_state_mut(field).move_left(extend_selection, len);
-                    self.mark_field_edited(field);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
                     self.dirty = true;
                 }
             }
             InputEvent::CursorRight { extend_selection } => {
                 if let Some(field) = self.editable_field() {
                     let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
                     self.edit_state_mut(field).move_right(extend_selection, len);
-                    self.mark_field_edited(field);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
                     self.dirty = true;
                 }
             }
             InputEvent::CursorHome { extend_selection } => {
                 if let Some(field) = self.editable_field() {
                     let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
                     self.edit_state_mut(field).move_home(extend_selection, len);
-                    self.mark_field_edited(field);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
                     self.dirty = true;
                 }
             }
             InputEvent::CursorEnd { extend_selection } => {
                 if let Some(field) = self.editable_field() {
                     let len = char_count(&self.field_text(field));
+                    let before = *self.edit_state(field);
                     self.edit_state_mut(field).move_end(extend_selection, len);
-                    self.mark_field_edited(field);
+                    if *self.edit_state(field) != before {
+                        self.mark_field_edited(field);
+                    }
                     self.dirty = true;
                 }
             }
@@ -7744,6 +7761,70 @@ mod tests {
             app.live_status.as_deref(),
             Some("Could not copy to the clipboard")
         );
+    }
+
+    #[test]
+    fn noop_caret_keys_after_cut_do_not_invalidate_recovery() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert_eq!(
+            app.handle_input(InputEvent::CutRequest),
+            vec![PlatformAction::WriteClipboard {
+                text: ClipboardText::new("abc"),
+                seq: 1,
+            }]
+        );
+        assert_eq!(app.search_query, "");
+        // Empty field, caret at 0: none of these move the caret or change the
+        // edit state, so Cut recovery must still run.
+        for event in [
+            InputEvent::CursorLeft {
+                extend_selection: false,
+            },
+            InputEvent::CursorRight {
+                extend_selection: false,
+            },
+            InputEvent::CursorHome {
+                extend_selection: false,
+            },
+            InputEvent::CursorEnd {
+                extend_selection: false,
+            },
+        ] {
+            app.handle_input(event);
+        }
+        app.handle_input(InputEvent::ClipboardWriteFailed(1));
+        assert_eq!(app.search_query, "abc");
+        assert_eq!(app.search_edit.selection(), Some((0, 3)));
+    }
+
+    #[test]
+    fn successful_dispatch_clears_clipboard_rejection_notices_only() {
+        let (_dir, mut app) = test_app();
+        app.resize(540, 960, 1.0);
+        app.set_screen(Screen::Search);
+        let _ = app.tick_and_build_frame(0.016);
+        type_search(&mut app, "abc");
+
+        app.live_status = Some("Clipboard busy, try again".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.live_status, None);
+
+        // Unrelated notices are left alone.
+        app.live_status = Some("Playlist created".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CopyRequest).is_empty());
+        assert_eq!(app.live_status.as_deref(), Some("Playlist created"));
+
+        app.live_status = Some("Selection too long to cut".to_string());
+        app.handle_input(InputEvent::SelectAllRequest);
+        assert!(!app.handle_input(InputEvent::CutRequest).is_empty());
+        assert_eq!(app.live_status, None);
     }
 
     #[test]

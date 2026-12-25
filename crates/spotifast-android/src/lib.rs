@@ -2441,7 +2441,12 @@ mod platform {
                 // the word under the press, exactly once.
                 if app.long_press_ready() {
                     let start = *press_since.get_or_insert(now);
-                    if !press_handled
+                    // Skip while a clipboard read is in flight: selecting now
+                    // would let the pending paste replace the fresh selection.
+                    // `press_since` is kept, so a still-held press stays due and
+                    // the gesture runs once the paste resolves.
+                    if !paste_gate.is_pending()
+                        && !press_handled
                         && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
                     {
                         press_handled = true;
