@@ -22,14 +22,15 @@ use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
 use std::time::{Duration, Instant};
 
 use ffi::{
-    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
-    AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
-    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET,
-    AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V, AKEY_EVENT_ACTION_DOWN,
-    AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON, AMETA_SHIFT_RIGHT_ON,
-    AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN, AMOTION_EVENT_ACTION_MASK,
-    AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN, AMOTION_EVENT_ACTION_POINTER_UP,
-    AMOTION_EVENT_ACTION_UP,
+    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_COMMA,
+    AKEYCODE_DEL, AKEYCODE_DPAD_LEFT, AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_EQUALS,
+    AKEYCODE_FORWARD_DEL, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS, AKEYCODE_MOVE_END,
+    AKEYCODE_MOVE_HOME, AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD,
+    AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V,
+    AKEYCODE_X, AKEY_EVENT_ACTION_DOWN, AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
+    AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+    AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
+    AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
 };
 
 /// Last digit keycode (`AKEYCODE_9` = `AKEYCODE_0 + 9`); a named const so
@@ -91,8 +92,10 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 /// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
 /// [`InputEvent::Backspace`], `KEYCODE_ENTER` / `NUMPAD_ENTER` →
 /// [`InputEvent::TextInput('\n')`], Ctrl+V / `KEYCODE_PASTE` →
-/// [`InputEvent::PasteRequest`], printable keycodes →
-/// [`InputEvent::TextInput`]. Key-up events produce nothing.
+/// [`InputEvent::PasteRequest`], Ctrl+C/X/A → copy/cut/select-all requests,
+/// `DPAD_LEFT/RIGHT` + `MOVE_HOME/END` → caret moves (Shift extends the
+/// selection), `FORWARD_DEL` → [`InputEvent::DeleteForward`], printable
+/// keycodes → [`InputEvent::TextInput`]. Key-up events produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
     // Only a real key press is interpreted. `ACTION_MULTIPLE` carries IME
     // `commitText` bursts whose characters the NDK does not expose
@@ -110,6 +113,25 @@ pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<
         // the request is handled, never polled here.
         AKEYCODE_PASTE => Some(InputEvent::PasteRequest),
         AKEYCODE_V if ctrl => Some(InputEvent::PasteRequest),
+        // Explicit copy/cut/select-all only: the write runs on the UI thread
+        // when the UI emits WriteClipboard, never polled here.
+        AKEYCODE_C if ctrl => Some(InputEvent::CopyRequest),
+        AKEYCODE_X if ctrl => Some(InputEvent::CutRequest),
+        AKEYCODE_A if ctrl => Some(InputEvent::SelectAllRequest),
+        // Hardware-keyboard caret keys; Shift extends the selection.
+        AKEYCODE_DPAD_LEFT => Some(InputEvent::CursorLeft {
+            extend_selection: shift,
+        }),
+        AKEYCODE_DPAD_RIGHT => Some(InputEvent::CursorRight {
+            extend_selection: shift,
+        }),
+        AKEYCODE_MOVE_HOME => Some(InputEvent::CursorHome {
+            extend_selection: shift,
+        }),
+        AKEYCODE_MOVE_END => Some(InputEvent::CursorEnd {
+            extend_selection: shift,
+        }),
+        AKEYCODE_FORWARD_DEL => Some(InputEvent::DeleteForward),
         _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
     }
 }
@@ -140,6 +162,19 @@ pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKey
             seam.hide_soft_keyboard();
             true
         }
+        _ => false,
+    }
+}
+
+/// Routes `WriteClipboard` platform actions through `seam` on the main
+/// thread. Returns `true` when the action was a clipboard write (the seam
+/// reports whether the clip was actually set). The text is never logged.
+pub fn dispatch_clipboard_write(
+    action: &PlatformAction,
+    seam: &mut impl jni::ClipboardSeam,
+) -> bool {
+    match action {
+        PlatformAction::WriteClipboard(text) => seam.write_clipboard(text.as_str()),
         _ => false,
     }
 }
@@ -175,6 +210,11 @@ const IME_CMD_INSETS: u8 = b'I';
 /// (explicit paste gesture only) and deliver it as `PasteText`.
 #[cfg(any(target_os = "android", test))]
 const IME_CMD_PASTE: u8 = b'P';
+/// Byte command for the main-thread self-pipe: write the pending clipboard
+/// slot (explicit Copy/Cut only). The text itself travels through the
+/// shared slot, never through the 1-byte pipe, and is never logged.
+#[cfg(any(target_os = "android", test))]
+const IME_CMD_WRITE_CLIPBOARD: u8 = b'W';
 
 /// Collapses a drained batch of IME pipe bytes to the last request
 /// (`None` when the batch held no command).
@@ -482,8 +522,9 @@ mod platform {
         classify_callback_intent, coalesce_ime_bytes, gesture_pointer_index, key_event_to_input,
         motion_action_to_input, nanos_to_ms, resolve_paste, scroll_delta_to_input, CallbackIntent,
         DeepLinkDedup, GestureStep, ImeInsetWatch, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
-        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW,
+        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
     };
+    use jni_helpers::ClipboardSeam as _;
 
     /// Self-pipe looper ident ('SWAK').
     const IDENT_WAKE: c_int = 0x5357_414b;
@@ -571,6 +612,10 @@ mod platform {
         /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
         ime_slot: *mut ImeCallbackSlot,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
+        /// Clipboard text awaiting the main-thread write (explicit Copy/Cut
+        /// only): the event thread stores it, the main thread takes and
+        /// writes it. Contents are never logged.
+        pending_clipboard_write: Arc<Mutex<Option<String>>>,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -610,6 +655,7 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
+        pending_clipboard_write: Arc<Mutex<Option<String>>>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
     }
@@ -740,6 +786,11 @@ mod platform {
             // SAFETY: the input callback runs on the main thread, so env and
             // the global activity reference are valid for JNI calls here.
             unsafe { jni_helpers::read_clipboard_text(self.env, self.activity) }
+        }
+
+        fn write_clipboard(&mut self, text: &str) -> bool {
+            // SAFETY: same main-thread contract as read_clipboard.
+            unsafe { jni_helpers::write_clipboard_text(self.env, self.activity, text) }
         }
     }
 
@@ -879,6 +930,7 @@ mod platform {
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
+            let pending_clipboard_write: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -890,6 +942,7 @@ mod platform {
                 ime_read: ime_fds[0],
                 ime_slot: std::ptr::null_mut(),
                 pending_browser_urls: Arc::clone(&pending_browser_urls),
+                pending_clipboard_write: Arc::clone(&pending_clipboard_write),
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
@@ -945,6 +998,7 @@ mod platform {
                 wake_read: fds[0],
                 ime_write,
                 pending_browser_urls,
+                pending_clipboard_write,
                 rx,
                 shared,
             };
@@ -1254,6 +1308,7 @@ mod platform {
         let mut drain_browser = false;
         let mut query_insets = false;
         let mut read_clipboard = false;
+        let mut write_clipboard = false;
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1274,6 +1329,9 @@ mod platform {
             }
             if chunk.contains(&IME_CMD_PASTE) {
                 read_clipboard = true;
+            }
+            if chunk.contains(&IME_CMD_WRITE_CLIPBOARD) {
+                write_clipboard = true;
             }
         }
         if drain_browser {
@@ -1350,6 +1408,41 @@ mod platform {
                 let state = &*state;
                 if !state.act.is_null() {
                     send_insets_query(state.act, state);
+                }
+            }
+        }
+        // Writes drain before reads: a Copy and a Paste-chip queued in one
+        // drain must paste the just-copied text, not the old clip. (The
+        // reverse order cannot be queued in one drain: a paste completes
+        // through the event thread before any new selection exists.)
+        if write_clipboard {
+            // Explicit Copy/Cut: take the queued text and set it as the
+            // primary clip here, on the main UI thread. Contents are
+            // never logged (R-AND-9).
+            // SAFETY: same contract as the block above.
+            unsafe {
+                let state = &*state;
+                let text = match state.pending_clipboard_write.lock() {
+                    Ok(mut slot) => slot.take(),
+                    Err(_) => {
+                        log_error("clipboard write failed: stage=queue_lock_poisoned");
+                        None
+                    }
+                };
+                if let Some(text) = text {
+                    let act = state.act;
+                    let env = if act.is_null() {
+                        std::ptr::null_mut()
+                    } else {
+                        (*act).env
+                    };
+                    let mut clipboard = MainThreadClipboard {
+                        env,
+                        activity: state.activity_global,
+                    };
+                    if !clipboard.write_clipboard(&text) {
+                        log_error("clipboard write failed: stage=set_primary_clip");
+                    }
                 }
             }
         }
@@ -1519,6 +1612,7 @@ mod platform {
         activity_global: JObject,
         ime_write: c_int,
         pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
+        pending_clipboard_write: &Arc<Mutex<Option<String>>>,
     ) {
         let mut ime = PipeImeSeam { act, ime_write };
         let mut browser = PipeBrowserSeam {
@@ -1548,6 +1642,66 @@ mod platform {
                 PlatformAction::OpenBrowser(_)
                 | PlatformAction::ShowSoftKeyboard
                 | PlatformAction::HideSoftKeyboard => {}
+                PlatformAction::WriteClipboard(text) => {
+                    // Explicit Copy/Cut only: hand the text to the main
+                    // thread through the shared slot + pipe byte (the pipe
+                    // itself carries no text). Contents are never logged.
+                    let mut dispatched = false;
+                    if ime_write >= 0 {
+                        match pending_clipboard_write.lock() {
+                            Ok(mut slot) => {
+                                *slot = Some(text.as_str().to_string());
+                                drop(slot);
+                                let byte = [IME_CMD_WRITE_CLIPBOARD];
+                                // SAFETY: ime_write is our O_NONBLOCK pipe
+                                // write end, kept open until cb_on_destroy
+                                // joins this thread.
+                                let written =
+                                    unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
+                                dispatched = written == 1;
+                                if !dispatched {
+                                    // The byte never reached the main
+                                    // thread: drop the queued text instead
+                                    // of stranding copied content in memory.
+                                    if let Ok(mut slot) = pending_clipboard_write.lock() {
+                                        *slot = None;
+                                    }
+                                    log_error("clipboard write request failed: stage=pipe_write");
+                                }
+                            }
+                            Err(_) => {
+                                log_error("clipboard write failed: stage=queue_lock_poisoned")
+                            }
+                        }
+                    }
+                    if !dispatched && ime_write < 0 {
+                        // No self-pipe: write from this thread through an
+                        // attached JNI env (the PipeBrowserSeam fallback
+                        // shape). Still an explicit user action above.
+                        // SAFETY: vm/activity_global come from onCreate;
+                        // attach is balanced.
+                        unsafe {
+                            match jni_helpers::attach_current_thread(vm) {
+                                None => {
+                                    log_error("clipboard write failed: stage=attach_current_thread")
+                                }
+                                Some(env) => {
+                                    let ok = {
+                                        let mut clipboard = MainThreadClipboard {
+                                            env,
+                                            activity: activity_global,
+                                        };
+                                        crate::dispatch_clipboard_write(action, &mut clipboard)
+                                    };
+                                    jni_helpers::detach_current_thread(vm);
+                                    if !ok {
+                                        log_error("clipboard write failed: stage=set_primary_clip");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 PlatformAction::ReadClipboard => {
                     if ime_write >= 0 {
                         let byte = [IME_CMD_PASTE];
@@ -1830,6 +1984,7 @@ mod platform {
             wake_read,
             ime_write,
             pending_browser_urls,
+            pending_clipboard_write,
             rx,
             shared,
         } = args;
@@ -1876,7 +2031,7 @@ mod platform {
             // Long-press paste: timing of the current press (the app owns the
             // pointer state, this loop owns the clock).
             let mut press_since: Option<Instant> = None;
-            let mut press_pasted = false;
+            let mut press_handled = false;
 
             while !destroyed {
                 let now = Instant::now();
@@ -2004,11 +2159,11 @@ mod platform {
                             match &event {
                                 InputEvent::PointerDown { .. } => {
                                     press_since = Some(now);
-                                    press_pasted = false;
+                                    press_handled = false;
                                 }
                                 InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
                                     press_since = None;
-                                    press_pasted = false;
+                                    press_handled = false;
                                 }
                                 _ => {}
                             }
@@ -2029,19 +2184,20 @@ mod platform {
                     }
                 }
 
-                // Long-press paste (R-AND-9): a still press on a text field
-                // held past the threshold asks for the clipboard once.
+                // Long-press gesture (R-AND-9): a still press on a text field
+                // held past the threshold pastes (empty/at-end) or selects
+                // the word under the press, exactly once.
                 if app.long_press_ready() {
                     let start = *press_since.get_or_insert(now);
-                    if !press_pasted
+                    if !press_handled
                         && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
                     {
-                        press_pasted = true;
-                        actions.extend(app.long_press_paste());
+                        press_handled = true;
+                        actions.extend(app.long_press_gesture());
                     }
                 } else {
                     press_since = None;
-                    press_pasted = false;
+                    press_handled = false;
                 }
 
                 if !actions.is_empty() {
@@ -2053,6 +2209,7 @@ mod platform {
                         activity_global,
                         ime_write,
                         &pending_browser_urls,
+                        &pending_clipboard_write,
                     );
                     // An IME show/hide animates its inset: query once now
                     // (the pipe callback does that) and once after the
@@ -2155,9 +2312,11 @@ mod platform {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_PASTE, AKEYCODE_SPACE,
-        AKEYCODE_V, AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP,
-        AMETA_CTRL_ON, AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
+        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_DEL, AKEYCODE_DPAD_LEFT,
+        AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_FORWARD_DEL, AKEYCODE_MOVE_END,
+        AKEYCODE_MOVE_HOME, AKEYCODE_PASTE, AKEYCODE_SPACE, AKEYCODE_V, AKEYCODE_X,
+        AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP, AMETA_CTRL_ON,
+        AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
         AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
     };
     use spotifast_ui::app::AuthorizeUrl;
@@ -2265,6 +2424,91 @@ mod tests {
     }
 
     #[test]
+    fn caret_and_selection_keys_map_with_ctrl_and_shift() {
+        // Ctrl+C/X/A are clipboard/selection requests, not letters.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, AMETA_CTRL_ON),
+            Some(InputEvent::CopyRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_X, AMETA_CTRL_ON),
+            Some(InputEvent::CutRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, AMETA_CTRL_ON),
+            Some(InputEvent::SelectAllRequest)
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, 0),
+            Some(InputEvent::TextInput('c'))
+        );
+        // Arrows/Home/End move the caret; Shift extends the selection.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_LEFT, 0),
+            Some(InputEvent::CursorLeft {
+                extend_selection: false
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_RIGHT, AMETA_SHIFT_ON),
+            Some(InputEvent::CursorRight {
+                extend_selection: true
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_HOME, 0),
+            Some(InputEvent::CursorHome {
+                extend_selection: false
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_END, AMETA_SHIFT_ON),
+            Some(InputEvent::CursorEnd {
+                extend_selection: true
+            })
+        );
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_FORWARD_DEL, 0),
+            Some(InputEvent::DeleteForward)
+        );
+        // Key-up caret keys produce nothing.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_DPAD_LEFT, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_write_routes_through_the_seam_once() {
+        struct RecordingClipboard {
+            written: Vec<String>,
+        }
+        impl jni::ClipboardSeam for RecordingClipboard {
+            fn read_clipboard(&mut self) -> Option<String> {
+                None
+            }
+            fn write_clipboard(&mut self, text: &str) -> bool {
+                self.written.push(text.to_string());
+                true
+            }
+        }
+        let mut clipboard = RecordingClipboard {
+            written: Vec::new(),
+        };
+        let action = PlatformAction::WriteClipboard(ClipboardText::new("hello"));
+        assert!(dispatch_clipboard_write(&action, &mut clipboard));
+        assert_eq!(clipboard.written, vec!["hello".to_string()]);
+        // Non-write actions never touch the clipboard.
+        assert!(!dispatch_clipboard_write(
+            &PlatformAction::ReadClipboard,
+            &mut clipboard
+        ));
+        assert_eq!(clipboard.written.len(), 1);
+        // Debug redacts the copied text (R-SEC-3).
+        assert!(!format!("{action:?}").contains("hello"));
+    }
+
+    #[test]
     fn callback_intents_classify_accept_reject_and_ignore() {
         assert_eq!(
             classify_callback_intent("spotifast://callback?code=c&state=s"),
@@ -2346,6 +2590,12 @@ mod tests {
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_INSETS]), None);
         // A paste request never changes the show/hide coalescing.
         assert_eq!(coalesce_ime_bytes(&[IME_CMD_PASTE]), None);
+        // A clipboard-write request likewise rides the pipe byte-only.
+        assert_eq!(coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD]), None);
+        assert_eq!(
+            coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD, IME_CMD_SHOW]),
+            Some(true)
+        );
         assert_eq!(
             coalesce_ime_bytes(&[IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_PASTE]),
             Some(true)

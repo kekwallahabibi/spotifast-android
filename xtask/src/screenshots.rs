@@ -250,6 +250,7 @@ pub fn run() -> Result<(), String> {
                 spotifast_ui::app::PlatformAction::ShowSoftKeyboard => "ShowSoftKeyboard",
                 spotifast_ui::app::PlatformAction::HideSoftKeyboard => "HideSoftKeyboard",
                 spotifast_ui::app::PlatformAction::ReadClipboard => "ReadClipboard",
+                spotifast_ui::app::PlatformAction::WriteClipboard(_) => "WriteClipboard",
                 spotifast_ui::app::PlatformAction::RequestExit => "RequestExit",
             })
             .collect();
@@ -317,10 +318,90 @@ pub fn run() -> Result<(), String> {
         ime_png.len()
     );
 
+    // Search with text (no IME inset): the clear (x) button must be drawn,
+    // centred on the field's optical centre.
+    app.set_ime_inset(0.0);
+    app.handle_input(spotifast_ui::app::InputEvent::TextInput('b'));
+    app.handle_input(spotifast_ui::app::InputEvent::TextInput('c'));
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+    for (id, tex) in app.take_pending_texture_uploads() {
+        renderer.upload_texture(id, &tex);
+    }
+    let (clear_list, _) = app.tick_and_build_frame(0.0);
+    assert_text_within_content(clear_list, WIDTH, HEIGHT, DPI_SCALE, Insets::default())
+        .map_err(|e| format!("12-search-clear.png: {e}"))?;
+    if !clear_list.cmds.iter().any(|cmd| cmd.color0 == 0x33FF_FFFF) {
+        return Err("12-search-clear.png: clear button circle was not drawn".to_string());
+    }
+    let clear_img = renderer.render(clear_list);
+    let clear_png = encode_png(&clear_img);
+    let clear_path = out_dir.join("12-search-clear.png");
+    fs::write(&clear_path, &clear_png)
+        .map_err(|e| format!("write {}: {e}", clear_path.display()))?;
+    println!(
+        "  {:<25} {:<38} {}x{} @{:.3}x | {:>4} cmds | {} B",
+        "12-search-clear.png",
+        "Search with text + clear button",
+        WIDTH,
+        HEIGHT,
+        DPI_SCALE,
+        clear_list.cmds.len(),
+        clear_png.len()
+    );
+
+    // Same field after a long-press on its word: the selection wash and the
+    // Copy/Cut/Paste/All chips must both be drawn. Logical layout at the
+    // default insets: field text starts at x=62dp, field centre y=70dp.
+    let press_x = 70.0 * DPI_SCALE;
+    let press_y = 70.0 * DPI_SCALE;
+    app.handle_input(spotifast_ui::app::InputEvent::PointerDown {
+        x: press_x,
+        y: press_y,
+        time_ms: 0,
+    });
+    let gesture = app.long_press_gesture();
+    app.handle_input(spotifast_ui::app::InputEvent::PointerUp {
+        x: press_x,
+        y: press_y,
+        time_ms: 600,
+    });
+    if gesture
+        .iter()
+        .any(|action| matches!(action, spotifast_ui::app::PlatformAction::ReadClipboard))
+    {
+        return Err(
+            "13-search-selection.png: long-press on text pasted instead of selecting".to_string(),
+        );
+    }
+    let _ = app.tick_and_build_frame(1.0 / 60.0);
+    for (id, tex) in app.take_pending_texture_uploads() {
+        renderer.upload_texture(id, &tex);
+    }
+    let (sel_list, _) = app.tick_and_build_frame(0.0);
+    assert_text_within_content(sel_list, WIDTH, HEIGHT, DPI_SCALE, Insets::default())
+        .map_err(|e| format!("13-search-selection.png: {e}"))?;
+    if !sel_list.cmds.iter().any(|cmd| cmd.color0 == 0x801D_B954) {
+        return Err("13-search-selection.png: selection highlight was not drawn".to_string());
+    }
+    let sel_img = renderer.render(sel_list);
+    let sel_png = encode_png(&sel_img);
+    let sel_path = out_dir.join("13-search-selection.png");
+    fs::write(&sel_path, &sel_png).map_err(|e| format!("write {}: {e}", sel_path.display()))?;
+    println!(
+        "  {:<25} {:<38} {}x{} @{:.3}x | {:>4} cmds | {} B",
+        "13-search-selection.png",
+        "Search word selected + action chips",
+        WIDTH,
+        HEIGHT,
+        DPI_SCALE,
+        sel_list.cmds.len(),
+        sel_png.len()
+    );
+
     let _ = fs::remove_dir_all(&cache_dir);
     println!(
         "Wrote {} PNG screenshots to {}",
-        cases.len() + 2,
+        cases.len() + 4,
         out_dir.display()
     );
     Ok(())

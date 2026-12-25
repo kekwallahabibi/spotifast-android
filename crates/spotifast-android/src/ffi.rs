@@ -324,8 +324,23 @@ pub const AKEYCODE_0: c_int = 7;
 pub const AKEYCODE_A: c_int = 29;
 /// `AKEYCODE_V` (verified against `android.jar`).
 pub const AKEYCODE_V: c_int = 50;
+/// `AKEYCODE_C` (verified against `android.jar`).
+pub const AKEYCODE_C: c_int = 31;
+/// `AKEYCODE_X` (verified against `android.jar`).
+pub const AKEYCODE_X: c_int = 52;
 /// `AKEYCODE_PASTE` (verified against `android.jar`).
 pub const AKEYCODE_PASTE: c_int = 279;
+/// `AKEYCODE_DPAD_LEFT` (verified against `android.jar`); hardware-keyboard
+/// cursor-left arrives as this keycode.
+pub const AKEYCODE_DPAD_LEFT: c_int = 21;
+/// `AKEYCODE_DPAD_RIGHT` (verified against `android.jar`).
+pub const AKEYCODE_DPAD_RIGHT: c_int = 22;
+/// `AKEYCODE_MOVE_HOME` (verified against `android.jar`).
+pub const AKEYCODE_MOVE_HOME: c_int = 122;
+/// `AKEYCODE_MOVE_END` (verified against `android.jar`).
+pub const AKEYCODE_MOVE_END: c_int = 123;
+/// `AKEYCODE_FORWARD_DEL` (verified against `android.jar`).
+pub const AKEYCODE_FORWARD_DEL: c_int = 112;
 /// `AKEYCODE_GRAVE` (backtick).
 pub const AKEYCODE_GRAVE: c_int = 68;
 /// `AKEYCODE_MINUS`.
@@ -1595,7 +1610,14 @@ mod tests {
         assert_eq!(AMOTION_EVENT_ACTION_SCROLL, 8);
         assert_eq!(AMOTION_EVENT_AXIS_VSCROLL, 9);
         assert_eq!(AKEYCODE_V, 50);
+        assert_eq!(AKEYCODE_C, 31);
+        assert_eq!(AKEYCODE_X, 52);
         assert_eq!(AKEYCODE_PASTE, 279);
+        assert_eq!(AKEYCODE_DPAD_LEFT, 21);
+        assert_eq!(AKEYCODE_DPAD_RIGHT, 22);
+        assert_eq!(AKEYCODE_MOVE_HOME, 122);
+        assert_eq!(AKEYCODE_MOVE_END, 123);
+        assert_eq!(AKEYCODE_FORWARD_DEL, 112);
         assert_eq!(AMETA_CTRL_ON, 0x1000);
         assert_eq!(AMETA_CTRL_LEFT_ON, 0x2000);
         assert_eq!(AMETA_CTRL_RIGHT_ON, 0x4000);
