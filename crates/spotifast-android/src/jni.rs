@@ -32,6 +32,8 @@ pub const INTENT_INIT_SIG: &str = "(Ljava/lang/String;Landroid/net/Uri;)V";
 pub const URI_PARSE_SIG: &str = "(Ljava/lang/String;)Landroid/net/Uri;";
 /// JNI class name of the thin stateless Java bridge (`java/` under this crate).
 pub const NATIVE_BRIDGE_CLASS: &str = "com/spotifast/android/NativeBridge";
+/// Dotted Java binary name of [`NATIVE_BRIDGE_CLASS`] for `ClassLoader.loadClass`.
+pub const NATIVE_BRIDGE_CLASS_DOT: &str = "com.spotifast.android.NativeBridge";
 /// `NativeBridge.<init>(Activity)` signature.
 pub const NATIVE_BRIDGE_CTOR_SIG: &str = "(Landroid/app/Activity;)V";
 /// `NativeBridge.showField(int,int,int,int,int,String,int,int,float,int)`
@@ -448,6 +450,71 @@ pub unsafe fn find_class(env: *mut JEnv, name: &str) -> JClass {
             return std::ptr::null_mut();
         }
         class
+    }
+}
+
+/// Loads an application class through `activity.getClassLoader().loadClass(name)`.
+///
+/// `FindClass` during `NativeActivity.loadNativeCode` uses the framework
+/// classloader, which cannot see classes packaged in the app's `classes.dex`.
+///
+/// # Safety
+/// `env` must be valid for the calling thread and `activity` a live ref.
+#[cfg(target_os = "android")]
+pub unsafe fn load_activity_class(env: *mut JEnv, activity: JObject, dotted_name: &str) -> JClass {
+    if env.is_null() || activity.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: env/activity non-null checked above; validity is the caller's contract.
+    unsafe {
+        let activity_class = get_object_class(env, activity);
+        if activity_class.is_null() {
+            clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+        let get_loader = get_method_id(
+            env,
+            activity_class,
+            "getClassLoader",
+            "()Ljava/lang/ClassLoader;",
+        );
+        delete_local_ref(env, activity_class);
+        if get_loader.is_null() {
+            clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+        let loader = call_object_method_a(env, activity, get_loader, &[]);
+        if loader.is_null() {
+            clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+        let loader_class = get_object_class(env, loader);
+        if loader_class.is_null() {
+            delete_local_ref(env, loader);
+            clear_pending_exception(env);
+            return std::ptr::null_mut();
+        }
+        let load_class = get_method_id(
+            env,
+            loader_class,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+        );
+        delete_local_ref(env, loader_class);
+        let name_str = new_string_utf(env, dotted_name);
+        let result = if load_class.is_null() || name_str.is_null() {
+            std::ptr::null_mut()
+        } else {
+            call_object_method_a(env, loader, load_class, &[JValue { l: name_str }])
+        };
+        delete_local_ref(env, name_str);
+        delete_local_ref(env, loader);
+        if result.is_null() || exception_pending(env) {
+            clear_pending_exception(env);
+            delete_local_ref(env, result);
+            return std::ptr::null_mut();
+        }
+        result
     }
 }
 
@@ -1494,6 +1561,10 @@ mod tests {
     fn native_bridge_jni_signatures_and_constants_match_android_sdk() {
         // Guards the pinned NativeBridge signatures against drift.
         assert_eq!(NATIVE_BRIDGE_CLASS, "com/spotifast/android/NativeBridge");
+        assert_eq!(
+            NATIVE_BRIDGE_CLASS_DOT,
+            "com.spotifast.android.NativeBridge"
+        );
         assert_eq!(NATIVE_BRIDGE_CTOR_SIG, "(Landroid/app/Activity;)V");
         assert_eq!(
             NATIVE_BRIDGE_SHOW_FIELD_SIG,

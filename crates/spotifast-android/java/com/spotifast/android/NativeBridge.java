@@ -1,19 +1,27 @@
 package com.spotifast.android;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
+import android.content.DialogInterface;
+import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.text.Editable;
+import android.text.InputFilter;
+import android.text.Spanned;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
@@ -41,14 +49,15 @@ import java.util.Map;
 //   InputMethodManager.SHOW_IMPLICIT = 1 (showSoftInput below passes 0)
 public final class NativeBridge {
     private static final int NO_FIELD = 0;
+    private static final int MAX_TEXT_BYTES = 4096;
 
     private final Activity activity;
     private final Map<Integer, FieldView> fields = new HashMap<Integer, FieldView>();
-    private ViewGroup decorView;
     private int activeFieldId = NO_FIELD;
 
     private static final class FieldView {
         final EditText editText;
+        Dialog dialog;
         boolean suppressEcho;
         boolean suppressFocusLost;
         int revision;
@@ -60,6 +69,76 @@ public final class NativeBridge {
         int nextRevision() {
             revision = revision == Integer.MAX_VALUE ? 1 : revision + 1;
             return revision;
+        }
+    }
+
+    // Matches Rust's MAX_NATIVE_TEXT_BYTES UTF-8 cap so EditText never displays
+    // trailing bytes that the native decoder would silently truncate.
+    private static final class Utf8ByteLengthFilter implements InputFilter {
+        private final int maxBytes;
+
+        Utf8ByteLengthFilter(int maxBytes) {
+            this.maxBytes = maxBytes;
+        }
+
+        private static int utf8Bytes(CharSequence seq, int start, int end) {
+            int bytes = 0;
+            for (int i = start; i < end; i++) {
+                char c = seq.charAt(i);
+                if (c < 0x80) {
+                    bytes += 1;
+                } else if (c < 0x800) {
+                    bytes += 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < end
+                        && Character.isLowSurrogate(seq.charAt(i + 1))) {
+                    bytes += 4;
+                    i++;
+                } else {
+                    bytes += 3;
+                }
+            }
+            return bytes;
+        }
+
+        @Override
+        public CharSequence filter(CharSequence source, int start, int end,
+                Spanned dest, int dstart, int dend) {
+            int existing = utf8Bytes(dest, 0, dstart) + utf8Bytes(dest, dend, dest.length());
+            int keepBytes = maxBytes - existing;
+            if (keepBytes <= 0) {
+                return "";
+            }
+            int incoming = utf8Bytes(source, start, end);
+            if (incoming <= keepBytes) {
+                return null;
+            }
+            int used = 0;
+            int i = start;
+            while (i < end) {
+                char c = source.charAt(i);
+                int step;
+                int charBytes;
+                if (c < 0x80) {
+                    step = 1;
+                    charBytes = 1;
+                } else if (c < 0x800) {
+                    step = 1;
+                    charBytes = 2;
+                } else if (Character.isHighSurrogate(c) && i + 1 < end
+                        && Character.isLowSurrogate(source.charAt(i + 1))) {
+                    step = 2;
+                    charBytes = 4;
+                } else {
+                    step = 1;
+                    charBytes = 3;
+                }
+                if (used + charBytes > keepBytes) {
+                    break;
+                }
+                used += charBytes;
+                i += step;
+            }
+            return i == start ? "" : source.subSequence(start, i);
         }
     }
 
@@ -122,6 +201,13 @@ public final class NativeBridge {
                     return;
                 }
                 setTextEchoSuppressed(field, text, false, expectedRevision == 0);
+                // Explicit resets (ClearSearch) emit one revision-ordered
+                // callback so an older in-flight edit cannot leave Rust with
+                // stale text after the reset cleared EditText.
+                if (expectedRevision == 0) {
+                    NativeBridge.this.onTextChanged(
+                            fieldId, field.editText.getText().toString(), field.revision);
+                }
             }
         });
     }
@@ -141,12 +227,13 @@ public final class NativeBridge {
     private void doShowField(int fieldId, int xPx, int yPx, int wPx, int hPx,
             String text, int inputType, int imeOptions, float textSizePx,
             int textColorArgb) {
-        if (decorView == null) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
         FieldView field = fields.get(fieldId);
         if (field == null) {
             EditText editText = new EditText(activity);
+            editText.setFilters(new InputFilter[] { new Utf8ByteLengthFilter(MAX_TEXT_BYTES) });
             field = new FieldView(editText);
             attachFieldListeners(fieldId, field);
             fields.put(fieldId, field);
@@ -170,30 +257,59 @@ public final class NativeBridge {
         // caret at the end of the seeded text, not prepend typing at 0.
         setTextEchoSuppressed(field, text, true, true);
 
-        FrameLayout.LayoutParams params =
-                new FrameLayout.LayoutParams(wPx, hPx);
-        params.gravity = Gravity.TOP | Gravity.LEFT;
-        params.setMargins(xPx, yPx, 0, 0);
-        if (editText.getParent() == decorView) {
-            editText.setLayoutParams(params);
-        } else {
-            decorView.addView(editText, params);
+        // NativeActivity calls Window.takeSurface(), so views added directly
+        // to DecorView are not drawn. Host the EditText in a transparent,
+        // non-touch-modal Dialog window positioned over the field rect;
+        // outside touches pass straight through to the GLES activity.
+        Dialog dialog = field.dialog;
+        if (dialog == null) {
+            dialog = new Dialog(activity);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+            final FieldView dialogField = field;
+            dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+                @Override
+                public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
+                    if (keyCode == KeyEvent.KEYCODE_BACK
+                            && event.getAction() == KeyEvent.ACTION_UP
+                            && activeFieldId == fieldId) {
+                        onTextFocusLost(fieldId, dialogField.editText.getText().toString());
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            ViewGroup parent = editText.getParent() instanceof ViewGroup
+                    ? (ViewGroup) editText.getParent() : null;
+            if (parent != null) {
+                parent.removeView(editText);
+            }
+            FrameLayout container = new FrameLayout(activity);
+            container.addView(editText, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            dialog.setContentView(container);
+            field.dialog = dialog;
         }
-        editText.bringToFront();
+        applyDialogWindowRect(dialog.getWindow(), xPx, yPx, wPx, hPx);
 
         // Mark active before requesting focus: if focus moves from another
         // bridge field, its listener sees a stale field id and stays quiet.
         activeFieldId = fieldId;
+        if (!dialog.isShowing()) {
+            dialog.show();
+        }
         editText.requestFocus();
         showIme(editText);
         // requestFocus can fail before first layout/attach; retry once on
         // the next UI pass, only while this exact field is still active.
         final FieldView shown = field;
-        decorView.post(new Runnable() {
+        editText.post(new Runnable() {
             @Override
             public void run() {
                 if (fields.get(fieldId) == shown && activeFieldId == fieldId
-                        && shown.editText.getParent() == decorView) {
+                        && shown.dialog != null && shown.dialog.isShowing()) {
                     shown.editText.requestFocus();
                     showIme(shown.editText);
                 }
@@ -201,24 +317,33 @@ public final class NativeBridge {
         });
     }
 
-    private void doUpdateFieldRect(int fieldId, int xPx, int yPx, int wPx, int hPx) {
-        FieldView field = fields.get(fieldId);
-        if (field == null) {
+    private static void applyDialogWindowRect(Window window, int xPx, int yPx,
+            int wPx, int hPx) {
+        if (window == null) {
             return;
         }
-        EditText editText = field.editText;
-        ViewGroup.LayoutParams current = editText.getLayoutParams();
-        FrameLayout.LayoutParams params;
-        if (current instanceof FrameLayout.LayoutParams) {
-            params = (FrameLayout.LayoutParams) current;
-        } else {
-            params = new FrameLayout.LayoutParams(wPx, hPx);
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        window.setGravity(Gravity.TOP | Gravity.LEFT);
+        WindowManager.LayoutParams lp = window.getAttributes();
+        lp.x = xPx;
+        lp.y = yPx;
+        lp.width = Math.max(wPx, 1);
+        lp.height = Math.max(hPx, 1);
+        window.setAttributes(lp);
+    }
+
+    private void doUpdateFieldRect(int fieldId, int xPx, int yPx, int wPx, int hPx) {
+        FieldView field = fields.get(fieldId);
+        if (field == null || field.dialog == null) {
+            return;
         }
-        params.width = wPx;
-        params.height = hPx;
-        params.gravity = Gravity.TOP | Gravity.LEFT;
-        params.setMargins(xPx, yPx, 0, 0);
-        editText.setLayoutParams(params);
+        applyDialogWindowRect(field.dialog.getWindow(), xPx, yPx, wPx, hPx);
     }
 
     private void doHideField(int fieldId) {
@@ -236,6 +361,12 @@ public final class NativeBridge {
         }
         if (field.editText.hasFocus()) {
             field.editText.clearFocus();
+        }
+        if (field.dialog != null) {
+            if (field.dialog.isShowing() && !activity.isFinishing() && !activity.isDestroyed()) {
+                field.dialog.dismiss();
+            }
+            field.dialog = null;
         }
         ViewGroup parent = field.editText.getParent() instanceof ViewGroup
                 ? (ViewGroup) field.editText.getParent() : null;
@@ -369,10 +500,9 @@ public final class NativeBridge {
             return;
         }
         View decor = activity.getWindow().getDecorView();
-        if (!(decor instanceof ViewGroup)) {
+        if (decor == null) {
             return;
         }
-        decorView = (ViewGroup) decor;
         decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {

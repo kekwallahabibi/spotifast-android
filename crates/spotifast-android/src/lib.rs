@@ -669,25 +669,28 @@ fn show_native_field(
 }
 
 /// Hides the shown native field (both fields when none is tracked, so a
-/// missed show can never strand an `EditText`) and clears shared state.
+/// missed show can never strand an `EditText`) and clears shared state only
+/// when the bridge accepted the hide. Returns whether every hide succeeded.
 #[cfg(any(target_os = "android", test))]
 fn hide_native_fields(
     seam: &mut impl jni::NativeTextSeam,
     state: &mut NativeFieldHostState,
     shared: &SharedShownNativeField,
-) {
-    match state.shown {
-        Some(field) => {
-            let _ = seam.hide_field(field);
-        }
+) -> bool {
+    let accepted = match state.shown {
+        Some(field) => seam.hide_field(field),
         None => {
-            let _ = seam.hide_field(TextFieldId::ClientId);
-            let _ = seam.hide_field(TextFieldId::Search);
+            let client = seam.hide_field(TextFieldId::ClientId);
+            let search = seam.hide_field(TextFieldId::Search);
+            client && search
         }
+    };
+    if accepted {
+        state.last = None;
+        state.shown = None;
+        shared.clear();
     }
-    state.last = None;
-    state.shown = None;
-    shared.clear();
+    accepted
 }
 
 /// Routes native-text platform actions through `seam`. Returns `true` when
@@ -718,7 +721,7 @@ fn dispatch_native_text_action(
             true
         }
         PlatformAction::HideNativeTextField => {
-            hide_native_fields(seam, state, shared);
+            let _ = hide_native_fields(seam, state, shared);
             true
         }
         PlatformAction::SetNativeTextFieldText {
@@ -745,10 +748,12 @@ fn apply_native_sync_plan(
     match plan {
         NativeSyncPlan::None => {}
         NativeSyncPlan::Hide { field } => {
-            seam.hide_field(field);
-            state.last = None;
-            state.shown = None;
-            shared.clear();
+            // Keep state/shared populated on failure so the next sync retries.
+            if seam.hide_field(field) {
+                state.last = None;
+                state.shown = None;
+                shared.clear();
+            }
         }
         NativeSyncPlan::Show { geometry } => {
             show_native_field(seam, state, shared, geometry);
@@ -1246,7 +1251,11 @@ mod platform {
                 log_error("native bridge unavailable: stage=null_env_or_activity");
                 return std::ptr::null_mut();
             }
-            let class = jni_helpers::find_class(env, jni_helpers::NATIVE_BRIDGE_CLASS);
+            let class = jni_helpers::load_activity_class(
+                env,
+                activity,
+                jni_helpers::NATIVE_BRIDGE_CLASS_DOT,
+            );
             if class.is_null() {
                 log_error("native bridge unavailable: stage=find_native_bridge_class");
                 return std::ptr::null_mut();
@@ -2514,10 +2523,9 @@ mod platform {
                 vm,
                 bridge: bridge_global,
             };
-            // A live bridge means the real `EditText` draws the focused
-            // field's text on device; GLES must suppress its own copy.
-            // A null bridge (graceful degradation) leaves GLES drawing it.
-            app.set_native_text_overlay(!bridge_global.is_null());
+            // GLES suppression tracks actual overlay visibility (set after
+            // dispatch/sync below), never merely whether the bridge exists.
+            app.set_native_text_overlay(false);
 
             while !destroyed {
                 if let Err(e) = sink.reopen_if_disconnected() {
@@ -2542,7 +2550,7 @@ mod platform {
                             if let Some(density) =
                                 resize_app_to_surface(&renderer, &mut app, vm, activity_global)
                             {
-                                density_cache = Some(density);
+                                density_cache = Some(density.clamp(0.5, 4.0));
                             }
                         }
                         Command::RedrawNeeded => {
@@ -2557,20 +2565,24 @@ mod platform {
                             ime_visible,
                             density,
                         } => {
-                            // Bad density: ignore the event entirely.
-                            if let Some(insets) = crate::native_insets_to_platform(
-                                left,
-                                top,
-                                right,
-                                bottom,
-                                ime_bottom,
-                                ime_visible,
-                                density,
-                            ) {
-                                density_cache = Some(density);
-                                app.set_insets(insets.stable);
-                                app.set_ime_inset(insets.ime_bottom);
-                                force_frame = true;
+                            // Bad density: ignore the event entirely. Otherwise
+                            // clamp to match SpotifastApp::resize (0.5..=4.0).
+                            if density.is_finite() && density > 0.0 {
+                                let clamped = density.clamp(0.5, 4.0);
+                                if let Some(insets) = crate::native_insets_to_platform(
+                                    left,
+                                    top,
+                                    right,
+                                    bottom,
+                                    ime_bottom,
+                                    ime_visible,
+                                    clamped,
+                                ) {
+                                    density_cache = Some(clamped);
+                                    app.set_insets(insets.stable);
+                                    app.set_ime_inset(insets.ime_bottom);
+                                    force_frame = true;
+                                }
                             }
                         }
                         Command::ConfigChanged => {
@@ -2591,7 +2603,7 @@ mod platform {
                             if let Some(density) =
                                 resize_app_to_surface(&renderer, &mut app, vm, activity_global)
                             {
-                                density_cache = Some(density);
+                                density_cache = Some(density.clamp(0.5, 4.0));
                             }
                         }
                         Command::WindowDestroyed => {
@@ -2735,9 +2747,12 @@ mod platform {
                         None if app.native_text_field_geometry().is_some() => {
                             let queried = query_density(vm, activity_global, 0);
                             if queried > 0.0 && queried.is_finite() {
-                                density_cache = Some(queried);
+                                let clamped = queried.clamp(0.5, 4.0);
+                                density_cache = Some(clamped);
+                                clamped
+                            } else {
+                                1.0
                             }
-                            queried
                         }
                         None => 1.0,
                     };
@@ -2748,6 +2763,9 @@ mod platform {
                         &shared_shown,
                         density,
                     );
+                    app.set_native_text_overlay(shared_shown.shown_field_id() != 0);
+                } else {
+                    app.set_native_text_overlay(false);
                 }
                 if context_lost {
                     context_lost = false;
@@ -3183,6 +3201,63 @@ mod tests {
         assert_eq!(shared.shown_field_id(), 0);
         assert_eq!(shared.rect_px(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_hide_stays_pending_until_accepted() {
+        struct RejectHide(usize);
+        impl jni::NativeTextSeam for RejectHide {
+            fn show_field(&mut self, _: TextFieldId, _: &jni::NativeFieldShow<'_>) -> bool {
+                true
+            }
+            fn update_field_rect(
+                &mut self,
+                _: TextFieldId,
+                _: i32,
+                _: i32,
+                _: i32,
+                _: i32,
+            ) -> bool {
+                true
+            }
+            fn set_field_text(&mut self, _: TextFieldId, _: &str, _: i32) -> bool {
+                true
+            }
+            fn hide_field(&mut self, _: TextFieldId) -> bool {
+                self.0 += 1;
+                self.0 > 1
+            }
+        }
+        let mut seam = RejectHide(0);
+        let mut state = NativeFieldHostState::default();
+        let shared = SharedShownNativeField::new();
+        let geometry = sample_geometry(TextFieldId::Search);
+        state.last = Some(geometry);
+        state.shown = Some(TextFieldId::Search);
+        shared.publish(&geometry);
+
+        apply_native_sync_plan(
+            NativeSyncPlan::Hide {
+                field: TextFieldId::Search,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(state.shown, Some(TextFieldId::Search));
+        assert_eq!(shared.shown_field_id(), TextFieldId::Search.id());
+
+        apply_native_sync_plan(
+            NativeSyncPlan::Hide {
+                field: TextFieldId::Search,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(state.shown, None);
+        assert_eq!(shared.shown_field_id(), 0);
+        assert_eq!(seam.0, 2);
     }
 
     #[test]

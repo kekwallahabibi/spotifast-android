@@ -4319,7 +4319,10 @@ impl SpotifastApp {
                 );
             }
         } else {
-            if !(self.search_focused && self.native_text_overlay) {
+            if !(self.search_focused
+                && self.native_text_overlay
+                && self.native_text_field_geometry().is_some())
+            {
                 self.text_max(
                     text_x,
                     text_y,
@@ -5350,7 +5353,8 @@ impl SpotifastApp {
                 );
             }
         } else {
-            if !(focused && self.native_text_overlay) {
+            if !(focused && self.native_text_overlay && self.native_text_field_geometry().is_some())
+            {
                 self.text_max(
                     text_x,
                     text_y,
@@ -7399,6 +7403,28 @@ mod tests {
         assert!(app.search_query.is_empty());
         assert!(app.search_focused, "clearing keeps the field focused");
         assert_eq!(app.scroll[1].offset, 0.0);
+
+        // Edit -> Reset -> Deliver: a stale edit arriving after Clear is
+        // reconciled back to empty when Java emits the reset's newer revision.
+        app.handle_input(InputEvent::NativeTextChanged {
+            field: TextFieldId::Search,
+            text: "ab".to_string(),
+            revision: 2,
+        });
+        assert_eq!(app.search_query, "ab");
+        app.handle_input(InputEvent::NativeTextChanged {
+            field: TextFieldId::Search,
+            text: String::new(),
+            revision: 3,
+        });
+        assert_eq!(app.search_query, "");
+        // Reset -> Edit -> Deliver: typing after the reset wins cleanly.
+        app.handle_input(InputEvent::NativeTextChanged {
+            field: TextFieldId::Search,
+            text: "c".to_string(),
+            revision: 4,
+        });
+        assert_eq!(app.search_query, "c");
     }
 
     #[test]
