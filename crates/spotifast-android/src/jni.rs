@@ -1,4 +1,4 @@
-//! Pure-Rust raw JNI helpers (zero Java/Kotlin files).
+//! Pure-Rust raw JNI helpers plus the thin Java bridge boundary.
 //!
 //! All calls go through the typed [`JNINativeInterface`] slots in
 //! [`crate::ffi`] (`CallObjectMethodA` at +0x120, `CallVoidMethodA` at
@@ -8,13 +8,16 @@
 //! deletes local refs it created.
 //!
 //! The high-level operations are opening a URL in the system browser via
-//! `Intent.ACTION_VIEW`, showing/hiding the soft keyboard (primary:
-//! `ANativeActivity_showSoftInput`/`hideSoftInput`; fallback: JNI through
-//! the `InputMethodManager`), reading the launch-intent data URI
-//! (`spotifast://callback?...`), and querying display density.
+//! `Intent.ACTION_VIEW`, instantiating the stateless Java `NativeBridge`
+//! (`EditText` + window-inset callbacks under `java/`; no business logic,
+//! networking, storage, or tokens there), reading the launch-intent data
+//! URI (`spotifast://callback?...`), and querying display density.
 
 use std::ffi::CString;
 
+use spotifast_ui::app::TextFieldId;
+
+#[cfg(target_os = "android")]
 use crate::ffi::*;
 
 /// `android.content.Intent.ACTION_VIEW` value (verified against `android.jar`).
@@ -27,63 +30,87 @@ pub const URI_CLASS: &str = "android/net/Uri";
 pub const INTENT_INIT_SIG: &str = "(Ljava/lang/String;Landroid/net/Uri;)V";
 /// `Uri.parse(String)` signature.
 pub const URI_PARSE_SIG: &str = "(Ljava/lang/String;)Landroid/net/Uri;";
-/// `InputMethodManager.showSoftInput(View, int)` signature.
-pub const SHOW_SOFT_INPUT_VIEW_SIG: &str = "(Landroid/view/View;I)Z";
-/// `InputMethodManager.hideSoftInputFromWindow(IBinder, int)` signature.
-pub const HIDE_SOFT_INPUT_FROM_WINDOW_SIG: &str = "(Landroid/os/IBinder;I)Z";
-/// `WindowInsetsController.show(int)` / `.hide(int)` signature.
-pub const WINDOW_INSETS_CONTROLLER_SIG: &str = "(I)V";
-/// `WindowInsets.getInsets(int)` signature (API 30+).
-pub const WINDOW_INSETS_GET_INSETS_SIG: &str = "(I)Landroid/graphics/Insets;";
-/// `WindowInsets.isVisible(int)` signature (API 30+).
-pub const WINDOW_INSETS_IS_VISIBLE_SIG: &str = "(I)Z";
-/// `Context.CLIPBOARD_SERVICE` value (verified against `android.jar`).
-pub const CLIPBOARD_SERVICE: &str = "clipboard";
-/// `ClipboardManager.getPrimaryClip()` signature.
-pub const CLIPBOARD_GET_PRIMARY_CLIP_SIG: &str = "()Landroid/content/ClipData;";
-/// `ClipData.getItemAt(int)` signature.
-pub const CLIPDATA_GET_ITEM_AT_SIG: &str = "(I)Landroid/content/ClipData$Item;";
-/// `ClipData.Item.getText()` signature.
-pub const CLIPDATA_ITEM_GET_TEXT_SIG: &str = "()Ljava/lang/CharSequence;";
-/// `ClipData.newPlainText(CharSequence, CharSequence)` static signature
-/// (verified against `android.jar`).
-pub const CLIPDATA_NEW_PLAIN_TEXT_SIG: &str =
-    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;";
-/// `ClipboardManager.setPrimaryClip(ClipData)` signature (verified against
-/// `android.jar`).
-pub const CLIPBOARD_SET_PRIMARY_CLIP_SIG: &str = "(Landroid/content/ClipData;)V";
-/// `ClipData` class name for the static `newPlainText` factory.
-pub const CLIPDATA_CLASS: &str = "android/content/ClipData";
-/// Upper bound on clipboard text bytes (standard UTF-8) exchanged with the
-/// clipboard in either direction (Rule 5).
-pub const MAX_CLIPBOARD_BYTES: usize = 4096;
-/// Raw modified-UTF-8 bytes the read path may copy for `MAX_CLIPBOARD_BYTES`
-/// of decoded text: MUTF-8 is at most 2x standard UTF-8 (NUL is `C0 80`;
-/// supplementary chars are 1.5x), so the decoded result is then capped at
-/// `MAX_CLIPBOARD_BYTES` to match the write path's budget.
+/// JNI class name of the thin stateless Java bridge (`java/` under this crate).
+pub const NATIVE_BRIDGE_CLASS: &str = "com/spotifast/android/NativeBridge";
+/// `NativeBridge.<init>(Activity)` signature.
+pub const NATIVE_BRIDGE_CTOR_SIG: &str = "(Landroid/app/Activity;)V";
+/// `NativeBridge.showField(int,int,int,int,int,String,int,int,float,int)`
+/// signature: field id, rect px, text, input type, IME options, text size
+/// px, text color ARGB.
+pub const NATIVE_BRIDGE_SHOW_FIELD_SIG: &str = "(IIIIILjava/lang/String;IIFI)V";
+/// `NativeBridge.updateFieldRect(int,int,int,int,int)` signature.
+pub const NATIVE_BRIDGE_UPDATE_FIELD_RECT_SIG: &str = "(IIIII)V";
+/// `NativeBridge.setFieldText(int,String,int)` signature.
+pub const NATIVE_BRIDGE_SET_FIELD_TEXT_SIG: &str = "(ILjava/lang/String;I)V";
+/// `NativeBridge.hideField(int)` signature.
+pub const NATIVE_BRIDGE_HIDE_FIELD_SIG: &str = "(I)V";
+/// Registered `onTextChanged(int,String,int)` signature.
+pub const NATIVE_BRIDGE_ON_TEXT_CHANGED_SIG: &str = "(ILjava/lang/String;I)V";
+/// Registered `onTextSubmit(int)` signature.
+pub const NATIVE_BRIDGE_ON_TEXT_SUBMIT_SIG: &str = "(I)V";
+/// Registered `onTextFocusLost(int,String)` signature.
+pub const NATIVE_BRIDGE_ON_TEXT_FOCUS_LOST_SIG: &str = "(ILjava/lang/String;)V";
+/// Registered `onInsets(int,int,int,int,int,boolean,float)` signature:
+/// stable insets px, IME bottom px, IME visible, display density.
+pub const NATIVE_BRIDGE_ON_INSETS_SIG: &str = "(IIIIIZF)V";
+/// `InputType.TYPE_CLASS_TEXT` (verified against `android.jar` via javap).
+pub const INPUT_TYPE_CLASS_TEXT: i32 = 1;
+/// `InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS` (verified against `android.jar`).
+pub const INPUT_TYPE_TEXT_FLAG_NO_SUGGESTIONS: i32 = 524_288;
+/// `EditorInfo.IME_ACTION_DONE` (verified against `android.jar` via javap).
+pub const IME_ACTION_DONE: i32 = 6;
+/// `EditorInfo.IME_ACTION_SEARCH` (verified against `android.jar` via javap).
+pub const IME_ACTION_SEARCH: i32 = 3;
+/// Upper bound on native text-field text bytes (standard UTF-8) exchanged
+/// with the bridge in either direction (Rule 5).
+pub const MAX_NATIVE_TEXT_BYTES: usize = 4096;
+/// Raw modified-UTF-8 bytes the callback read path may copy for
+/// `MAX_NATIVE_TEXT_BYTES` of decoded text: MUTF-8 is at most 2x standard
+/// UTF-8 (NUL is `C0 80`; supplementary chars are 1.5x), so the decoded
+/// result is then capped at `MAX_NATIVE_TEXT_BYTES`.
 #[cfg(any(target_os = "android", test))]
-const MAX_CLIPBOARD_MUTF8_BYTES: usize = MAX_CLIPBOARD_BYTES * 2;
+pub(crate) const MAX_NATIVE_TEXT_MUTF8_BYTES: usize = MAX_NATIVE_TEXT_BYTES * 2;
 
-/// Platform seam for reading the primary clipboard on explicit user paste
-/// (allows unit tests on Linux to assert paste dispatch without a JVM).
-pub trait ClipboardSeam {
-    /// Reads the current primary clip text, or `None` when absent/unavailable.
-    /// Implementations must never poll in the background or log the text.
-    fn read_clipboard(&mut self) -> Option<String>;
-
-    /// Writes `text` as the new primary clip (explicit Copy/Cut only).
-    /// Implementations must never log the text. The default reports failure
-    /// so read-only test doubles stay valid without a write path.
-    fn write_clipboard(&mut self, _text: &str) -> bool {
-        false
-    }
+/// Parameters for showing a native text field (px rect plus style).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeFieldShow<'a> {
+    pub x_px: i32,
+    pub y_px: i32,
+    pub w_px: i32,
+    pub h_px: i32,
+    pub text: &'a str,
+    pub input_type: i32,
+    pub ime_options: i32,
+    pub text_size_px: f32,
+    pub text_color_argb: u32,
 }
 
-/// Platform seam for showing/hiding the soft keyboard (allows unit tests on
-/// Linux to assert focus/unfocus/enter dispatch without an Android JVM).
-pub trait SoftKeyboardSeam {
-    fn show_soft_keyboard(&mut self);
-    fn hide_soft_keyboard(&mut self);
+/// Platform seam for the native text fields (allows unit tests on Linux to
+/// assert show/update/set/hide dispatch without a JVM). Implementations
+/// must never log the text.
+pub trait NativeTextSeam {
+    /// Shows (or re-shows) `field` at the px rect owned by `EditText`.
+    /// Returns whether the bridge accepted the call.
+    fn show_field(&mut self, field: TextFieldId, show: &NativeFieldShow<'_>) -> bool;
+
+    /// Moves/resizes the shown `field` to the px rect.
+    /// Returns whether the bridge accepted the call.
+    fn update_field_rect(
+        &mut self,
+        field: TextFieldId,
+        x_px: i32,
+        y_px: i32,
+        w_px: i32,
+        h_px: i32,
+    ) -> bool;
+
+    /// Replaces the shown `field`'s text without a watcher echo.
+    /// A non-zero `expected_revision` applies only if the field's current
+    /// revision matches (dropping stale filter pushbacks).
+    fn set_field_text(&mut self, field: TextFieldId, text: &str, expected_revision: i32) -> bool;
+
+    /// Hides `field` (removes focus and the IME for it).
+    fn hide_field(&mut self, field: TextFieldId) -> bool;
 }
 
 /// Platform seam for opening an external browser URL (allows unit tests on
@@ -322,6 +349,81 @@ pub unsafe fn delete_global_ref(env: *mut JEnv, obj: JObject) {
         if let Some(f) = table(env).and_then(|t| t.delete_global_ref) {
             f(env, obj);
         }
+    }
+}
+
+/// `IsSameObject` (slot 24) identity check (local ref vs global ref).
+///
+/// # Safety
+/// `env` must be valid for the calling thread and both refs live on it.
+#[cfg(target_os = "android")]
+pub unsafe fn is_same_object(env: *mut JEnv, first: JObject, second: JObject) -> bool {
+    if first.is_null() || second.is_null() {
+        return false;
+    }
+    // SAFETY: env/obj validity is the caller's contract.
+    unsafe {
+        match table(env).and_then(|t| t.is_same_object) {
+            Some(f) => f(env, first, second) == JNI_TRUE,
+            None => false,
+        }
+    }
+}
+
+/// `RegisterNatives` (slot 215) for `class`; clears exceptions on failure.
+///
+/// # Safety
+/// `env` must be valid for the calling thread and `class` a live ref on it.
+/// Every `fn_ptr` must match its declared signature and the method must
+/// exist on `class` as a native method.
+#[cfg(target_os = "android")]
+pub unsafe fn register_natives(env: *mut JEnv, class: JClass, methods: &[JNINativeMethod]) -> bool {
+    // SAFETY: env/class validity is the caller's contract.
+    unsafe {
+        if class.is_null() {
+            return false;
+        }
+        let Some(f) = table(env).and_then(|t| t.register_natives) else {
+            return false;
+        };
+        let code = f(env, class, methods.as_ptr(), methods.len() as i32);
+        // Clear unconditionally: a failed registration leaves a pending
+        // exception that must not leak into the caller's next JNI call.
+        let had_exception = clear_pending_exception(env);
+        code == JNI_OK && !had_exception
+    }
+}
+
+/// `NewObjectA` (slot 30) with explicit `jvalue` arguments; clears
+/// exceptions on failure and returns null.
+///
+/// # Safety
+/// `env` must be valid for the calling thread, `class`/`ctor` live refs on
+/// it, and `args` must match `ctor`'s parameter types.
+#[cfg(target_os = "android")]
+pub unsafe fn new_object_a(
+    env: *mut JEnv,
+    class: JClass,
+    ctor: JMethodId,
+    args: &[JValue],
+) -> JObject {
+    // SAFETY: env/class/ctor/args validity is the caller's contract.
+    unsafe {
+        if class.is_null() || ctor.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Some(f) = table(env).and_then(|t| t.new_object_a) else {
+            return std::ptr::null_mut();
+        };
+        let result = f(env, class, ctor, args.as_ptr());
+        if exception_pending(env) {
+            clear_pending_exception(env);
+            if !result.is_null() {
+                delete_local_ref(env, result);
+            }
+            return std::ptr::null_mut();
+        }
+        result
     }
 }
 
@@ -999,239 +1101,6 @@ pub unsafe fn open_browser(
     }
 }
 
-/// Shows the soft keyboard via `ANativeActivity_showSoftInput` with flag `0`
-/// (an explicit user request; `SHOW_IMPLICIT` lets the fullscreen IME policy
-/// reject it in landscape and `SHOW_FORCED` is deprecated on API 33+).
-/// Returns false for a null activity.
-///
-/// # Safety
-/// `activity` must be a valid `ANativeActivity*` (or null).
-pub unsafe fn show_soft_keyboard(activity: *mut ANativeActivity) -> bool {
-    #[cfg(target_os = "android")]
-    // SAFETY: null checked; showSoftInput only enqueues a main-thread call.
-    unsafe {
-        if activity.is_null() {
-            return false;
-        }
-        ANativeActivity_showSoftInput(activity, 0);
-        true
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = activity;
-        false
-    }
-}
-
-/// Hides the soft keyboard via `ANativeActivity_hideSoftInput` with flag `0`
-/// (primary, thread-safe): `HIDE_IMPLICIT_ONLY` would refuse to hide input the
-/// user explicitly requested. Returns false for a null activity.
-///
-/// # Safety
-/// `activity` must be a valid `ANativeActivity*` (or null).
-pub unsafe fn hide_soft_keyboard(activity: *mut ANativeActivity) -> bool {
-    #[cfg(target_os = "android")]
-    // SAFETY: null checked; hideSoftInput only enqueues a main-thread call.
-    unsafe {
-        if activity.is_null() {
-            return false;
-        }
-        ANativeActivity_hideSoftInput(activity, 0);
-        true
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = activity;
-        false
-    }
-}
-
-/// Shows or hides the soft keyboard via JNI on the **main UI thread**.
-///
-/// On API 30+ (including targetSdk 35 / Pixel 9a), requests focus on the decor
-/// view and prefers `Window.getInsetsController().show/hide(Type.ime())`,
-/// falling back to `InputMethodManager.showSoftInput(View, int)` /
-/// `hideSoftInputFromWindow(IBinder, int)` with their real Android signatures.
-///
-/// # Safety
-/// `env` must be valid for the calling **main** thread and `activity` a live
-/// ref to the `NativeActivity` instance usable from it.
-#[cfg(target_os = "android")]
-pub unsafe fn set_soft_keyboard_visible_jni(
-    env: *mut JEnv,
-    activity: JObject,
-    sdk_version: i32,
-    show: bool,
-) -> bool {
-    // SAFETY: env/activity validity on the main thread is the caller's contract.
-    unsafe {
-        let mut locals: Vec<JObject> = Vec::new();
-        let result = (|| -> bool {
-            let activity_class = get_object_class(env, activity);
-            if activity_class.is_null() {
-                return false;
-            }
-            locals.push(activity_class);
-            let get_window =
-                get_method_id(env, activity_class, "getWindow", "()Landroid/view/Window;");
-            let window = call_object_method_a(env, activity, get_window, &[]);
-            if window.is_null() {
-                return false;
-            }
-            locals.push(window);
-            let window_class = get_object_class(env, window);
-            if window_class.is_null() {
-                return false;
-            }
-            locals.push(window_class);
-            let decor_view = call_object_method_a(
-                env,
-                window,
-                get_method_id(env, window_class, "getDecorView", "()Landroid/view/View;"),
-                &[],
-            );
-            if decor_view.is_null() {
-                return false;
-            }
-            locals.push(decor_view);
-            let decor_class = get_object_class(env, decor_view);
-            if decor_class.is_null() {
-                return false;
-            }
-            locals.push(decor_class);
-
-            if show {
-                // NativeActivity has no EditText; make the decor view focusable
-                // and request focus so InputMethodManager accepts the IME target.
-                let set_focusable = get_method_id(env, decor_class, "setFocusable", "(Z)V");
-                let _ =
-                    call_void_method_a(env, decor_view, set_focusable, &[JValue { z: JNI_TRUE }]);
-                let set_touch_focus =
-                    get_method_id(env, decor_class, "setFocusableInTouchMode", "(Z)V");
-                let _ =
-                    call_void_method_a(env, decor_view, set_touch_focus, &[JValue { z: JNI_TRUE }]);
-                let req_focus = get_method_id(env, decor_class, "requestFocus", "()Z");
-                let _ = call_boolean_method_a(env, decor_view, req_focus, &[]);
-            }
-
-            // Modern path (API 30+): WindowInsetsController.show/hide(Type.ime()).
-            if sdk_version >= 30 {
-                let get_ctrl = get_method_id(
-                    env,
-                    window_class,
-                    "getInsetsController",
-                    "()Landroid/view/WindowInsetsController;",
-                );
-                let controller = call_object_method_a(env, window, get_ctrl, &[]);
-                if !controller.is_null() {
-                    locals.push(controller);
-                    let ctrl_class = get_object_class(env, controller);
-                    if !ctrl_class.is_null() {
-                        locals.push(ctrl_class);
-                    }
-                    let type_class = find_class(env, "android/view/WindowInsets$Type");
-                    if !type_class.is_null() {
-                        locals.push(type_class);
-                    }
-                    if !ctrl_class.is_null() && !type_class.is_null() {
-                        let ime_fn = get_static_method_id(env, type_class, "ime", "()I");
-                        let ime_mask = if !ime_fn.is_null() {
-                            table(env)
-                                .and_then(|t| t.call_static_int_method_a)
-                                .map(|f| f(env, type_class, ime_fn, std::ptr::null()))
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        if exception_pending(env) {
-                            clear_pending_exception(env);
-                        } else if ime_mask != 0 {
-                            let op_name = if show { "show" } else { "hide" };
-                            let op = get_method_id(
-                                env,
-                                ctrl_class,
-                                op_name,
-                                WINDOW_INSETS_CONTROLLER_SIG,
-                            );
-                            if !op.is_null()
-                                && call_void_method_a(
-                                    env,
-                                    controller,
-                                    op,
-                                    &[JValue { i: ime_mask }],
-                                )
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Fallback path: InputMethodManager with correct Android signatures.
-            let service_name = new_string_utf(env, "input_method");
-            if service_name.is_null() {
-                return false;
-            }
-            locals.push(service_name);
-            let imm = call_object_method_a(
-                env,
-                activity,
-                get_method_id(
-                    env,
-                    activity_class,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                ),
-                &[JValue { l: service_name }],
-            );
-            if imm.is_null() {
-                return false;
-            }
-            locals.push(imm);
-            let imm_class = get_object_class(env, imm);
-            if imm_class.is_null() {
-                return false;
-            }
-            locals.push(imm_class);
-            if show {
-                call_boolean_method_a(
-                    env,
-                    imm,
-                    get_method_id(env, imm_class, "showSoftInput", SHOW_SOFT_INPUT_VIEW_SIG),
-                    &[JValue { l: decor_view }, JValue { i: 0 }],
-                )
-            } else {
-                let token = call_object_method_a(
-                    env,
-                    decor_view,
-                    get_method_id(env, decor_class, "getWindowToken", "()Landroid/os/IBinder;"),
-                    &[],
-                );
-                if token.is_null() {
-                    return false;
-                }
-                locals.push(token);
-                call_boolean_method_a(
-                    env,
-                    imm,
-                    get_method_id(
-                        env,
-                        imm_class,
-                        "hideSoftInputFromWindow",
-                        HIDE_SOFT_INPUT_FROM_WINDOW_SIG,
-                    ),
-                    &[JValue { l: token }, JValue { i: 0 }],
-                )
-            }
-        })();
-        for local in locals {
-            delete_local_ref(env, local);
-        }
-        result && !clear_pending_exception(env)
-    }
-}
-
 /// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
 pub fn truncate_utf8_bytes(text: String, max_bytes: usize) -> String {
     let end = utf8_prefix(&text, max_bytes).len();
@@ -1251,249 +1120,6 @@ fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
         end = end.saturating_sub(1);
     }
     &text[..end]
-}
-
-/// Reads the primary clipboard item as plain text on the **main UI thread**.
-///
-/// Only invoked in response to an explicit user paste action (Ctrl+V,
-/// `KEYCODE_PASTE`, Paste button, or long-press). Never logs clipboard
-/// contents (Rule 5 / R-SEC-4). The caller bounds the returned text.
-///
-/// # Safety
-/// `env` must be valid for the calling (main) thread and `activity` a live
-/// ref to the `NativeActivity` instance usable from it.
-#[cfg(target_os = "android")]
-pub unsafe fn read_clipboard_text(env: *mut JEnv, activity: JObject) -> Option<String> {
-    if env.is_null() || activity.is_null() {
-        return None;
-    }
-    // SAFETY: env/activity non-null checked above; validity on main thread is
-    // the caller's contract.
-    unsafe {
-        let mut locals: Vec<JObject> = Vec::new();
-        let result = (|| -> Option<String> {
-            let activity_class = get_object_class(env, activity);
-            if activity_class.is_null() {
-                return None;
-            }
-            locals.push(activity_class);
-            let service_name = new_string_utf(env, CLIPBOARD_SERVICE);
-            if service_name.is_null() {
-                return None;
-            }
-            locals.push(service_name);
-            let clipboard = call_object_method_a(
-                env,
-                activity,
-                get_method_id(
-                    env,
-                    activity_class,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                ),
-                &[JValue { l: service_name }],
-            );
-            if clipboard.is_null() {
-                return None;
-            }
-            locals.push(clipboard);
-            let clipboard_class = get_object_class(env, clipboard);
-            if clipboard_class.is_null() {
-                return None;
-            }
-            locals.push(clipboard_class);
-            let has_clip = call_boolean_method_a(
-                env,
-                clipboard,
-                get_method_id(env, clipboard_class, "hasPrimaryClip", "()Z"),
-                &[],
-            );
-            if !has_clip {
-                return None;
-            }
-            let clip_data = call_object_method_a(
-                env,
-                clipboard,
-                get_method_id(
-                    env,
-                    clipboard_class,
-                    "getPrimaryClip",
-                    CLIPBOARD_GET_PRIMARY_CLIP_SIG,
-                ),
-                &[],
-            );
-            if clip_data.is_null() {
-                return None;
-            }
-            locals.push(clip_data);
-            let clip_class = get_object_class(env, clip_data);
-            if clip_class.is_null() {
-                return None;
-            }
-            locals.push(clip_class);
-            let item_count = call_int_method_a(
-                env,
-                clip_data,
-                get_method_id(env, clip_class, "getItemCount", "()I"),
-                &[],
-            )?;
-            if item_count <= 0 {
-                return None;
-            }
-            let item = call_object_method_a(
-                env,
-                clip_data,
-                get_method_id(env, clip_class, "getItemAt", CLIPDATA_GET_ITEM_AT_SIG),
-                &[JValue { i: 0 }],
-            );
-            if item.is_null() {
-                return None;
-            }
-            locals.push(item);
-            let item_class = get_object_class(env, item);
-            if item_class.is_null() {
-                return None;
-            }
-            locals.push(item_class);
-            // Only the item's plain text is read. `coerceToText` would open a
-            // content provider for a URI/Intent item on the main thread
-            // (blocking, and a paste is never worth an ANR); such items
-            // simply paste nothing.
-            let text_seq = call_object_method_a(
-                env,
-                item,
-                get_method_id(env, item_class, "getText", CLIPDATA_ITEM_GET_TEXT_SIG),
-                &[],
-            );
-            if text_seq.is_null() {
-                return None;
-            }
-            locals.push(text_seq);
-            let seq_class = get_object_class(env, text_seq);
-            if seq_class.is_null() {
-                return None;
-            }
-            locals.push(seq_class);
-            let text_obj = call_object_method_a(
-                env,
-                text_seq,
-                get_method_id(env, seq_class, "toString", "()Ljava/lang/String;"),
-                &[],
-            );
-            if text_obj.is_null() {
-                return None;
-            }
-            locals.push(text_obj);
-            let text = jstring_to_string_capped(env, text_obj, MAX_CLIPBOARD_MUTF8_BYTES)?;
-            Some(truncate_utf8_bytes(text, MAX_CLIPBOARD_BYTES))
-        })();
-        for local in locals {
-            delete_local_ref(env, local);
-        }
-        let _ = clear_pending_exception(env);
-        result
-    }
-}
-
-/// Writes `text` as the primary clip on the **main UI thread** via
-/// `ClipData.newPlainText` + `ClipboardManager.setPrimaryClip`.
-///
-/// Only invoked in response to an explicit Copy/Cut action. Never logs the
-/// text (Rule 5 / R-SEC-4); the caller bounds it. Returns whether the clip
-/// was set without a pending exception.
-///
-/// # Safety
-/// `env` must be valid for the calling (main) thread and `activity` a live
-/// ref to the `NativeActivity` instance usable from it.
-#[cfg(target_os = "android")]
-pub unsafe fn write_clipboard_text(env: *mut JEnv, activity: JObject, text: &str) -> bool {
-    if env.is_null() || activity.is_null() {
-        return false;
-    }
-    // SAFETY: env/activity non-null checked above; validity on main thread is
-    // the caller's contract.
-    unsafe {
-        let mut locals: Vec<JObject> = Vec::new();
-        let result = (|| -> bool {
-            let bounded = utf8_prefix(text, MAX_CLIPBOARD_BYTES);
-            let activity_class = get_object_class(env, activity);
-            if activity_class.is_null() {
-                return false;
-            }
-            locals.push(activity_class);
-            let service_name = new_string_utf(env, CLIPBOARD_SERVICE);
-            if service_name.is_null() {
-                return false;
-            }
-            locals.push(service_name);
-            let clipboard = call_object_method_a(
-                env,
-                activity,
-                get_method_id(
-                    env,
-                    activity_class,
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                ),
-                &[JValue { l: service_name }],
-            );
-            if clipboard.is_null() {
-                return false;
-            }
-            locals.push(clipboard);
-            let clip_data_class = find_class(env, CLIPDATA_CLASS);
-            if clip_data_class.is_null() {
-                return false;
-            }
-            locals.push(clip_data_class);
-            let label = new_string_utf(env, "Spotifast");
-            if label.is_null() {
-                return false;
-            }
-            locals.push(label);
-            let value = new_string_mutf8(env, &encode_modified_utf8(bounded));
-            if value.is_null() {
-                return false;
-            }
-            locals.push(value);
-            let clip_data = call_static_object_method_a(
-                env,
-                clip_data_class,
-                get_static_method_id(
-                    env,
-                    clip_data_class,
-                    "newPlainText",
-                    CLIPDATA_NEW_PLAIN_TEXT_SIG,
-                ),
-                &[JValue { l: label }, JValue { l: value }],
-            );
-            if clip_data.is_null() {
-                return false;
-            }
-            locals.push(clip_data);
-            let clipboard_class = get_object_class(env, clipboard);
-            if clipboard_class.is_null() {
-                return false;
-            }
-            locals.push(clipboard_class);
-            call_void_method_a(
-                env,
-                clipboard,
-                get_method_id(
-                    env,
-                    clipboard_class,
-                    "setPrimaryClip",
-                    CLIPBOARD_SET_PRIMARY_CLIP_SIG,
-                ),
-                &[JValue { l: clip_data }],
-            )
-        })();
-        for local in locals {
-            delete_local_ref(env, local);
-        }
-        let had_exception = clear_pending_exception(env);
-        result && !had_exception
-    }
 }
 
 /// Reads the launch-intent data URI (`getIntent().getData().toString()`,
@@ -1658,241 +1284,181 @@ pub unsafe fn get_display_density(env: *mut JEnv, activity: JObject) -> Option<f
     }
 }
 
-/// Queries window insets in pixels via pure JNI polling:
-/// `getWindow().getDecorView().getRootWindowInsets()` system-bar insets,
-/// maxed per side with `DisplayCutout` safe insets on API 28+ (guarded by
-/// `sdk_version`, read from `ANativeActivity.sdk_version` by the caller).
-/// No Java listener class is involved, so `android:hasCode="false"` holds.
-/// Returns `None` when the root insets are not available yet (pre-layout)
-/// or any required call fails; exceptions are cleared and local refs freed.
+/// Calls `NativeBridge.showField` on a live bridge instance. The Java side
+/// marshals to the UI thread internally. Text is modified UTF-8 (never
+/// logged); the caller bounds it. Returns whether the call succeeded.
 ///
 /// # Safety
-/// `env` must be valid for the calling (main) thread and `activity` a live
-/// ref to the `NativeActivity` instance usable from it.
+/// `env` must be valid for the calling thread and `bridge` a live ref to a
+/// `NativeBridge` instance usable from it.
 #[cfg(target_os = "android")]
-pub unsafe fn get_window_insets(
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn show_native_field(
     env: *mut JEnv,
-    activity: JObject,
-    sdk_version: i32,
-) -> Option<WindowInsets> {
-    // SAFETY: env/activity validity is the caller's contract.
+    bridge: JObject,
+    field_id: i32,
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+    text: &str,
+    input_type: i32,
+    ime_options: i32,
+    text_size_px: f32,
+    text_color_argb: i32,
+) -> bool {
+    if env.is_null() || bridge.is_null() {
+        return false;
+    }
+    // SAFETY: env/bridge non-null checked above; validity is the caller's contract.
     unsafe {
-        let mut locals: Vec<JObject> = Vec::new();
-        let result = (|| -> Option<WindowInsets> {
-            let activity_class = get_object_class(env, activity);
-            if activity_class.is_null() {
-                return None;
-            }
-            locals.push(activity_class);
-            let window = call_object_method_a(
-                env,
-                activity,
-                get_method_id(env, activity_class, "getWindow", "()Landroid/view/Window;"),
-                &[],
-            );
-            if window.is_null() {
-                return None;
-            }
-            locals.push(window);
-            let window_class = get_object_class(env, window);
-            if window_class.is_null() {
-                return None;
-            }
-            locals.push(window_class);
-            let decor_view = call_object_method_a(
-                env,
-                window,
-                get_method_id(env, window_class, "getDecorView", "()Landroid/view/View;"),
-                &[],
-            );
-            if decor_view.is_null() {
-                return None;
-            }
-            locals.push(decor_view);
-            let decor_class = get_object_class(env, decor_view);
-            if decor_class.is_null() {
-                return None;
-            }
-            locals.push(decor_class);
-            let root_insets = call_object_method_a(
-                env,
-                decor_view,
-                get_method_id(
-                    env,
-                    decor_class,
-                    "getRootWindowInsets",
-                    "()Landroid/view/WindowInsets;",
-                ),
-                &[],
-            );
-            if root_insets.is_null() {
-                return None;
-            }
-            locals.push(root_insets);
-            let insets_class = get_object_class(env, root_insets);
-            if insets_class.is_null() {
-                return None;
-            }
-            locals.push(insets_class);
-            let read_system = |name: &str| {
-                call_int_method_a(
-                    env,
-                    root_insets,
-                    get_method_id(env, insets_class, name, "()I"),
-                    &[],
-                )
-            };
-            let mut insets = WindowInsets {
-                left: read_system("getSystemWindowInsetLeft")?.max(0),
-                top: read_system("getSystemWindowInsetTop")?.max(0),
-                right: read_system("getSystemWindowInsetRight")?.max(0),
-                bottom: read_system("getSystemWindowInsetBottom")?.max(0),
-                ime_bottom: 0,
-            };
-            // On API 30+ (targetSdk 35 edge-to-edge), query stable bars
-            // (systemBars | displayCutout) separately from Type.ime() so a
-            // stale/animating IME inset can never pollute the stable bottom
-            // bar inset (zero Java, no WindowInsetsListener, R-AND-6).
-            if sdk_version >= 30 {
-                let type_class = find_class(env, "android/view/WindowInsets$Type");
-                if !type_class.is_null() {
-                    locals.push(type_class);
-                    let static_int = |name: &str| -> i32 {
-                        let method = get_static_method_id(env, type_class, name, "()I");
-                        if method.is_null() {
-                            return 0;
-                        }
-                        let val = table(env)
-                            .and_then(|t| t.call_static_int_method_a)
-                            .map(|f| f(env, type_class, method, std::ptr::null()))
-                            .unwrap_or(0);
-                        if exception_pending(env) {
-                            clear_pending_exception(env);
-                            0
-                        } else {
-                            val
-                        }
-                    };
-                    let get_insets =
-                        get_method_id(env, insets_class, "getInsets", WINDOW_INSETS_GET_INSETS_SIG);
-                    let read_insets_rect =
-                        |mask: i32, locals: &mut Vec<JObject>| -> Option<(i32, i32, i32, i32)> {
-                            if mask == 0 || get_insets.is_null() {
-                                return None;
-                            }
-                            let rect = call_object_method_a(
-                                env,
-                                root_insets,
-                                get_insets,
-                                &[JValue { i: mask }],
-                            );
-                            if rect.is_null() {
-                                return None;
-                            }
-                            locals.push(rect);
-                            let rect_class = get_object_class(env, rect);
-                            if rect_class.is_null() {
-                                return None;
-                            }
-                            locals.push(rect_class);
-                            let read_field = |name: &str| -> Option<i32> {
-                                let t = table(env)?;
-                                let fid = (t.get_field_id?)(
-                                    env,
-                                    rect_class,
-                                    to_cstring(name).ok()?.as_ptr(),
-                                    to_cstring("I").ok()?.as_ptr(),
-                                );
-                                if fid.is_null() || exception_pending(env) {
-                                    clear_pending_exception(env);
-                                    return None;
-                                }
-                                let val = (t.get_int_field?)(env, rect, fid);
-                                if exception_pending(env) {
-                                    clear_pending_exception(env);
-                                    return None;
-                                }
-                                Some(val.max(0))
-                            };
-                            Some((
-                                read_field("left")?,
-                                read_field("top")?,
-                                read_field("right")?,
-                                read_field("bottom")?,
-                            ))
-                        };
-                    let stable_mask = static_int("systemBars") | static_int("displayCutout");
-                    if let Some((l, t, r, b)) = read_insets_rect(stable_mask, &mut locals) {
-                        // Replace deprecated getSystemWindowInset* values so
-                        // an open/hiding IME cannot leak into stable insets.
-                        insets.left = l;
-                        insets.top = t;
-                        insets.right = r;
-                        insets.bottom = b;
-                    }
-                    let ime_mask = static_int("ime");
-                    let is_visible =
-                        get_method_id(env, insets_class, "isVisible", WINDOW_INSETS_IS_VISIBLE_SIG);
-                    let ime_visible = ime_mask != 0
-                        && !is_visible.is_null()
-                        && call_boolean_method_a(
-                            env,
-                            root_insets,
-                            is_visible,
-                            &[JValue { i: ime_mask }],
-                        );
-                    if ime_visible {
-                        if let Some((_, _, _, b)) = read_insets_rect(ime_mask, &mut locals) {
-                            insets.ime_bottom = b;
-                        }
-                    } else {
-                        insets.ime_bottom = 0;
-                    }
-                }
-            }
-            if sdk_version >= 28 {
-                let cutout = call_object_method_a(
-                    env,
-                    root_insets,
-                    get_method_id(
-                        env,
-                        insets_class,
-                        "getDisplayCutout",
-                        "()Landroid/view/DisplayCutout;",
-                    ),
-                    &[],
-                );
-                if !cutout.is_null() {
-                    locals.push(cutout);
-                    let cutout_class = get_object_class(env, cutout);
-                    if !cutout_class.is_null() {
-                        locals.push(cutout_class);
-                        // Each side falls back to 0 on its own: one missing
-                        // getter must not discard the other three cutout sides.
-                        let safe = |name: &str| {
-                            call_int_method_a(
-                                env,
-                                cutout,
-                                get_method_id(env, cutout_class, name, "()I"),
-                                &[],
-                            )
-                            .map(|value| value.max(0))
-                            .unwrap_or(0)
-                        };
-                        insets.left = insets.left.max(safe("getSafeInsetLeft"));
-                        insets.top = insets.top.max(safe("getSafeInsetTop"));
-                        insets.right = insets.right.max(safe("getSafeInsetRight"));
-                        insets.bottom = insets.bottom.max(safe("getSafeInsetBottom"));
-                    }
-                }
-            }
-            Some(insets)
-        })();
-        for local in locals {
-            delete_local_ref(env, local);
+        let bridge_class = get_object_class(env, bridge);
+        if bridge_class.is_null() {
+            return false;
         }
-        let _ = clear_pending_exception(env);
-        result
+        let method = get_method_id(env, bridge_class, "showField", NATIVE_BRIDGE_SHOW_FIELD_SIG);
+        let text_string = new_string_mutf8(env, &encode_modified_utf8(text));
+        let called = !method.is_null()
+            && !text_string.is_null()
+            && call_void_method_a(
+                env,
+                bridge,
+                method,
+                &[
+                    JValue { i: field_id },
+                    JValue { i: x_px },
+                    JValue { i: y_px },
+                    JValue { i: w_px },
+                    JValue { i: h_px },
+                    JValue { l: text_string },
+                    JValue { i: input_type },
+                    JValue { i: ime_options },
+                    JValue { f: text_size_px },
+                    JValue { i: text_color_argb },
+                ],
+            );
+        delete_local_ref(env, text_string);
+        delete_local_ref(env, bridge_class);
+        called && !clear_pending_exception(env)
+    }
+}
+
+/// Calls `NativeBridge.updateFieldRect` on a live bridge instance.
+///
+/// # Safety
+/// Same contract as [`show_native_field`].
+#[cfg(target_os = "android")]
+pub unsafe fn update_native_field_rect(
+    env: *mut JEnv,
+    bridge: JObject,
+    field_id: i32,
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+) -> bool {
+    if env.is_null() || bridge.is_null() {
+        return false;
+    }
+    // SAFETY: env/bridge non-null checked above; validity is the caller's contract.
+    unsafe {
+        let bridge_class = get_object_class(env, bridge);
+        if bridge_class.is_null() {
+            return false;
+        }
+        let method = get_method_id(
+            env,
+            bridge_class,
+            "updateFieldRect",
+            NATIVE_BRIDGE_UPDATE_FIELD_RECT_SIG,
+        );
+        let called = !method.is_null()
+            && call_void_method_a(
+                env,
+                bridge,
+                method,
+                &[
+                    JValue { i: field_id },
+                    JValue { i: x_px },
+                    JValue { i: y_px },
+                    JValue { i: w_px },
+                    JValue { i: h_px },
+                ],
+            );
+        delete_local_ref(env, bridge_class);
+        called && !clear_pending_exception(env)
+    }
+}
+
+/// Calls `NativeBridge.setFieldText` on a live bridge instance. Text is
+/// modified UTF-8 (never logged); the caller bounds it.
+///
+/// # Safety
+/// Same contract as [`show_native_field`].
+#[cfg(target_os = "android")]
+pub unsafe fn set_native_field_text(
+    env: *mut JEnv,
+    bridge: JObject,
+    field_id: i32,
+    text: &str,
+    expected_revision: i32,
+) -> bool {
+    if env.is_null() || bridge.is_null() {
+        return false;
+    }
+    // SAFETY: env/bridge non-null checked above; validity is the caller's contract.
+    unsafe {
+        let bridge_class = get_object_class(env, bridge);
+        if bridge_class.is_null() {
+            return false;
+        }
+        let method = get_method_id(
+            env,
+            bridge_class,
+            "setFieldText",
+            NATIVE_BRIDGE_SET_FIELD_TEXT_SIG,
+        );
+        let text_string = new_string_mutf8(env, &encode_modified_utf8(text));
+        let called = !method.is_null()
+            && !text_string.is_null()
+            && call_void_method_a(
+                env,
+                bridge,
+                method,
+                &[
+                    JValue { i: field_id },
+                    JValue { l: text_string },
+                    JValue {
+                        i: expected_revision,
+                    },
+                ],
+            );
+        delete_local_ref(env, text_string);
+        delete_local_ref(env, bridge_class);
+        called && !clear_pending_exception(env)
+    }
+}
+
+/// Calls `NativeBridge.hideField` on a live bridge instance.
+///
+/// # Safety
+/// Same contract as [`show_native_field`].
+#[cfg(target_os = "android")]
+pub unsafe fn hide_native_field(env: *mut JEnv, bridge: JObject, field_id: i32) -> bool {
+    if env.is_null() || bridge.is_null() {
+        return false;
+    }
+    // SAFETY: env/bridge non-null checked above; validity is the caller's contract.
+    unsafe {
+        let bridge_class = get_object_class(env, bridge);
+        if bridge_class.is_null() {
+            return false;
+        }
+        let method = get_method_id(env, bridge_class, "hideField", NATIVE_BRIDGE_HIDE_FIELD_SIG);
+        let called =
+            !method.is_null() && call_void_method_a(env, bridge, method, &[JValue { i: field_id }]);
+        delete_local_ref(env, bridge_class);
+        called && !clear_pending_exception(env)
     }
 }
 
@@ -1925,23 +1491,29 @@ mod tests {
     }
 
     #[test]
-    fn ime_and_insets_jni_signatures_match_android_sdk() {
-        // Guards against the previous broken IBinder/hideSoftInput signatures.
-        assert_eq!(SHOW_SOFT_INPUT_VIEW_SIG, "(Landroid/view/View;I)Z");
-        assert_eq!(HIDE_SOFT_INPUT_FROM_WINDOW_SIG, "(Landroid/os/IBinder;I)Z");
-        assert_eq!(WINDOW_INSETS_CONTROLLER_SIG, "(I)V");
-        assert_eq!(WINDOW_INSETS_GET_INSETS_SIG, "(I)Landroid/graphics/Insets;");
-        assert_eq!(WINDOW_INSETS_IS_VISIBLE_SIG, "(I)Z");
-        assert_eq!(CLIPBOARD_SERVICE, "clipboard");
+    fn native_bridge_jni_signatures_and_constants_match_android_sdk() {
+        // Guards the pinned NativeBridge signatures against drift.
+        assert_eq!(NATIVE_BRIDGE_CLASS, "com/spotifast/android/NativeBridge");
+        assert_eq!(NATIVE_BRIDGE_CTOR_SIG, "(Landroid/app/Activity;)V");
         assert_eq!(
-            CLIPBOARD_GET_PRIMARY_CLIP_SIG,
-            "()Landroid/content/ClipData;"
+            NATIVE_BRIDGE_SHOW_FIELD_SIG,
+            "(IIIIILjava/lang/String;IIFI)V"
         );
+        assert_eq!(NATIVE_BRIDGE_UPDATE_FIELD_RECT_SIG, "(IIIII)V");
+        assert_eq!(NATIVE_BRIDGE_SET_FIELD_TEXT_SIG, "(ILjava/lang/String;I)V");
+        assert_eq!(NATIVE_BRIDGE_HIDE_FIELD_SIG, "(I)V");
+        assert_eq!(NATIVE_BRIDGE_ON_TEXT_CHANGED_SIG, "(ILjava/lang/String;I)V");
+        assert_eq!(NATIVE_BRIDGE_ON_TEXT_SUBMIT_SIG, "(I)V");
         assert_eq!(
-            CLIPDATA_GET_ITEM_AT_SIG,
-            "(I)Landroid/content/ClipData$Item;"
+            NATIVE_BRIDGE_ON_TEXT_FOCUS_LOST_SIG,
+            "(ILjava/lang/String;)V"
         );
-        assert_eq!(CLIPDATA_ITEM_GET_TEXT_SIG, "()Ljava/lang/CharSequence;");
+        assert_eq!(NATIVE_BRIDGE_ON_INSETS_SIG, "(IIIIIZF)V");
+        // InputType / EditorInfo values verified against android.jar via javap.
+        assert_eq!(INPUT_TYPE_CLASS_TEXT, 1);
+        assert_eq!(INPUT_TYPE_TEXT_FLAG_NO_SUGGESTIONS, 524_288);
+        assert_eq!(IME_ACTION_DONE, 6);
+        assert_eq!(IME_ACTION_SEARCH, 3);
     }
 
     #[test]
@@ -1974,19 +1546,22 @@ mod tests {
     }
 
     #[test]
-    fn modified_utf8_read_budget_covers_the_decoded_clipboard_budget() {
+    fn modified_utf8_read_budget_covers_the_decoded_native_text_budget() {
         // 800 emoji are 3200 standard UTF-8 bytes (inside the 4096 budget)
         // and 4800 MUTF-8 bytes; the read path must copy enough raw MUTF-8
         // bytes to decode them all before applying the decoded cap.
         let emoji = "\u{1F600}".repeat(800);
-        assert!(emoji.len() <= MAX_CLIPBOARD_BYTES);
+        assert!(emoji.len() <= MAX_NATIVE_TEXT_BYTES);
         let encoded = encode_modified_utf8(&emoji);
         assert_eq!(encoded.len(), 4800);
-        assert!(encoded.len() <= MAX_CLIPBOARD_MUTF8_BYTES);
+        assert!(encoded.len() <= MAX_NATIVE_TEXT_MUTF8_BYTES);
         assert_eq!(decode_modified_utf8(&encoded), emoji);
         // NUL is the worst case: 1 standard UTF-8 byte -> 2 MUTF-8 bytes.
-        let nuls = "\0".repeat(MAX_CLIPBOARD_BYTES);
-        assert_eq!(encode_modified_utf8(&nuls).len(), MAX_CLIPBOARD_MUTF8_BYTES);
+        let nuls = "\0".repeat(MAX_NATIVE_TEXT_BYTES);
+        assert_eq!(
+            encode_modified_utf8(&nuls).len(),
+            MAX_NATIVE_TEXT_MUTF8_BYTES
+        );
     }
 
     #[test]
@@ -2010,8 +1585,8 @@ mod tests {
         // 'é' is 2 bytes; capping at 3 bytes must drop the partial character.
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 3), "ab");
         assert_eq!(truncate_utf8_bytes("abé".to_string(), 4), "abé");
-        // The borrowed prefix used by the clipboard write caps before any
-        // allocation and keeps char boundaries.
+        // The borrowed prefix caps before any allocation and keeps char
+        // boundaries.
         assert_eq!(utf8_prefix("abcdef", 3), "abc");
         assert_eq!(utf8_prefix("abé", 3), "ab");
         assert_eq!(utf8_prefix("abc", 10), "abc");
@@ -2022,14 +1597,5 @@ mod tests {
     fn cstring_conversion_rejects_embedded_nul() {
         assert!(to_cstring("android/content/Intent").is_ok());
         assert!(to_cstring("bad\0name").is_err());
-    }
-
-    #[test]
-    fn soft_keyboard_on_null_activity_is_false() {
-        // SAFETY: null activity pointers are explicitly handled.
-        unsafe {
-            assert!(!show_soft_keyboard(std::ptr::null_mut()));
-            assert!(!hide_soft_keyboard(std::ptr::null_mut()));
-        }
     }
 }

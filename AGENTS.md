@@ -60,7 +60,7 @@ Pitfall this prevents (found 2026-12-20 audit): UI ships 6 screens that look fin
 
 - Workspace shape is fixed unless a recorded decision changes it: `crypto`/`codec`/`net`/`store` (pure, safe) → `spotify`/`audio`/`ui` (platform-agnostic) → `android` (FFI boundary) → `xtask` (build/verify/bench). Dependencies point downward only. UI never parses wire formats; `spotify` never touches GLES/AAudio; `android` never decides product logic.
 - `#![forbid(unsafe_code)]` everywhere except `spotifast-android` (NDK/JNI boundary) and `spotifast-audio::ringbuf`. Any new `unsafe` needs a `// SAFETY:` comment stating the contract it relies on, and a reviewer who can check it.
-- Zero external crates, zero Java/Kotlin/Gradle/DEX (see Rule 8 for the one gated exception). A new dependency is an architecture decision, not a coding choice: justify version pinning, license, and why the pure-Rust workspace (`crypto`, `codec`, `net`) cannot do it.
+- Zero third-party crates, zero Kotlin/Gradle/AndroidX. Rust owns audio/DSP, rendering, layout, codecs, crypto, networking, cache, storage, parsers, and state machines. Official Android APIs live only as a thin, stateless `.java` bridge under `crates/spotifast-android/java/` (SDK `javac` + `d8` via `xtask`; no business logic, networking, storage, or tokens).
 - Model playback as an explicit state machine or enum (e.g. source kind: demo synth vs. remote device vs. decoded stream; queue position owned in one place). Scattered booleans (`demo_mode && logged_in && …`) that permit impossible states are rejected.
 - Brand domain IDs (track id, playlist id, file id, device id) so they cannot be swapped silently. Parse Spotify URIs/IDs at the boundary; internally use the typed form.
 - Operations that retry (token refresh, CDN range fetch, cache writes) must be idempotent: same end state on re-run, no duplicate side effects (Make Operations Idempotent).
@@ -68,7 +68,8 @@ Pitfall this prevents (found 2026-12-20 audit): UI ships 6 screens that look fin
 
 ## 7. Android platform guardrails
 
-- `android:hasCode="false"` + `NativeActivity` can call Activity-level APIs via JNI, but cannot instantiate any Service, BroadcastReceiver, AppWidgetProvider, or ContentProvider class. Do not promise background playback, media notifications/buttons, Android Auto/AAOS, Wear, widgets, or Cast sender in this configuration.
+- Approved Java bridge scope (use official APIs; do not re-implement in Rust/GLES; delete replaced workarounds per Rule 2): (1) text editing (`EditText`/`InputConnection`/`ActionMode`, Gboard paste, spacebar cursor, handles, autofill); (2) inset/IME animations (`WindowInsetsAnimation.Callback`, `OnApplyWindowInsetsListener`); (3) `onNewIntent`/`setIntent`.
+- Services, BroadcastReceivers, AppWidgetProviders, ContentProviders, Android Auto, Wear, and widgets stay outside the allowlist until Rule 8.1 passes; do not promise them while absent.
 - Background audio today pauses on `onPause`/`onStop` by design of the current host. Any change here is the Rule 8 architecture decision, not a manifest tweak. A `FOREGROUND_SERVICE` permission without a declared service is a lie in the manifest — remove it or build the service (via the gate).
 - Audio focus: on targetSdk 35 focus can only be requested as top app or via a foreground service. Headphone-unplug pause and media-button handling need a real receiver/session — do not fake them with key-event mapping.
 - Keep the RT audio path allocation-free and lock-free; the AAudio callback never blocks, allocates, or logs. Jitter/perf work measures with `xtask bench`, baseline first (Explain the Number — a number without its limiting factor is not evidence).
@@ -77,7 +78,7 @@ Pitfall this prevents (found 2026-12-20 audit): UI ships 6 screens that look fin
 
 Record the decision (date, options weighed, evidence, chosen option, what would reverse it) in the PR description or issue before starting:
 
-1. **DEX/Java gate (roadmap P3):** adding any Java/Kotlin/DEX component (e.g. `MediaSessionService`) ends the zero-Java claim and the current packaging story. Weigh against foreground-only playback explicitly.
+1. **Non-allowlisted Java/Android gate (roadmap P3):** anything outside Rule 7 (e.g. `MediaSessionService`, receivers, Auto/Wear, widgets) requires a decision proving the OS contract fails under NDK/JNI, it stays off the audio/render hot path, Java stays stateless, and which Rust workaround it deletes.
 2. **AP/streaming gate (roadmap P4):** reverse-engineered AP/spclient/Connect work violates Spotify Developer Terms (no reverse engineering; no mimicking core UX without written permission) and risks the user's account. First step is always the spike: prove `request_audio_key` returns a key for the owner's real account. `audio key error 0 1` (accounts without eSDK-v1 playback in the last year) = stop, no workaround exists. No spclient/Connect/AAC investment before the spike passes.
 3. **New closed-feature claims:** lyrics, downloads/offline DRM, AI DJ, Daylist/Wrapped/Jam/Blend, Canvas/video licensing, audiobook hours — if there is no public API, say so and do not fake it with scraped or demo substitutes (Rule 1).
 4. **Distribution claims:** Personal tier (owner + 5) vs. Business tier (registered business + KYB). No copy or docs may imply Play Store/public release works on Personal tier.

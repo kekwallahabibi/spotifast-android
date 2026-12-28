@@ -1,12 +1,15 @@
 //! `cargo xtask build-apk`: build, package, align and sign the debug APK.
 //!
 //! Pipeline: cross-compile `libspotifast.so` for `arm64-v8a` (and `x86_64`),
-//! link the manifest against `android.jar` with `aapt2`, inject the libraries
-//! uncompressed with the pure-Rust [`crate::zip_writer`], page-align with
-//! `zipalign -P 16`, and sign/verify with `apksigner`.
+//! compile the thin Java bridge under `crates/spotifast-android/java/` with
+//! `javac` and dex it with `d8`, link the manifest against `android.jar` with
+//! `aapt2`, inject `classes.dex` and the libraries uncompressed with the
+//! pure-Rust [`crate::zip_writer`], page-align with `zipalign -P 16`, and
+//! sign/verify with `apksigner`.
 
 use crate::verify::android_sdk;
 use crate::zip_writer;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +26,9 @@ const MIN_SDK: &str = "26";
 const TARGET_SDK: &str = "35";
 
 const PACKAGE: &str = "spotifast-android";
+/// Thin Java bridge sources (AGENTS.md Rule 7); the only `.java` allowed.
+const JAVA_BRIDGE_DIR: &str = "crates/spotifast-android/java";
+const DEX_NAME: &str = "classes.dex";
 const LIB_NAME: &str = "libspotifast.so";
 const ARM64_TRIPLE: &str = "aarch64-linux-android";
 const X86_64_TRIPLE: &str = "x86_64-linux-android";
@@ -89,6 +95,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Some(build_android_lib(&root, &tools, X86_64_TRIPLE)?)
     };
 
+    // 1b. Compile and dex the Java bridge. Fails loudly when the sources,
+    //     javac or d8 are missing: an APK without classes.dex would ship a
+    //     NativeBridge the Rust host cannot instantiate.
+    let dex_path = build_java_bridge(&root, &tools, &apk_dir)?;
+
     // 2. Compile android/res, then link the manifest (and android.jar
     //    resources) into a bare APK. `-R` takes a compiled resource unit, not
     //    a raw directory, so the resource dir is compiled to a zip first.
@@ -121,7 +132,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .arg(&unsigned),
     )?;
 
-    // 3. Inject the shared objects uncompressed with the pure-Rust writer.
+    // 3. Inject classes.dex and the shared objects uncompressed with the
+    //    pure-Rust writer.
+    let dex_bytes =
+        fs::read(&dex_path).map_err(|error| format!("read {}: {error}", dex_path.display()))?;
     let arm64_bytes =
         fs::read(&arm64_so).map_err(|error| format!("read {}: {error}", arm64_so.display()))?;
     let x86_64_bytes = match &x86_64_so {
@@ -130,14 +144,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
-    let mut entries: Vec<(&str, &[u8])> = vec![("lib/arm64-v8a/libspotifast.so", &arm64_bytes)];
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        (DEX_NAME, &dex_bytes),
+        ("lib/arm64-v8a/libspotifast.so", &arm64_bytes),
+    ];
     if let Some(bytes) = &x86_64_bytes {
         entries.push(("lib/x86_64/libspotifast.so", bytes));
     }
     let raw =
         fs::read(&unsigned).map_err(|error| format!("read {}: {error}", unsigned.display()))?;
     let injected = zip_writer::inject_stored_files(&raw, &entries)
-        .map_err(|error| format!("inject native libraries: {error}"))?;
+        .map_err(|error| format!("inject dex and native libraries: {error}"))?;
     let injected_path = apk_dir.join("unsigned-injected.apk");
     fs::write(&injected_path, &injected)
         .map_err(|error| format!("write {}: {error}", injected_path.display()))?;
@@ -219,6 +236,128 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let size = fs::metadata(&signed).map(|meta| meta.len()).unwrap_or(0);
     println!("==> APK ready: {} ({size} bytes)", signed.display());
+    Ok(())
+}
+
+/// `javac` discovery: `$JAVAC`, then `/usr/bin/javac`, then `PATH`.
+fn javac_path() -> PathBuf {
+    if let Some(value) = env::var_os("JAVAC").filter(|value| !value.is_empty()) {
+        return PathBuf::from(value);
+    }
+    let system = PathBuf::from("/usr/bin/javac");
+    if system.exists() {
+        return system;
+    }
+    PathBuf::from("javac")
+}
+
+/// Compiles `crates/spotifast-android/java/**/*.java` against `android.jar`
+/// and dexes the result to `target/apk/classes.dex`.
+fn build_java_bridge(root: &Path, tools: &Toolchain, apk_dir: &Path) -> Result<PathBuf, String> {
+    let java_dir = root.join(JAVA_BRIDGE_DIR);
+    if !java_dir.is_dir() {
+        return Err(format!(
+            "missing Java bridge directory {} (thin .java bridge is required)",
+            java_dir.display()
+        ));
+    }
+    let mut sources = Vec::new();
+    collect_source_files(&java_dir, "java", &mut sources)?;
+    if sources.is_empty() {
+        return Err(format!(
+            "no .java files under {} (Java bridge missing; refusing to build an APK without classes.dex)",
+            java_dir.display()
+        ));
+    }
+
+    // Start from a clean class dir so a deleted bridge source cannot leave
+    // stale .class files behind for d8 to pick up.
+    let classes_dir = apk_dir.join("java-classes");
+    if classes_dir.exists() {
+        fs::remove_dir_all(&classes_dir)
+            .map_err(|error| format!("remove {}: {error}", classes_dir.display()))?;
+    }
+    fs::create_dir_all(&classes_dir)
+        .map_err(|error| format!("create {}: {error}", classes_dir.display()))?;
+    run_command(
+        Command::new(javac_path())
+            .arg("--release")
+            .arg("8")
+            .arg("-cp")
+            .arg(&tools.android_jar)
+            .arg("-d")
+            .arg(&classes_dir)
+            .args(&sources),
+    )?;
+
+    let mut classes = Vec::new();
+    collect_source_files(&classes_dir, "class", &mut classes)?;
+    if classes.is_empty() {
+        return Err(format!(
+            "javac produced no .class files under {}",
+            classes_dir.display()
+        ));
+    }
+
+    let d8 = tools.tool("d8");
+    if !d8.exists() {
+        return Err(format!(
+            "missing d8 {} (install Android SDK build-tools {BUILD_TOOLS_VERSION})",
+            d8.display()
+        ));
+    }
+    // d8 35.0.0 rejects a bare `.dex` file as --output ("must be a .zip/.jar
+    // or an existing directory"), so dex into the apk dir and read
+    // classes.dex back out of it.
+    let dex_path = apk_dir.join(DEX_NAME);
+    for stale in [DEX_NAME, "classes2.dex"] {
+        let stale_path = apk_dir.join(stale);
+        if stale_path.exists() {
+            fs::remove_file(&stale_path)
+                .map_err(|error| format!("remove {}: {error}", stale_path.display()))?;
+        }
+    }
+    run_command(
+        Command::new(&d8)
+            .arg("--lib")
+            .arg(&tools.android_jar)
+            .arg("--min-api")
+            .arg(MIN_SDK)
+            .arg("--output")
+            .arg(apk_dir)
+            .args(&classes),
+    )?;
+    if !dex_path.exists() {
+        return Err(format!("d8 did not produce {}", dex_path.display()));
+    }
+    if apk_dir.join("classes2.dex").exists() {
+        return Err(
+            "d8 produced multiple dex files; the Java bridge must stay a single classes.dex"
+                .to_string(),
+        );
+    }
+    Ok(dex_path)
+}
+
+/// Recursively collects files under `dir` whose extension matches, sorted.
+fn collect_source_files(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("read directory {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read directory {}: {error}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| format!("stat {}: {error}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink not allowed under {}", path.display()));
+        }
+        if meta.is_dir() {
+            collect_source_files(&path, extension, out)?;
+        } else if path.extension().is_some_and(|ext| ext == extension) {
+            out.push(path);
+        }
+    }
+    out.sort();
     Ok(())
 }
 

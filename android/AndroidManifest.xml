@@ -19,7 +19,7 @@
         android:label="Spotifast"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:hasCode="false"
+        android:hasCode="true"
         android:extractNativeLibs="false"
         android:usesCleartextTraffic="false">
 
