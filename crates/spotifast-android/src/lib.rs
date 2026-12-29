@@ -1,9 +1,10 @@
 //! Spotifast Android native entry point (`libspotifast.so`).
 //!
-//! Pure-Rust `android.app.NativeActivity` host with zero Java/Kotlin:
-//! raw NDK FFI ([`ffi`]), an EGL/GLES 3.0 batched renderer
-//! ([`egl_gles3`]), a low-latency AAudio sink ([`aaudio_sink`]), and raw
-//! JNI helpers ([`jni`]) for browser intents and the soft keyboard.
+//! `android.app.NativeActivity` host: raw NDK FFI ([`ffi`]), an
+//! EGL/GLES 3.0 batched renderer ([`egl_gles3`]), a low-latency AAudio
+//! sink ([`aaudio_sink`]), and raw JNI helpers ([`jni`]) for browser
+//! intents and the thin stateless Java `NativeBridge` (native text fields
+//! and window-inset callbacks; Java holds no state beyond its views).
 //!
 //! On Android this crate exports `ANativeActivity_onCreate`, spawns a
 //! dedicated event/render thread driven by `ALooper_pollOnce`, and routes
@@ -19,19 +20,14 @@ pub mod jni;
 
 #[cfg(any(target_os = "android", test))]
 use spotifast_ui::app::SpotifastApp;
-use spotifast_ui::app::{ClipboardText, InputEvent, PlatformAction};
-
-#[cfg(any(target_os = "android", test))]
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use spotifast_ui::app::{InputEvent, PlatformAction, TextFieldId};
+use std::sync::Mutex;
 
 use ffi::{
-    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_COMMA,
-    AKEYCODE_DEL, AKEYCODE_DPAD_LEFT, AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_EQUALS,
-    AKEYCODE_FORWARD_DEL, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS, AKEYCODE_MOVE_END,
-    AKEYCODE_MOVE_HOME, AKEYCODE_NUMPAD_ENTER, AKEYCODE_PASTE, AKEYCODE_PERIOD,
-    AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON, AKEYCODE_SLASH, AKEYCODE_SPACE, AKEYCODE_V,
-    AKEYCODE_X, AKEY_EVENT_ACTION_DOWN, AMETA_CTRL_MASK, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
+    AKEYCODE_0, AKEYCODE_A, AKEYCODE_APOSTROPHE, AKEYCODE_BACK, AKEYCODE_COMMA, AKEYCODE_DEL,
+    AKEYCODE_ENTER, AKEYCODE_EQUALS, AKEYCODE_GRAVE, AKEYCODE_LEFT_BRACKET, AKEYCODE_MINUS,
+    AKEYCODE_NUMPAD_ENTER, AKEYCODE_PERIOD, AKEYCODE_RIGHT_BRACKET, AKEYCODE_SEMICOLON,
+    AKEYCODE_SLASH, AKEYCODE_SPACE, AKEY_EVENT_ACTION_DOWN, AMETA_SHIFT_LEFT_ON, AMETA_SHIFT_ON,
     AMETA_SHIFT_RIGHT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
     AMOTION_EVENT_ACTION_MASK, AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_POINTER_DOWN,
     AMOTION_EVENT_ACTION_POINTER_UP, AMOTION_EVENT_ACTION_UP,
@@ -93,94 +89,44 @@ pub fn keycode_to_char(keycode: i32, shift: bool) -> Option<char> {
 }
 
 /// Converts a key event (action + keycode + meta state) into a UI input
-/// event: `KEYCODE_BACK` → [`InputEvent::BackKey`], `KEYCODE_DEL` →
-/// [`InputEvent::Backspace`], `KEYCODE_ENTER` / `NUMPAD_ENTER` →
-/// [`InputEvent::TextInput('\n')`], Ctrl+V / `KEYCODE_PASTE` →
-/// [`InputEvent::PasteRequest`], Ctrl+C/X/A → copy/cut/select-all requests,
-/// `DPAD_LEFT/RIGHT` + `MOVE_HOME/END` → caret moves (Shift extends the
-/// selection), `FORWARD_DEL` → [`InputEvent::DeleteForward`], printable
-/// keycodes → [`InputEvent::TextInput`]. Key-up events produce nothing.
+/// event for the hardware-keyboard/headless path: `KEYCODE_BACK` →
+/// [`InputEvent::BackKey`], `KEYCODE_DEL` → [`InputEvent::Backspace`],
+/// `KEYCODE_ENTER` / `NUMPAD_ENTER` → [`InputEvent::TextInput('\n')`],
+/// printable keycodes → [`InputEvent::TextInput`]. Key-up events produce
+/// nothing.
+///
+/// While a native text field is shown the host consumes key events before
+/// they reach this function (the `EditText` owns them) — except BACK, which
+/// [`host_forwards_key`] forwards so the IME-hidden limbo keeps a Back
+/// escape — so clipboard and caret shortcuts need no mapping here:
+/// Ctrl+letter simply types the letter when no native field is shown, and
+/// DPAD/Home/End/forward-delete produce nothing.
 pub fn key_event_to_input(action: i32, keycode: i32, meta_state: i32) -> Option<InputEvent> {
     // Only a real key press is interpreted. `ACTION_MULTIPLE` carries IME
-    // `commitText` bursts whose characters the NDK does not expose
-    // (R-AND-9): never guess them from keycodes.
+    // `commitText` bursts whose characters the NDK does not expose:
+    // never guess them from keycodes.
     if action != AKEY_EVENT_ACTION_DOWN {
         return None;
     }
     let shift = meta_state & (AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON | AMETA_SHIFT_RIGHT_ON) != 0;
-    let ctrl = meta_state & AMETA_CTRL_MASK != 0;
     match keycode {
         AKEYCODE_BACK => Some(InputEvent::BackKey),
         AKEYCODE_DEL => Some(InputEvent::Backspace),
         AKEYCODE_ENTER | AKEYCODE_NUMPAD_ENTER => Some(InputEvent::TextInput('\n')),
-        // Explicit paste only: the clipboard is read on the UI thread when
-        // the request is handled, never polled here.
-        AKEYCODE_PASTE => Some(InputEvent::PasteRequest),
-        AKEYCODE_V if ctrl => Some(InputEvent::PasteRequest),
-        // Explicit copy/cut/select-all only: the write runs on the UI thread
-        // when the UI emits WriteClipboard, never polled here.
-        AKEYCODE_C if ctrl => Some(InputEvent::CopyRequest),
-        AKEYCODE_X if ctrl => Some(InputEvent::CutRequest),
-        AKEYCODE_A if ctrl => Some(InputEvent::SelectAllRequest),
-        // Hardware-keyboard caret keys; Shift extends the selection.
-        AKEYCODE_DPAD_LEFT => Some(InputEvent::CursorLeft {
-            extend_selection: shift,
-        }),
-        AKEYCODE_DPAD_RIGHT => Some(InputEvent::CursorRight {
-            extend_selection: shift,
-        }),
-        AKEYCODE_MOVE_HOME => Some(InputEvent::CursorHome {
-            extend_selection: shift,
-        }),
-        AKEYCODE_MOVE_END => Some(InputEvent::CursorEnd {
-            extend_selection: shift,
-        }),
-        AKEYCODE_FORWARD_DEL => Some(InputEvent::DeleteForward),
         _ => keycode_to_char(keycode, shift).map(InputEvent::TextInput),
     }
 }
 
-/// Resolves a paste request against the platform clipboard.
+/// Whether the host forwards a key event to the UI instead of consuming it
+/// for the native `EditText`.
 ///
-/// Returns the atomic [`InputEvent::PasteText`] for a non-empty clipboard, or
-/// `None` when the clipboard is empty/unavailable. The text is capped at
-/// [`jni::MAX_CLIPBOARD_BYTES`] on a character boundary and never logged.
-pub fn resolve_paste(clipboard: &mut impl jni::ClipboardSeam) -> Option<InputEvent> {
-    let text = jni::truncate_utf8_bytes(clipboard.read_clipboard()?, jni::MAX_CLIPBOARD_BYTES);
-    if text.is_empty() {
-        None
-    } else {
-        Some(InputEvent::PasteText(ClipboardText::new(text)))
-    }
-}
-
-/// Routes soft-keyboard platform actions through `seam` (returns `true` if
-/// the action was an IME action handled here).
-pub fn dispatch_ime_action(action: &PlatformAction, seam: &mut impl jni::SoftKeyboardSeam) -> bool {
-    match action {
-        PlatformAction::ShowSoftKeyboard => {
-            seam.show_soft_keyboard();
-            true
-        }
-        PlatformAction::HideSoftKeyboard => {
-            seam.hide_soft_keyboard();
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Routes `WriteClipboard` platform actions through `seam` on the main
-/// thread. Returns `true` when the action was a clipboard write (the seam
-/// reports whether the clip was actually set). The text is never logged.
-pub fn dispatch_clipboard_write(
-    action: &PlatformAction,
-    seam: &mut impl jni::ClipboardSeam,
-) -> bool {
-    match action {
-        PlatformAction::WriteClipboard { text, .. } => seam.write_clipboard(text.as_str()),
-        _ => false,
-    }
+/// While a field is shown every key is consumed (the `EditText` owns them;
+/// forwarding would double-input) — except `KEYCODE_BACK`: the first Back
+/// press is taken by the IME (keyboard hides, the field keeps focus), so a
+/// second Back must reach `InputEvent::BackKey` to unfocus/persist/hide;
+/// otherwise the IME-hidden-but-focused limbo has no Back escape.
+pub fn host_forwards_key(shown_field_id: i32, keycode: i32) -> bool {
+    shown_field_id == 0 || keycode == AKEYCODE_BACK
 }
 
 /// Routes `OpenBrowser` platform actions through `seam`. Returns `Some(ok)`
@@ -196,93 +142,13 @@ pub fn dispatch_browser_action(
     }
 }
 
-/// Byte command for the main-thread IME/browser self-pipe: show the keyboard.
-#[cfg(any(target_os = "android", test))]
-const IME_CMD_SHOW: u8 = b'S';
-/// Byte command for the main-thread IME/browser self-pipe: hide the keyboard.
-#[cfg(any(target_os = "android", test))]
-const IME_CMD_HIDE: u8 = b'H';
-/// Byte command for the main-thread IME/browser self-pipe: drain
-/// `pending_browser_urls` and launch `Intent.ACTION_VIEW` on the main UI thread.
-#[cfg(any(target_os = "android", test))]
+/// Byte command for the main-thread self-pipe: drain
+/// `pending_browser_urls` and launch `Intent.ACTION_VIEW` on the main UI
+/// thread. Insets, text-field, and clipboard traffic no longer ride this
+/// pipe: insets arrive from the Java bridge callback and text through the
+/// native callbacks, both enqueued on the event-thread command channel.
+#[cfg(target_os = "android")]
 const IME_CMD_OPEN_BROWSER: u8 = b'B';
-/// Byte command for the main-thread IME/browser self-pipe: re-query window
-/// insets (delayed retry after an IME animation).
-#[cfg(any(target_os = "android", test))]
-const IME_CMD_INSETS: u8 = b'I';
-/// Byte command for the main-thread self-pipe: read the primary clipboard
-/// (explicit paste gesture only) and deliver it as `PasteText`.
-#[cfg(any(target_os = "android", test))]
-const IME_CMD_PASTE: u8 = b'P';
-/// Byte command for the main-thread self-pipe: write the pending clipboard
-/// slot (explicit Copy/Cut only). The text itself travels through the
-/// shared slot, never through the 1-byte pipe, and is never logged.
-#[cfg(any(target_os = "android", test))]
-const IME_CMD_WRITE_CLIPBOARD: u8 = b'W';
-
-/// Collapses a drained batch of IME pipe bytes to the last request
-/// (`None` when the batch held no command).
-#[cfg(any(target_os = "android", test))]
-fn coalesce_ime_bytes(bytes: &[u8]) -> Option<bool> {
-    let mut latest = None;
-    for &byte in bytes {
-        match byte {
-            IME_CMD_SHOW => latest = Some(true),
-            IME_CMD_HIDE => latest = Some(false),
-            _ => {}
-        }
-    }
-    latest
-}
-
-/// Watches the observed IME inset and schedules periodic inset re-queries
-/// while the keyboard was last seen visible.
-///
-/// A system-initiated hide (back gesture consumed by the IME) may deliver no
-/// callback at all, so the event loop pokes the main-thread inset query once
-/// per interval until a query reports the IME hidden.
-#[derive(Debug)]
-pub struct ImeInsetWatch {
-    visible: bool,
-    next_poll: Instant,
-}
-
-impl ImeInsetWatch {
-    /// Interval between safety re-queries while the IME is visible.
-    pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-    pub fn new() -> Self {
-        Self {
-            visible: false,
-            next_poll: Instant::now(),
-        }
-    }
-
-    /// Records the latest observed IME inset (dp); a show arms the timer and
-    /// a hide stops it.
-    pub fn observe(&mut self, ime_bottom: f32, now: Instant) {
-        let visible = ime_bottom > 0.0;
-        if visible && !self.visible {
-            self.next_poll = now + Self::POLL_INTERVAL;
-        }
-        self.visible = visible;
-    }
-
-    /// True when the periodic re-query is due; schedules the next one.
-    pub fn poll_due(&mut self, now: Instant) -> bool {
-        if !self.visible || now < self.next_poll {
-            return false;
-        }
-        self.next_poll = now + Self::POLL_INTERVAL;
-        true
-    }
-}
-
-impl Default for ImeInsetWatch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Converts a masked motion action plus pointer position into a UI input
 /// event. `CANCEL` maps to [`InputEvent::PointerCancel`]: the gesture is over
@@ -396,6 +262,232 @@ pub fn window_insets_to_dp(insets: jni::WindowInsets, density: f32) -> Option<Pl
     })
 }
 
+/// Converts bridge insets (physical px) to dp [`PlatformInsets`].
+///
+/// `ime_bottom` counts only while the IME is visible (the bridge reports
+/// `0`/hidden otherwise); a non-positive or non-finite `density` yields
+/// `None` so the caller ignores the event entirely.
+pub fn native_insets_to_platform(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    ime_bottom: i32,
+    ime_visible: bool,
+    density: f32,
+) -> Option<PlatformInsets> {
+    window_insets_to_dp(
+        jni::WindowInsets {
+            left,
+            top,
+            right,
+            bottom,
+            ime_bottom: if ime_visible { ime_bottom } else { 0 },
+        },
+        density,
+    )
+}
+
+/// Converts a dp (logical px) value to physical px at `density` (rounded,
+/// clamped to `>= 0`). A non-finite value or density yields `0`.
+pub fn dp_to_px(value_dp: f32, density: f32) -> i32 {
+    if !value_dp.is_finite() || !density.is_finite() || density <= 0.0 {
+        return 0;
+    }
+    let px = (value_dp * density).round();
+    if !px.is_finite() {
+        0
+    } else {
+        px.clamp(0.0, i32::MAX as f32) as i32
+    }
+}
+
+/// `InputType` / IME options for `field`'s `EditText` (constants verified
+/// against `android.jar`): the Client ID is a single-line secret-like text
+/// with no suggestions and a Done action; Search is plain text with a
+/// Search action.
+pub fn native_text_field_input(field: TextFieldId) -> (i32, i32) {
+    match field {
+        TextFieldId::ClientId => (
+            jni::INPUT_TYPE_CLASS_TEXT | jni::INPUT_TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            jni::IME_ACTION_DONE,
+        ),
+        TextFieldId::Search => (jni::INPUT_TYPE_CLASS_TEXT, jni::IME_ACTION_SEARCH),
+    }
+}
+
+/// Native text-field geometry in physical px, as sent to the bridge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeGeometryPx {
+    pub field: TextFieldId,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub text_size_px: f32,
+    pub text_color_argb: u32,
+}
+
+/// Converts the UI's dp geometry tuple (`field, x, y, w, h, text_size_dp,
+/// text_color_argb`) to [`NativeGeometryPx`] at `density`.
+pub fn to_native_geometry_px(
+    geometry_dp: (TextFieldId, f32, f32, f32, f32, f32, u32),
+    density: f32,
+) -> NativeGeometryPx {
+    let (field, x, y, w, h, text_size_dp, text_color_argb) = geometry_dp;
+    NativeGeometryPx {
+        field,
+        x: dp_to_px(x, density),
+        y: dp_to_px(y, density),
+        w: dp_to_px(w, density),
+        h: dp_to_px(h, density),
+        text_size_px: if text_size_dp.is_finite() && density.is_finite() && density > 0.0 {
+            text_size_dp * density
+        } else {
+            0.0
+        },
+        text_color_argb,
+    }
+}
+
+/// One bridge operation decided by [`plan_native_sync`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NativeSyncPlan {
+    /// Nothing changed.
+    None,
+    /// The field was unfocused: hide `field`.
+    Hide { field: TextFieldId },
+    /// Show `geometry`'s field (new field, or same field with new style).
+    Show { geometry: NativeGeometryPx },
+    /// Same field, same style, rect changed: move the shown field.
+    UpdateRect { geometry: NativeGeometryPx },
+}
+
+/// Diffs the last-sent geometry against the UI's current geometry. This is
+/// the only geometry sync: a rect-only change updates the rect, a field or
+/// style change re-shows, losing focus hides.
+pub fn plan_native_sync(
+    last: Option<&NativeGeometryPx>,
+    current: Option<&NativeGeometryPx>,
+) -> NativeSyncPlan {
+    match (last, current) {
+        (None, None) => NativeSyncPlan::None,
+        (Some(sent), None) => NativeSyncPlan::Hide { field: sent.field },
+        (None, Some(geometry)) => NativeSyncPlan::Show {
+            geometry: *geometry,
+        },
+        (Some(sent), Some(geometry)) => {
+            if sent == geometry {
+                NativeSyncPlan::None
+            } else if sent.field == geometry.field
+                && sent.text_size_px == geometry.text_size_px
+                && sent.text_color_argb == geometry.text_color_argb
+            {
+                NativeSyncPlan::UpdateRect {
+                    geometry: *geometry,
+                }
+            } else {
+                NativeSyncPlan::Show {
+                    geometry: *geometry,
+                }
+            }
+        }
+    }
+}
+
+/// True when the physical point `(x, y)` lies inside `rect_px`
+/// (`left < right`/`top < bottom` edges exclusive at the far side).
+pub fn point_in_rect(x: f32, y: f32, rect_px: (i32, i32, i32, i32)) -> bool {
+    let (left, top, right, bottom) = rect_px;
+    x >= left as f32 && x < right as f32 && y >= top as f32 && y < bottom as f32
+}
+
+/// Decides whether a motion event is consumed by the shown native field.
+///
+/// Returns `(consume, gesture_in_field)`: a down inside the field rect
+/// starts a consumed gesture that runs until up/cancel; every other event
+/// of that gesture is consumed too, while events of a gesture that began
+/// outside the rect stay forwarded (tap-away unfocuses in the UI).
+/// `rect_px` is `None` when no native field is shown.
+pub fn native_field_consumes_motion(
+    masked_action: i32,
+    x: f32,
+    y: f32,
+    rect_px: Option<(i32, i32, i32, i32)>,
+    gesture_in_field: bool,
+) -> (bool, bool) {
+    match masked_action {
+        AMOTION_EVENT_ACTION_DOWN => match rect_px {
+            Some(rect) if point_in_rect(x, y, rect) => (true, true),
+            _ => (false, false),
+        },
+        AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_CANCEL => (gesture_in_field, false),
+        _ => (gesture_in_field, gesture_in_field),
+    }
+}
+
+type ShownFieldState = (i32, (i32, i32, i32, i32));
+
+/// Native-field visibility shared with the main thread's input callback:
+/// the event thread publishes the shown field id and its px rect under a
+/// single mutex so the input callback never sees torn state.
+pub struct SharedShownNativeField {
+    shown: Mutex<Option<ShownFieldState>>,
+}
+
+impl SharedShownNativeField {
+    pub fn new() -> Self {
+        Self {
+            shown: Mutex::new(None),
+        }
+    }
+
+    /// Marks `geometry`'s field and rect as shown.
+    pub fn publish(&self, geometry: &NativeGeometryPx) {
+        if let Ok(mut shown) = self.shown.lock() {
+            *shown = Some((
+                geometry.field.id(),
+                (
+                    geometry.x,
+                    geometry.y,
+                    geometry.x.saturating_add(geometry.w),
+                    geometry.y.saturating_add(geometry.h),
+                ),
+            ));
+        }
+    }
+
+    /// Marks no native field as shown.
+    pub fn clear(&self) {
+        if let Ok(mut shown) = self.shown.lock() {
+            *shown = None;
+        }
+    }
+
+    /// 0 when no native field is shown, else the shown field's pinned id.
+    pub fn shown_field_id(&self) -> i32 {
+        self.shown
+            .lock()
+            .ok()
+            .and_then(|shown| shown.map(|(id, _)| id))
+            .unwrap_or(0)
+    }
+
+    /// Shown field rect as `(left, top, right, bottom)` px, if any.
+    pub fn rect_px(&self) -> Option<(i32, i32, i32, i32)> {
+        self.shown
+            .lock()
+            .ok()
+            .and_then(|shown| shown.map(|(_, rect)| rect))
+    }
+}
+
+impl Default for SharedShownNativeField {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// True when `uri` is exactly a `spotifast://callback` OAuth redirect.
 ///
 /// The suffix must be empty or start the query/fragment, so a lookalike host
@@ -505,193 +597,209 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     }
 }
 
-/// Orders input events behind an in-flight explicit paste: events that arrive
-/// between the paste request and its clipboard result are deferred and later
-/// replayed in FIFO order. Released by `Command::PasteResolved` on success or
-/// by [`Self::on_read_dispatch_failed`] if the self-pipe write itself failed.
+/// Event-thread native-field state: the last geometry sent to the bridge,
+/// the shown field, and the last text seen per field (from bridge callbacks
+/// and `SetNativeTextFieldText` actions). The cached text seeds `showField`
+/// when the UI shows a field without a preceding set-text action; a
+/// `SetNativeTextFieldText` emitted alongside a show overwrites it on the
+/// same UI-thread turn.
 #[cfg(any(target_os = "android", test))]
 #[derive(Default)]
-struct PasteInputGate {
-    pending: bool,
-    deferred: VecDeque<InputEvent>,
-    /// Paste results retired by `clear` while their read was in flight: the
-    /// next N `PasteText` inputs and N `PasteResolved` completions belong to
-    /// retired reads and must be dropped without releasing a newer gate.
-    retired_texts: usize,
-    retired_resolutions: usize,
+struct NativeFieldHostState {
+    last: Option<NativeGeometryPx>,
+    shown: Option<TextFieldId>,
+    client_id_text: String,
+    search_text: String,
 }
 
 #[cfg(any(target_os = "android", test))]
-impl PasteInputGate {
-    fn is_pending(&self) -> bool {
-        self.pending
-    }
-
-    fn has_deferred(&self) -> bool {
-        !self.deferred.is_empty()
-    }
-
-    fn should_defer(&self, event: &InputEvent) -> bool {
-        // Clipboard write outcomes are platform completions, not user input:
-        // they always deliver immediately so a pending Cut can settle (ack,
-        // failure restore, deferred save) even behind an in-flight paste.
-        self.pending
-            && !matches!(
-                event,
-                InputEvent::PasteText(_)
-                    | InputEvent::ClipboardWriteSucceeded(_)
-                    | InputEvent::ClipboardWriteFailed(_)
-            )
-    }
-
-    fn defer(&mut self, event: InputEvent) {
-        self.deferred.push_back(event);
-    }
-
-    fn note_read_requested(&mut self) {
-        self.pending = true;
-    }
-
-    fn on_paste_resolved(&mut self) {
-        self.pending = false;
-    }
-
-    fn on_read_dispatch_failed(&mut self) {
-        self.pending = false;
-    }
-
-    /// Drops the pending flag and every deferred user-input event (e.g. the
-    /// session changed while a paste was in flight: queued keystrokes must
-    /// not be replayed into the new session). Clipboard write outcomes are
-    /// retained for replay. The in-flight read, if any, is retired: its
-    /// `PasteText` and `PasteResolved` still arrive and are dropped by
-    /// `consume_retired_text` / `consume_retired_resolution`.
-    fn clear(&mut self) {
-        if self.pending {
-            self.retired_texts += 1;
-            self.retired_resolutions += 1;
-        }
-        self.pending = false;
-        self.deferred.retain(|event| {
-            matches!(
-                event,
-                InputEvent::ClipboardWriteSucceeded(_) | InputEvent::ClipboardWriteFailed(_)
-            )
-        });
-    }
-
-    /// Whether this `PasteText` belongs to a retired read (drop it).
-    fn consume_retired_text(&mut self) -> bool {
-        if self.retired_texts > 0 {
-            self.retired_texts -= 1;
-            true
-        } else {
-            false
+impl NativeFieldHostState {
+    fn text_for(&self, field: TextFieldId) -> &str {
+        match field {
+            TextFieldId::ClientId => &self.client_id_text,
+            TextFieldId::Search => &self.search_text,
         }
     }
 
-    /// Whether this `PasteResolved` belongs to a retired read (ignore it; it
-    /// must not release a newer read's gate).
-    fn consume_retired_resolution(&mut self) -> bool {
-        if self.retired_resolutions > 0 {
-            self.retired_resolutions -= 1;
-            // A retired read that returned no text sends its completion
-            // without a preceding PasteText; keep the paired counters in
-            // step so the next real paste is not mistaken for the retired one.
-            self.retired_texts = self.retired_texts.saturating_sub(1);
-            true
-        } else {
-            false
+    fn set_text(&mut self, field: TextFieldId, text: String) {
+        match field {
+            TextFieldId::ClientId => self.client_id_text = text,
+            TextFieldId::Search => self.search_text = text,
         }
-    }
-
-    fn pop_deferred(&mut self) -> Option<InputEvent> {
-        self.deferred.pop_front()
-    }
-
-    fn take_deferred(&mut self) -> Vec<InputEvent> {
-        self.deferred.drain(..).collect()
     }
 }
 
-/// Delivers one input event to the app, updating the long-press tracking and
-/// appending its platform actions. Returns whether the event asked for a
-/// clipboard read (so later input can be deferred behind it).
+/// Shows `geometry`'s field through `seam`, hiding the previously shown
+/// different field first, and publishes the shared shown-state.
 #[cfg(any(target_os = "android", test))]
-fn deliver_input_event(
-    app: &mut SpotifastApp,
-    event: InputEvent,
-    actions: &mut Vec<PlatformAction>,
-    press_since: &mut Option<Instant>,
-    press_handled: &mut bool,
-    now: Instant,
+fn show_native_field(
+    seam: &mut impl jni::NativeTextSeam,
+    state: &mut NativeFieldHostState,
+    shared: &SharedShownNativeField,
+    geometry: NativeGeometryPx,
+) {
+    if let Some(previous) = state.shown {
+        if previous != geometry.field {
+            seam.hide_field(previous);
+        }
+    }
+    let (input_type, ime_options) = native_text_field_input(geometry.field);
+    if seam.show_field(
+        geometry.field,
+        &jni::NativeFieldShow {
+            x_px: geometry.x,
+            y_px: geometry.y,
+            w_px: geometry.w,
+            h_px: geometry.h,
+            text: state.text_for(geometry.field),
+            input_type,
+            ime_options,
+            text_size_px: geometry.text_size_px,
+            text_color_argb: geometry.text_color_argb,
+        },
+    ) {
+        state.last = Some(geometry);
+        state.shown = Some(geometry.field);
+        shared.publish(&geometry);
+    } else {
+        state.last = None;
+        state.shown = None;
+        shared.clear();
+    }
+}
+
+/// Hides the shown native field (both fields when none is tracked, so a
+/// missed show can never strand an `EditText`) and clears shared state only
+/// when the bridge accepted the hide. Returns whether every hide succeeded.
+#[cfg(any(target_os = "android", test))]
+fn hide_native_fields(
+    seam: &mut impl jni::NativeTextSeam,
+    state: &mut NativeFieldHostState,
+    shared: &SharedShownNativeField,
 ) -> bool {
-    let paste_requested = matches!(&event, InputEvent::PasteRequest);
-    // A new press starts a new long-press window, and a release/cancel ends
-    // it, even when one batch carries the whole gesture.
-    match &event {
-        InputEvent::PointerDown { .. } => {
-            *press_since = Some(now);
-            *press_handled = false;
+    let accepted = match state.shown {
+        Some(field) => seam.hide_field(field),
+        None => {
+            let client = seam.hide_field(TextFieldId::ClientId);
+            let search = seam.hide_field(TextFieldId::Search);
+            client && search
         }
-        InputEvent::PointerUp { .. } | InputEvent::PointerCancel => {
-            *press_since = None;
-            *press_handled = false;
-        }
-        _ => {}
+    };
+    if accepted {
+        state.last = None;
+        state.shown = None;
+        shared.clear();
     }
-    let produced = app.handle_input(event);
-    let read_requested = paste_requested
-        || produced
-            .iter()
-            .any(|action| matches!(action, PlatformAction::ReadClipboard));
-    actions.extend(produced);
-    if paste_requested {
-        // Resolved via the IME self-pipe (or serialized fallback).
-        actions.push(PlatformAction::ReadClipboard);
-    }
-    read_requested
+    accepted
 }
 
-/// Delivers one input command and, when the self-pipe is unavailable, runs its
-/// platform actions inline before the next input command (serialized no-pipe
-/// fallback). Returns whether the inline clipboard-read dispatch failed.
+/// Routes native-text platform actions through `seam`. Returns `true` when
+/// the action was a native-text action. Text is never logged.
 #[cfg(any(target_os = "android", test))]
-#[allow(clippy::too_many_arguments)]
-fn deliver_input_command<F>(
-    app: &mut SpotifastApp,
-    event: InputEvent,
-    actions: &mut Vec<PlatformAction>,
-    press_since: &mut Option<Instant>,
-    press_handled: &mut bool,
-    now: Instant,
-    paste_gate: &mut PasteInputGate,
-    ime_write: i32,
-    dispatch_inline: F,
-) -> bool
-where
-    F: FnOnce(&mut SpotifastApp, &[PlatformAction]) -> bool,
-{
-    let read_requested = deliver_input_event(app, event, actions, press_since, press_handled, now);
-    if read_requested && ime_write >= 0 {
-        paste_gate.note_read_requested();
+fn dispatch_native_text_action(
+    action: &PlatformAction,
+    seam: &mut impl jni::NativeTextSeam,
+    state: &mut NativeFieldHostState,
+    shared: &SharedShownNativeField,
+    density: f32,
+) -> bool {
+    match action {
+        PlatformAction::ShowNativeTextField {
+            field,
+            x,
+            y,
+            w,
+            h,
+            text_size_dp,
+            text_color_argb,
+        } => {
+            let geometry = to_native_geometry_px(
+                (*field, *x, *y, *w, *h, *text_size_dp, *text_color_argb),
+                density,
+            );
+            show_native_field(seam, state, shared, geometry);
+            true
+        }
+        PlatformAction::HideNativeTextField => {
+            let _ = hide_native_fields(seam, state, shared);
+            true
+        }
+        PlatformAction::SetNativeTextFieldText {
+            field,
+            text,
+            expected_revision,
+        } => {
+            state.set_text(*field, text.clone());
+            seam.set_field_text(*field, text, *expected_revision);
+            true
+        }
+        _ => false,
     }
-    if ime_write < 0 && !actions.is_empty() {
-        let failed = dispatch_inline(app, actions);
-        actions.clear();
-        return failed;
+}
+
+/// Applies one [`plan_native_sync`] decision through `seam`.
+#[cfg(any(target_os = "android", test))]
+fn apply_native_sync_plan(
+    plan: NativeSyncPlan,
+    seam: &mut impl jni::NativeTextSeam,
+    state: &mut NativeFieldHostState,
+    shared: &SharedShownNativeField,
+) {
+    match plan {
+        NativeSyncPlan::None => {}
+        NativeSyncPlan::Hide { field } => {
+            // Keep state/shared populated on failure so the next sync retries.
+            if seam.hide_field(field) {
+                state.last = None;
+                state.shown = None;
+                shared.clear();
+            }
+        }
+        NativeSyncPlan::Show { geometry } => {
+            show_native_field(seam, state, shared, geometry);
+        }
+        NativeSyncPlan::UpdateRect { geometry } => {
+            if seam.update_field_rect(
+                geometry.field,
+                geometry.x,
+                geometry.y,
+                geometry.w,
+                geometry.h,
+            ) {
+                state.last = Some(geometry);
+                state.shown = Some(geometry.field);
+                shared.publish(&geometry);
+            }
+        }
     }
-    false
+}
+
+/// Polls the UI's focused native-field geometry for this frame, diffs it
+/// against the last-sent geometry, and applies the difference. Called once
+/// per event-loop iteration; this is the only geometry sync.
+#[cfg(any(target_os = "android", test))]
+fn sync_native_field_geometry(
+    app: &SpotifastApp,
+    seam: &mut impl jni::NativeTextSeam,
+    state: &mut NativeFieldHostState,
+    shared: &SharedShownNativeField,
+    density: f32,
+) {
+    let current = app
+        .native_text_field_geometry()
+        .map(|geometry| to_native_geometry_px(geometry, density));
+    let plan = plan_native_sync(state.last.as_ref(), current.as_ref());
+    apply_native_sync_plan(plan, seam, state, shared);
 }
 
 #[cfg(target_os = "android")]
 mod platform {
-    use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp};
+    use spotifast_ui::app::{AuthorizeUrl, InputEvent, PlatformAction, SpotifastApp, TextFieldId};
     use std::collections::VecDeque;
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -702,35 +810,25 @@ mod platform {
     #[cfg(target_os = "android")]
     use crate::jni as jni_helpers;
     use crate::{
-        classify_callback_intent, coalesce_ime_bytes, deliver_input_command, deliver_input_event,
-        gesture_pointer_index, key_event_to_input, motion_action_to_input, nanos_to_ms,
-        resolve_paste, scroll_delta_to_input, CallbackIntent, DeepLinkDedup, GestureStep,
-        ImeInsetWatch, PasteInputGate, PlatformInsets, IME_CMD_HIDE, IME_CMD_INSETS,
-        IME_CMD_OPEN_BROWSER, IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_WRITE_CLIPBOARD,
+        classify_callback_intent, dispatch_native_text_action, gesture_pointer_index,
+        host_forwards_key, key_event_to_input, motion_action_to_input, nanos_to_ms,
+        native_field_consumes_motion, scroll_delta_to_input, sync_native_field_geometry,
+        CallbackIntent, DeepLinkDedup, GestureStep, NativeFieldHostState, SharedShownNativeField,
+        IME_CMD_OPEN_BROWSER,
     };
-    use jni_helpers::ClipboardSeam as _;
 
     /// Self-pipe looper ident ('SWAK').
     const IDENT_WAKE: c_int = 0x5357_414b;
     /// Input-queue looper ident ('SWIN'; value is caller-chosen).
     const IDENT_INPUT: c_int = 0x5357_494e;
-    /// Main-thread IME command pipe looper ident ('SIME').
+    /// Main-thread command pipe looper ident ('SIME'; name kept from when
+    /// the pipe also carried IME/clipboard commands).
     const IDENT_IME: c_int = 0x5349_4d45;
-    /// Upper bound on queued explicit clipboard writes waiting for the
-    /// main-thread callback; oldest are dropped first (last write wins).
-    const MAX_PENDING_CLIPBOARD_WRITES: usize = 8;
     /// Poll timeout (ms) when idle; the self-pipe still wakes us instantly
     /// for commands/input.
     const POLL_TIMEOUT_MS: c_int = 16;
     /// Upper bound on pointers read per motion event into the gesture tracker.
     const MAX_GESTURE_POINTERS: usize = 16;
-    /// Hold time (ms) that turns a still press on a text field into the paste
-    /// gesture (the phone affordance; the IME's own menu is unreadable via
-    /// the NDK, R-AND-9).
-    const LONG_PRESS_PASTE_MS: u64 = 500;
-    /// Delays (ms) of the extra inset queries after an IME show/hide request:
-    /// the keyboard animation settles well after the immediate query.
-    const IME_INSETS_RETRY_DELAYS_MS: [u64; 2] = [120, 400];
 
     #[derive(Debug)]
     enum Command {
@@ -742,13 +840,21 @@ mod platform {
         Resume,
         ConfigChanged,
         Destroy,
-        /// Window insets in dp (converted at the platform boundary): stable
-        /// bars plus the transient IME inset.
-        Insets(PlatformInsets),
+        /// Window insets in px plus density, forwarded from the Java
+        /// bridge's insets callback (listener and animation progress are
+        /// the single insets source; on API < 30 the bridge reports the
+        /// system insets with `ime_visible=false` and the window-resize
+        /// path covers the IME). The event thread converts px -> dp.
+        NativeInsets {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            ime_bottom: i32,
+            ime_visible: bool,
+            density: f32,
+        },
         Input(InputEvent),
-        /// The main thread finished resolving an explicit paste request (with
-        /// or without text): input events that arrived behind it can run now.
-        PasteResolved,
         /// OAuth callback URI delivered by an activity intent.
         DeepLink(String),
         /// A `spotifast://` intent that is not the registered redirect URI.
@@ -802,10 +908,17 @@ mod platform {
         /// Main-thread callback cell for `ime_read` (see [`ImeCallbackSlot`]).
         ime_slot: *mut ImeCallbackSlot,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
-        /// Clipboard writes awaiting the main thread (explicit Copy/Cut only),
-        /// each tagged with its UI sequence id: the event thread pushes, the
-        /// main thread pops in order and writes. Contents are never logged.
-        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
+        /// JNI global ref to the Java `NativeBridge` instance (null when
+        /// bridge creation failed at `on_create`); deleted on destroy
+        /// after the event thread joined.
+        bridge_global: JObject,
+        /// Shown-native-field state published by the event thread and read
+        /// by the main-thread input callback to consume key/motion events.
+        shared_shown: Arc<SharedShownNativeField>,
+        /// Whether the current touch gesture began inside the shown field
+        /// rect (main-thread input-callback state, atomic like
+        /// `active_pointer`).
+        field_gesture: AtomicBool,
         cmd_tx: Sender<Command>,
         thread: Option<std::thread::JoinHandle<()>>,
         input_queue: *mut AInputQueue,
@@ -845,7 +958,8 @@ mod platform {
         wake_read: c_int,
         ime_write: c_int,
         pending_browser_urls: Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>>,
+        bridge_global: usize,
+        shared_shown: Arc<SharedShownNativeField>,
         rx: Receiver<Command>,
         shared: Arc<Mutex<SharedInner>>,
     }
@@ -921,108 +1035,430 @@ mod platform {
         }
     }
 
-    /// Main-thread IME bridge backed by `ime_pipe` (with NDK fallback if the
-    /// pipe could not be created).
-    struct PipeImeSeam {
-        act: *mut ANativeActivity,
-        ime_write: c_int,
+    /// Command sink for one activity instance's `NativeBridge` callbacks.
+    /// Cloned out of the registry on each callback so the lock is never
+    /// held while sending.
+    #[derive(Clone)]
+    struct BridgeSink {
+        sender: Sender<Command>,
+        wake_write: c_int,
     }
 
-    impl jni_helpers::SoftKeyboardSeam for PipeImeSeam {
-        fn show_soft_keyboard(&mut self) {
-            if self.ime_write >= 0 {
-                let byte = [IME_CMD_SHOW];
-                // SAFETY: ime_write is the write end of our O_NONBLOCK pipe,
-                // kept open until cb_on_destroy joins the event thread.
-                let written = unsafe { write(self.ime_write, byte.as_ptr() as *const c_void, 1) };
-                if written == 1 {
-                    return;
-                }
-                log_error("IME pipe write failed; falling back to ANativeActivity");
-            }
-            // SAFETY: act is framework-provided; ANativeActivity_showSoftInput
-            // posts to the main thread internally.
-            unsafe {
-                let _ = jni_helpers::show_soft_keyboard(self.act);
-            }
-        }
+    /// Per-instance bridge-callback sinks, keyed by the bridge global ref.
+    ///
+    /// Owner/lifetime: `on_create` inserts the entry right after creating
+    /// the bridge (before the event thread spawns); `cb_on_destroy`
+    /// removes it before the global ref is deleted and the state is
+    /// reclaimed. A static registry is required because JNI invokes the
+    /// callbacks with only `(env, this)` -- there is no `ANativeActivity`
+    /// to recover the per-instance `AppState` from -- and the entry is
+    /// resolved by `IsSameObject` against each instance's bridge global
+    /// ref, so concurrent activity instances never cross-deliver.
+    static BRIDGE_SINKS: Mutex<Vec<(usize, BridgeSink)>> = Mutex::new(Vec::new());
 
-        fn hide_soft_keyboard(&mut self) {
-            if self.ime_write >= 0 {
-                let byte = [IME_CMD_HIDE];
-                // SAFETY: see show_soft_keyboard.
-                let written = unsafe { write(self.ime_write, byte.as_ptr() as *const c_void, 1) };
-                if written == 1 {
-                    return;
-                }
-                log_error("IME pipe write failed; falling back to ANativeActivity");
-            }
-            // SAFETY: see show_soft_keyboard.
-            unsafe {
-                let _ = jni_helpers::hide_soft_keyboard(self.act);
-            }
-        }
-    }
-
-    /// Clipboard seam backed by the activity's `ClipboardManager`, read on
-    /// the main thread (where the input queue callback runs).
-    struct MainThreadClipboard {
-        env: *mut JEnv,
-        activity: JObject,
-    }
-
-    impl jni_helpers::ClipboardSeam for MainThreadClipboard {
-        fn read_clipboard(&mut self) -> Option<String> {
-            // SAFETY: the input callback runs on the main thread, so env and
-            // the global activity reference are valid for JNI calls here.
-            unsafe { jni_helpers::read_clipboard_text(self.env, self.activity) }
-        }
-
-        fn write_clipboard(&mut self, text: &str) -> bool {
-            // SAFETY: same main-thread contract as read_clipboard.
-            unsafe { jni_helpers::write_clipboard_text(self.env, self.activity, text) }
-        }
-    }
-
-    /// Writes the pending explicit Copy/Cut text to the clipboard on the
-    /// main thread. Returns `true` when there was nothing to write or the
-    /// write succeeded; on failure the UI is told so it can restore the
-    /// field (never logging the text, R-AND-9).
+    /// Finds the sink for the bridge `this` on an in-flight callback.
     ///
     /// # Safety
-    /// Must run on the Android main UI thread while `state` is live.
-    unsafe fn write_pending_clipboard(state: &AppState) -> bool {
-        let pending = match state.pending_clipboard_write.lock() {
-            Ok(mut queue) => queue.pop_front(),
-            Err(_) => {
-                log_error("clipboard write failed: stage=queue_lock_poisoned");
-                // The sequence id is inside the poisoned lock; the UI still
-                // gets a fixed error notice (seq 0 matches no pending write).
-                state.send(Command::Input(InputEvent::ClipboardWriteFailed(0)));
+    /// `env` must be valid for the calling (UI) thread and `this` the
+    /// bridge instance the callback was invoked on.
+    unsafe fn bridge_sink_for(env: *mut JEnv, this: JObject) -> Option<BridgeSink> {
+        if env.is_null() || this.is_null() {
+            return None;
+        }
+        let sinks = BRIDGE_SINKS.lock().ok()?;
+        for (bridge, sink) in sinks.iter() {
+            // SAFETY: env/this validity is the caller's contract; a
+            // registered bridge global ref stays live until its sink is
+            // removed in cb_on_destroy.
+            if unsafe { jni_helpers::is_same_object(env, this, *bridge as JObject) } {
+                return Some(sink.clone());
+            }
+        }
+        None
+    }
+
+    fn remove_bridge_sink(bridge: JObject) {
+        if bridge.is_null() {
+            return;
+        }
+        if let Ok(mut sinks) = BRIDGE_SINKS.lock() {
+            sinks.retain(|(candidate, _)| *candidate != bridge as usize);
+        }
+    }
+
+    /// Enqueues one bridge callback command on the event thread and wakes
+    /// it. Events for an unregistered (already destroyed) bridge are
+    /// dropped. Never calls `SpotifastApp` from the UI thread.
+    ///
+    /// # Safety
+    /// Same contract as [`bridge_sink_for`].
+    unsafe fn enqueue_bridge_command(env: *mut JEnv, this: JObject, command: Command) {
+        // SAFETY: env/this validity is the caller's contract.
+        if let Some(sink) = unsafe { bridge_sink_for(env, this) } {
+            let _ = sink.sender.send(command);
+            wake_pipe(sink.wake_write);
+        }
+    }
+
+    /// Bounded decode of a callback `jstring` (modified UTF-8); a null or
+    /// undecodable string yields an empty one. Never logged.
+    ///
+    /// # Safety
+    /// `env` must be valid for the calling thread and `text` a live
+    /// `jstring` usable from it (or null).
+    unsafe fn decode_native_text(env: *mut JEnv, text: JString) -> String {
+        if env.is_null() || text.is_null() {
+            return String::new();
+        }
+        // SAFETY: env/text validity is the caller's contract.
+        unsafe {
+            let decoded = jni_helpers::jstring_to_string_capped(
+                env,
+                text,
+                jni_helpers::MAX_NATIVE_TEXT_MUTF8_BYTES,
+            );
+            let _ = jni_helpers::clear_pending_exception(env);
+            decoded
+                .map(|text| {
+                    jni_helpers::truncate_utf8_bytes(text, jni_helpers::MAX_NATIVE_TEXT_BYTES)
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    /// `NativeBridge.onTextChanged(int,String,int)` callback.
+    ///
+    /// # Safety
+    /// The JVM invokes this with a valid `env`/`this` and arguments
+    /// matching the registered signature.
+    unsafe extern "system" fn native_on_text_changed(
+        env: *mut JEnv,
+        this: JObject,
+        field_id: c_int,
+        text: JString,
+        revision: c_int,
+    ) {
+        // SAFETY: JVM callback contract per the registered signature.
+        unsafe {
+            let Some(field) = TextFieldId::from_id(field_id) else {
+                return;
+            };
+            let text = decode_native_text(env, text);
+            enqueue_bridge_command(
+                env,
+                this,
+                Command::Input(InputEvent::NativeTextChanged {
+                    field,
+                    text,
+                    revision,
+                }),
+            );
+        }
+    }
+
+    /// `NativeBridge.onTextSubmit(int)` callback.
+    ///
+    /// # Safety
+    /// Same JVM callback contract as [`native_on_text_changed`].
+    unsafe extern "system" fn native_on_text_submit(
+        env: *mut JEnv,
+        this: JObject,
+        field_id: c_int,
+    ) {
+        // SAFETY: JVM callback contract per the registered signature.
+        unsafe {
+            let Some(field) = TextFieldId::from_id(field_id) else {
+                return;
+            };
+            enqueue_bridge_command(
+                env,
+                this,
+                Command::Input(InputEvent::NativeTextSubmit { field }),
+            );
+        }
+    }
+
+    /// `NativeBridge.onTextFocusLost(int,String)` callback.
+    ///
+    /// # Safety
+    /// Same JVM callback contract as [`native_on_text_changed`].
+    unsafe extern "system" fn native_on_text_focus_lost(
+        env: *mut JEnv,
+        this: JObject,
+        field_id: c_int,
+        text: JString,
+    ) {
+        // SAFETY: JVM callback contract per the registered signature.
+        unsafe {
+            let Some(field) = TextFieldId::from_id(field_id) else {
+                return;
+            };
+            let text = decode_native_text(env, text);
+            enqueue_bridge_command(
+                env,
+                this,
+                Command::Input(InputEvent::NativeTextFocusLost { field, text }),
+            );
+        }
+    }
+
+    /// `NativeBridge.onInsets(int,int,int,int,int,boolean,float)` callback.
+    ///
+    /// # Safety
+    /// Same JVM callback contract as [`native_on_text_changed`].
+    unsafe extern "system" fn native_on_insets(
+        env: *mut JEnv,
+        this: JObject,
+        left: c_int,
+        top: c_int,
+        right: c_int,
+        bottom: c_int,
+        ime_bottom: c_int,
+        ime_visible: u8,
+        density: f32,
+    ) {
+        // SAFETY: JVM callback contract per the registered signature.
+        unsafe {
+            enqueue_bridge_command(
+                env,
+                this,
+                Command::NativeInsets {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    ime_bottom,
+                    ime_visible: ime_visible != 0,
+                    density,
+                },
+            );
+        }
+    }
+
+    /// Registers the four native callbacks on `NativeBridge`, constructs
+    /// one instance for `activity`, and returns its JNI global ref (null,
+    /// with the failing stage logged, when any step fails -- the app then
+    /// runs without native text fields rather than crashing). Consumes no
+    /// text; logs carry no field text or URLs.
+    ///
+    /// # Safety
+    /// `env` must be valid for the calling (main) thread and `activity` a
+    /// live ref to the `NativeActivity` instance usable from it.
+    unsafe fn create_native_bridge(env: *mut JEnv, activity: JObject) -> JObject {
+        // SAFETY: env/activity validity is the caller's contract.
+        unsafe {
+            if env.is_null() || activity.is_null() {
+                log_error("native bridge unavailable: stage=null_env_or_activity");
+                return std::ptr::null_mut();
+            }
+            let class = jni_helpers::load_activity_class(
+                env,
+                activity,
+                jni_helpers::NATIVE_BRIDGE_CLASS_DOT,
+            );
+            if class.is_null() {
+                log_error("native bridge unavailable: stage=find_native_bridge_class");
+                return std::ptr::null_mut();
+            }
+            let strings = (
+                CString::new("onTextChanged"),
+                CString::new(jni_helpers::NATIVE_BRIDGE_ON_TEXT_CHANGED_SIG),
+                CString::new("onTextSubmit"),
+                CString::new(jni_helpers::NATIVE_BRIDGE_ON_TEXT_SUBMIT_SIG),
+                CString::new("onTextFocusLost"),
+                CString::new(jni_helpers::NATIVE_BRIDGE_ON_TEXT_FOCUS_LOST_SIG),
+                CString::new("onInsets"),
+                CString::new(jni_helpers::NATIVE_BRIDGE_ON_INSETS_SIG),
+            );
+            let (
+                Ok(changed_name),
+                Ok(changed_sig),
+                Ok(submit_name),
+                Ok(submit_sig),
+                Ok(lost_name),
+                Ok(lost_sig),
+                Ok(insets_name),
+                Ok(insets_sig),
+            ) = strings
+            else {
+                log_error("native bridge unavailable: stage=native_method_strings");
+                jni_helpers::delete_local_ref(env, class);
+                return std::ptr::null_mut();
+            };
+            let methods = [
+                JNINativeMethod {
+                    name: changed_name.as_ptr(),
+                    signature: changed_sig.as_ptr(),
+                    fn_ptr: native_on_text_changed as *mut c_void,
+                },
+                JNINativeMethod {
+                    name: submit_name.as_ptr(),
+                    signature: submit_sig.as_ptr(),
+                    fn_ptr: native_on_text_submit as *mut c_void,
+                },
+                JNINativeMethod {
+                    name: lost_name.as_ptr(),
+                    signature: lost_sig.as_ptr(),
+                    fn_ptr: native_on_text_focus_lost as *mut c_void,
+                },
+                JNINativeMethod {
+                    name: insets_name.as_ptr(),
+                    signature: insets_sig.as_ptr(),
+                    fn_ptr: native_on_insets as *mut c_void,
+                },
+            ];
+            if !jni_helpers::register_natives(env, class, &methods) {
+                log_error("native bridge unavailable: stage=register_native_bridge_methods");
+                jni_helpers::delete_local_ref(env, class);
+                return std::ptr::null_mut();
+            }
+            let ctor = jni_helpers::get_method_id(
+                env,
+                class,
+                "<init>",
+                jni_helpers::NATIVE_BRIDGE_CTOR_SIG,
+            );
+            let instance = if ctor.is_null() {
+                std::ptr::null_mut()
+            } else {
+                jni_helpers::new_object_a(env, class, ctor, &[JValue { l: activity }])
+            };
+            if instance.is_null() {
+                log_error("native bridge unavailable: stage=native_bridge_ctor");
+                jni_helpers::delete_local_ref(env, class);
+                return std::ptr::null_mut();
+            }
+            let global = jni_helpers::new_global_ref(env, instance);
+            jni_helpers::delete_local_ref(env, instance);
+            jni_helpers::delete_local_ref(env, class);
+            if global.is_null() {
+                log_error("native bridge unavailable: stage=native_bridge_global_ref");
+            }
+            global
+        }
+    }
+
+    /// `NativeTextSeam` backed by the Java bridge: attaches the calling
+    /// (event) thread per call; the bridge marshals to the UI thread
+    /// internally. A null bridge (creation failed) drops calls after a
+    /// stage-only log. Text is never logged.
+    struct JavaNativeTextBridge {
+        vm: *mut JavaVm,
+        bridge: JObject,
+    }
+
+    impl JavaNativeTextBridge {
+        fn call(&self, op: &'static str, f: impl FnOnce(*mut JEnv, JObject) -> bool) -> bool {
+            if self.bridge.is_null() {
+                log_error(&format!(
+                    "native text bridge call dropped: stage=bridge_missing op={op}"
+                ));
                 return false;
             }
-        };
-        let Some((seq, text)) = pending else {
-            return true;
-        };
-        let act = state.act;
-        let env = if act.is_null() {
-            std::ptr::null_mut()
-        } else {
-            // SAFETY: caller guarantees `act` is the live activity on this thread.
-            unsafe { (*act).env }
-        };
-        let mut clipboard = MainThreadClipboard {
-            env,
-            activity: state.activity_global,
-        };
-        if clipboard.write_clipboard(&text) {
-            state.send(Command::Input(InputEvent::ClipboardWriteSucceeded(seq)));
-            true
-        } else {
-            log_error("clipboard write failed: stage=set_primary_clip");
-            state.send(Command::Input(InputEvent::ClipboardWriteFailed(seq)));
-            false
+            // SAFETY: vm/bridge come from onCreate; attach is balanced.
+            unsafe {
+                let Some(env) = jni_helpers::attach_current_thread(self.vm) else {
+                    log_error(&format!(
+                        "native text bridge call failed: stage=attach_current_thread op={op}"
+                    ));
+                    return false;
+                };
+                let ok = f(env, self.bridge);
+                jni_helpers::detach_current_thread(self.vm);
+                if !ok {
+                    log_error(&format!(
+                        "native text bridge call failed: stage=jni_invoke op={op}"
+                    ));
+                }
+                ok
+            }
+        }
+    }
+
+    impl jni_helpers::NativeTextSeam for JavaNativeTextBridge {
+        fn show_field(
+            &mut self,
+            field: TextFieldId,
+            show: &jni_helpers::NativeFieldShow<'_>,
+        ) -> bool {
+            self.call("show_field", |env, bridge| {
+                let bounded = jni_helpers::truncate_utf8_bytes(
+                    show.text.to_string(),
+                    jni_helpers::MAX_NATIVE_TEXT_BYTES,
+                );
+                // SAFETY: env/bridge validity per `call`'s attach contract.
+                unsafe {
+                    jni_helpers::show_native_field(
+                        env,
+                        bridge,
+                        field.id(),
+                        show.x_px,
+                        show.y_px,
+                        show.w_px,
+                        show.h_px,
+                        &bounded,
+                        show.input_type,
+                        show.ime_options,
+                        show.text_size_px,
+                        show.text_color_argb as i32,
+                    )
+                }
+            })
+        }
+
+        fn update_field_rect(
+            &mut self,
+            field: TextFieldId,
+            x_px: i32,
+            y_px: i32,
+            w_px: i32,
+            h_px: i32,
+        ) -> bool {
+            self.call("update_field_rect", |env, bridge| {
+                // SAFETY: env/bridge validity per `call`'s attach contract.
+                unsafe {
+                    jni_helpers::update_native_field_rect(
+                        env,
+                        bridge,
+                        field.id(),
+                        x_px,
+                        y_px,
+                        w_px,
+                        h_px,
+                    )
+                }
+            })
+        }
+
+        fn set_field_text(
+            &mut self,
+            field: TextFieldId,
+            text: &str,
+            expected_revision: i32,
+        ) -> bool {
+            self.call("set_field_text", |env, bridge| {
+                let bounded = jni_helpers::truncate_utf8_bytes(
+                    text.to_string(),
+                    jni_helpers::MAX_NATIVE_TEXT_BYTES,
+                );
+                // SAFETY: env/bridge validity per `call`'s attach contract.
+                unsafe {
+                    jni_helpers::set_native_field_text(
+                        env,
+                        bridge,
+                        field.id(),
+                        &bounded,
+                        expected_revision,
+                    )
+                }
+            })
+        }
+
+        fn hide_field(&mut self, field: TextFieldId) -> bool {
+            self.call("hide_field", |env, bridge| {
+                // SAFETY: env/bridge validity per `call`'s attach contract.
+                unsafe { jni_helpers::hide_native_field(env, bridge, field.id()) }
+            })
         }
     }
 
@@ -1153,17 +1589,25 @@ mod platform {
                 }
                 CallbackIntent::Unrelated => {}
             }
-            // Main-thread insets poll; may be None pre-layout and is retried
-            // on resume/resize/content-rect/config callbacks.
-            if let Some(insets) = read_insets_dp(act, (*act).clazz) {
-                if let Err(err) = tx.send(Command::Insets(insets)) {
-                    log_error(&format!("failed to queue window insets: {err}"));
+            // Insets arrive from the Java bridge listener/animation
+            // callbacks (registered in the bridge constructor), enqueued
+            // on this same command channel; no initial poll is needed.
+            let bridge_global = create_native_bridge(env, (*act).clazz);
+            if !bridge_global.is_null() {
+                match BRIDGE_SINKS.lock() {
+                    Ok(mut sinks) => sinks.push((
+                        bridge_global as usize,
+                        BridgeSink {
+                            sender: tx.clone(),
+                            wake_write: fds[1],
+                        },
+                    )),
+                    Err(_) => log_error("native bridge unavailable: stage=sink_lock_poisoned"),
                 }
             }
             let shared = Arc::new(Mutex::new(SharedInner { window: 0 }));
             let pending_browser_urls = Arc::new(Mutex::new(PendingBrowserQueue::default()));
-            let pending_clipboard_write: Arc<Mutex<VecDeque<(u64, String)>>> =
-                Arc::new(Mutex::new(VecDeque::new()));
+            let shared_shown = Arc::new(SharedShownNativeField::new());
             let vm = (*act).vm;
             let activity_global_copy = activity_global;
             let state = Box::new(AppState {
@@ -1175,7 +1619,9 @@ mod platform {
                 ime_read: ime_fds[0],
                 ime_slot: std::ptr::null_mut(),
                 pending_browser_urls: Arc::clone(&pending_browser_urls),
-                pending_clipboard_write: Arc::clone(&pending_clipboard_write),
+                bridge_global,
+                shared_shown: Arc::clone(&shared_shown),
+                field_gesture: AtomicBool::new(false),
                 cmd_tx: tx,
                 thread: None,
                 input_queue: std::ptr::null_mut(),
@@ -1212,7 +1658,7 @@ mod platform {
                 };
                 if added != 1 {
                     // Without a registered fd the pipe would never be drained:
-                    // fall back to ANativeActivity IME / event-thread browser open.
+                    // fall back to event-thread browser open.
                     log_error("main-looper pipe fd registration failed; disabling pipe");
                     close(ime_fds[0]);
                     close(ime_fds[1]);
@@ -1231,7 +1677,8 @@ mod platform {
                 wake_read: fds[0],
                 ime_write,
                 pending_browser_urls,
-                pending_clipboard_write,
+                bridge_global: bridge_global as usize,
+                shared_shown,
                 rx,
                 shared,
             };
@@ -1272,7 +1719,6 @@ mod platform {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
-                send_insets_query(act, state);
                 state.send(Command::Resume);
             }
         }
@@ -1327,12 +1773,17 @@ mod platform {
             // SAFETY: raw came from Box::into_raw in on_create and the slot
             // is nulled above, so this is the single reclaim.
             let mut state = Box::from_raw(raw);
+            // No bridge callback may enqueue after this point; the global
+            // ref itself is deleted below, after the event thread joined
+            // (it may still be calling into the bridge until then).
+            remove_bridge_sink(state.bridge_global);
             state.send(Command::Destroy);
             if let Some(handle) = state.thread.take() {
                 let _ = handle.join();
             }
             let env = (*act).env;
             if !env.is_null() {
+                jni_helpers::delete_global_ref(env, state.bridge_global);
                 jni_helpers::delete_global_ref(env, state.activity_global);
             }
             // Event thread has exited: detach the main-thread IME fd before
@@ -1372,10 +1823,6 @@ mod platform {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
-                // Focus changes accompany IME show/hide (dialog, task switch,
-                // keyboard dismissal), so re-query the insets in both
-                // directions: a stale keyboard inset must never survive.
-                send_insets_query(act, state);
                 if has_focus != 0 {
                     state.send(Command::RedrawNeeded);
                 }
@@ -1404,8 +1851,6 @@ mod platform {
         // SAFETY: act/window are framework-provided.
         unsafe {
             if let Some(state) = state_from(act) {
-                // Retry point: root insets may only exist after layout.
-                send_insets_query(act, state);
                 state.send(Command::WindowResized(window as usize));
             }
         }
@@ -1476,7 +1921,10 @@ mod platform {
         }
     }
 
-    unsafe extern "C" fn cb_on_content_rect_changed(act: *mut ANativeActivity, rect: *const ARect) {
+    unsafe extern "C" fn cb_on_content_rect_changed(
+        _act: *mut ANativeActivity,
+        rect: *const ARect,
+    ) {
         if !rect.is_null() {
             // SAFETY: rect is a valid framework-provided pointer.
             let rect = unsafe { &*rect };
@@ -1485,24 +1933,15 @@ mod platform {
                 rect.left, rect.top, rect.right, rect.bottom
             ));
         }
-        // Geometry changed: retry the insets poll (may have been null
-        // pre-layout) on this main-thread callback.
-        // SAFETY: act is framework-provided with our instance attached.
-        unsafe {
-            if let Some(state) = state_from(act) {
-                send_insets_query(act, state);
-            }
-        }
     }
 
     unsafe extern "C" fn cb_on_configuration_changed(act: *mut ANativeActivity) {
         // SAFETY: act is framework-provided with our instance attached.
         unsafe {
             if let Some(state) = state_from(act) {
-                // Rotation/density change: refresh insets here (main
-                // thread) and let the event thread re-query density and
-                // resize with the new dpi + a redraw.
-                send_insets_query(act, state);
+                // Rotation/density change: the event thread re-queries
+                // density and resizes with the new dpi + a redraw; insets
+                // arrive again from the bridge listener.
                 state.send(Command::ConfigChanged);
             }
         }
@@ -1518,11 +1957,11 @@ mod platform {
         }
     }
 
-    /// ALooper callback on the MAIN UI thread for soft-keyboard and
-    /// browser-open requests sent from the event thread via `ime_pipe`. Runs
-    /// `WindowInsetsController` / `InputMethodManager` and
-    /// `Activity.startActivity(Intent.ACTION_VIEW)` strictly on the UI thread
-    /// (zero Java, zero DEX).
+    /// ALooper callback on the MAIN UI thread for browser-open requests
+    /// sent from the event thread via the main-thread pipe. Runs
+    /// `Activity.startActivity(Intent.ACTION_VIEW)` strictly on the UI
+    /// thread. (IME visibility, insets, and text fields moved to the Java
+    /// bridge callbacks, which enqueue on the command channel directly.)
     unsafe extern "C" fn ime_callback(fd: c_int, _events: c_int, data: *mut c_void) -> c_int {
         if fd < 0 || data.is_null() {
             return 0;
@@ -1537,11 +1976,7 @@ mod platform {
         if state.is_null() {
             return 1;
         }
-        let mut latest: Option<bool> = None;
         let mut drain_browser = false;
-        let mut query_insets = false;
-        // Clipboard commands (write/paste) keep their exact arrival order.
-        let mut clipboard_cmds: Vec<u8> = Vec::new();
         let mut buf = [0u8; 64];
         loop {
             // SAFETY: buf is valid and the fd is O_NONBLOCK; it is still open
@@ -1550,22 +1985,9 @@ mod platform {
             if n <= 0 {
                 break;
             }
-            let chunk = &buf[..n as usize];
-            if let Some(request) = coalesce_ime_bytes(chunk) {
-                latest = Some(request);
-            }
-            if chunk.contains(&IME_CMD_OPEN_BROWSER) {
+            if buf[..n as usize].contains(&IME_CMD_OPEN_BROWSER) {
                 drain_browser = true;
             }
-            if chunk.contains(&IME_CMD_INSETS) {
-                query_insets = true;
-            }
-            clipboard_cmds.extend(
-                chunk
-                    .iter()
-                    .copied()
-                    .filter(|&byte| byte == IME_CMD_PASTE || byte == IME_CMD_WRITE_CLIPBOARD),
-            );
         }
         if drain_browser {
             // SAFETY: `state` was loaded non-null above on the main thread and
@@ -1601,81 +2023,6 @@ mod platform {
                             )));
                         }
                     }
-                }
-            }
-        }
-        if let Some(show) = latest {
-            // SAFETY: `state` was loaded non-null above on the main thread and
-            // cb_on_destroy clears the slot before dropping AppState.
-            unsafe {
-                let state = &*state;
-                let act = state.act;
-                if !act.is_null() {
-                    let env = (*act).env;
-                    let ok = if !env.is_null() {
-                        jni_helpers::set_soft_keyboard_visible_jni(
-                            env,
-                            state.activity_global,
-                            (*act).sdk_version,
-                            show,
-                        )
-                    } else {
-                        false
-                    };
-                    if !ok {
-                        if show {
-                            let _ = jni_helpers::show_soft_keyboard(act);
-                        } else {
-                            let _ = jni_helpers::hide_soft_keyboard(act);
-                        }
-                    }
-                    send_insets_query(act, state);
-                }
-            }
-        }
-        if query_insets {
-            // Delayed retry from the event loop: the IME animation may have
-            // settled since the immediate query above.
-            // SAFETY: same contract as the block above.
-            unsafe {
-                let state = &*state;
-                if !state.act.is_null() {
-                    send_insets_query(state.act, state);
-                }
-            }
-        }
-        // Clipboard write/read commands run in their exact FIFO order: a
-        // Copy followed by a Paste in the same drain writes before reading,
-        // while a Paste followed by a later Copy reads the old clip first.
-        // Repeated paste requests each read once.
-        for cmd in clipboard_cmds {
-            // SAFETY: `state` was loaded non-null above on the main thread and
-            // cb_on_destroy clears the slot before dropping AppState.
-            unsafe {
-                let state = &*state;
-                if cmd == IME_CMD_WRITE_CLIPBOARD {
-                    // Explicit Copy/Cut: take the queued text and set it as
-                    // the primary clip here. Contents are never logged.
-                    write_pending_clipboard(state);
-                } else {
-                    // Explicit paste gesture: read the clipboard here, on the
-                    // main UI thread, and hand the bounded text to the event
-                    // thread as one atomic insertion. Contents are never logged.
-                    let act = state.act;
-                    let env = if act.is_null() {
-                        std::ptr::null_mut()
-                    } else {
-                        (*act).env
-                    };
-                    let mut clipboard = MainThreadClipboard {
-                        env,
-                        activity: state.activity_global,
-                    };
-                    if let Some(input) = resolve_paste(&mut clipboard) {
-                        state.send(Command::Input(input));
-                    }
-                    // Release any input events deferred behind this paste.
-                    state.send(Command::PasteResolved);
                 }
             }
         }
@@ -1715,6 +2062,15 @@ mod platform {
     /// Converts one `AInputEvent` and forwards it (if any) to the event
     /// thread. Returns the `handled` flag for `finishEvent`.
     ///
+    /// While a native text field is shown (shared state published by the
+    /// event thread), key events are consumed without forwarding -- the
+    /// `EditText` owns them and forwarding would double-input -- except
+    /// BACK, which is forwarded (see [`host_forwards_key`]) so `BackKey`
+    /// persists/unfocuses/hides when the IME is already hidden; and motion
+    /// beginning inside the field rect is consumed for the whole gesture;
+    /// touches beginning outside the rect still reach the UI, whose
+    /// tap-away handling unfocuses (and hides the field).
+    ///
     /// # Safety
     /// `event` must be a live event from `state.input_queue` on the main thread.
     unsafe fn process_input_event(state: &AppState, event: *mut AInputEvent) -> c_int {
@@ -1724,16 +2080,14 @@ mod platform {
             let event_type = AInputEvent_getType(event);
             match event_type {
                 AINPUT_EVENT_TYPE_KEY => {
-                    let action = AKeyEvent_getAction(event);
                     let keycode = AKeyEvent_getKeyCode(event);
+                    if !host_forwards_key(state.shared_shown.shown_field_id(), keycode) {
+                        return 1;
+                    }
+                    let action = AKeyEvent_getAction(event);
                     let meta = AKeyEvent_getMetaState(event);
                     match key_event_to_input(action, keycode, meta) {
                         Some(input) => {
-                            // Includes PasteRequest: it travels through the
-                            // event-thread FIFO so an earlier Copy/Cut command is
-                            // dispatched before the read. With a self-pipe the
-                            // clipboard read happens on the main thread; without
-                            // one it runs through the serialized fallback below.
                             state.send(Command::Input(input));
                             1
                         }
@@ -1745,6 +2099,9 @@ mod platform {
                     let masked = raw_action & AMOTION_EVENT_ACTION_MASK;
                     let time_ms = nanos_to_ms(AMotionEvent_getEventTime(event));
                     if masked == AMOTION_EVENT_ACTION_SCROLL {
+                        if state.shared_shown.shown_field_id() != 0 {
+                            return 1;
+                        }
                         let vscroll =
                             AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, 0);
                         return match scroll_delta_to_input(vscroll) {
@@ -1778,6 +2135,29 @@ mod platform {
                     state
                         .active_pointer
                         .store(active.unwrap_or(-1), Ordering::Relaxed);
+                    // Consume gestures that began inside the shown field:
+                    // the Down is decided by its point, the rest of that
+                    // gesture by `field_gesture` until up/cancel.
+                    let (event_x, event_y) = match step {
+                        GestureStep::Pointer(index) => (
+                            AMotionEvent_getX(event, index),
+                            AMotionEvent_getY(event, index),
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    let (consume, gesture_in_field) = native_field_consumes_motion(
+                        masked,
+                        event_x,
+                        event_y,
+                        state.shared_shown.rect_px(),
+                        state.field_gesture.load(Ordering::Relaxed),
+                    );
+                    state
+                        .field_gesture
+                        .store(gesture_in_field, Ordering::Relaxed);
+                    if consume {
+                        return 1;
+                    }
                     let input = match step {
                         GestureStep::Cancel => Some(InputEvent::PointerCancel),
                         GestureStep::Ignore => None,
@@ -1800,31 +2180,62 @@ mod platform {
         }
     }
 
-    /// Dispatches platform actions returned by `SpotifastApp::handle_input`.
-    /// Soft-keyboard and `OpenBrowser` actions marshal onto the main UI thread
-    /// through `ime_pipe` when registered (falling back to event-thread
-    /// dispatch only if `pipe2`/`ALooper_addFd` failed at `on_create`).
-    fn dispatch_actions(
-        actions: &[PlatformAction],
-        app: &mut SpotifastApp,
+    /// Event-thread dispatch context for one action batch.
+    struct ActionDispatch<'a> {
         act: *mut ANativeActivity,
         vm: *mut JavaVm,
         activity_global: JObject,
         ime_write: c_int,
-        pending_browser_urls: &Arc<Mutex<PendingBrowserQueue>>,
-        pending_clipboard_write: &Arc<Mutex<VecDeque<(u64, String)>>>,
-    ) -> bool {
-        let mut read_dispatch_failed = false;
-        let mut ime = PipeImeSeam { act, ime_write };
+        pending_browser_urls: &'a Arc<Mutex<PendingBrowserQueue>>,
+        native_bridge: &'a mut JavaNativeTextBridge,
+        native_state: &'a mut NativeFieldHostState,
+        shared_shown: &'a SharedShownNativeField,
+        /// Display density cached from bridge insets / resize queries;
+        /// resolved through `get_display_density` when absent.
+        density: Option<f32>,
+    }
+
+    impl ActionDispatch<'_> {
+        fn density_or_query(&self) -> f32 {
+            self.density
+                .filter(|density| density.is_finite() && *density > 0.0)
+                .unwrap_or_else(|| query_density(self.vm, self.activity_global, 0))
+        }
+    }
+
+    /// Dispatches platform actions returned by `SpotifastApp::handle_input`.
+    /// `OpenBrowser` marshals onto the main UI thread through the pipe when
+    /// registered (falling back to event-thread dispatch only if
+    /// `pipe2`/`ALooper_addFd` failed at `on_create`); native-text actions
+    /// call the Java bridge directly (it marshals to the UI thread).
+    fn dispatch_actions(
+        actions: &[PlatformAction],
+        app: &mut SpotifastApp,
+        ctx: &mut ActionDispatch<'_>,
+    ) {
         let mut browser = PipeBrowserSeam {
-            vm,
-            activity_global,
-            ime_write,
-            pending_browser_urls,
+            vm: ctx.vm,
+            activity_global: ctx.activity_global,
+            ime_write: ctx.ime_write,
+            pending_browser_urls: ctx.pending_browser_urls,
         };
 
         for action in actions {
-            if crate::dispatch_ime_action(action, &mut ime) {
+            if matches!(
+                action,
+                PlatformAction::ShowNativeTextField { .. }
+                    | PlatformAction::HideNativeTextField
+                    | PlatformAction::SetNativeTextFieldText { .. }
+            ) {
+                if !ctx.native_bridge.bridge.is_null() {
+                    let _ = dispatch_native_text_action(
+                        action,
+                        ctx.native_bridge,
+                        ctx.native_state,
+                        ctx.shared_shown,
+                        ctx.density_or_query(),
+                    );
+                }
                 continue;
             }
             if let Some(dispatched) = crate::dispatch_browser_action(action, &mut browser) {
@@ -1839,160 +2250,15 @@ mod platform {
                 }
                 continue;
             }
-            match action {
-                PlatformAction::OpenBrowser(_)
-                | PlatformAction::ShowSoftKeyboard
-                | PlatformAction::HideSoftKeyboard => {}
-                PlatformAction::WriteClipboard { text, seq } => {
-                    // Explicit Copy/Cut only: hand the text to the main
-                    // thread through the shared FIFO + pipe byte (the pipe
-                    // itself carries no text). Contents are never logged.
-                    let mut dispatched = false;
-                    let mut report_failure = false;
-                    if ime_write >= 0 {
-                        match pending_clipboard_write.lock() {
-                            Ok(mut queue) => {
-                                if queue.len() >= MAX_PENDING_CLIPBOARD_WRITES {
-                                    // Reject this write instead of evicting an
-                                    // older payload: its W byte would stay in
-                                    // the pipe and desync payloads from commands.
-                                    drop(queue);
-                                    log_error("clipboard write failed: stage=queue_full");
-                                    report_failure = true;
-                                } else {
-                                    queue.push_back((*seq, text.as_str().to_string()));
-                                    drop(queue);
-                                    let byte = [IME_CMD_WRITE_CLIPBOARD];
-                                    // SAFETY: ime_write is our O_NONBLOCK pipe
-                                    // write end, kept open until cb_on_destroy
-                                    // joins this thread.
-                                    let written = unsafe {
-                                        write(ime_write, byte.as_ptr() as *const c_void, 1)
-                                    };
-                                    if written == 1 {
-                                        dispatched = true;
-                                    } else {
-                                        // Only drop/report when this write is
-                                        // still queued: if the main thread
-                                        // already took it, that thread owns the
-                                        // outcome (and its failure report).
-                                        let still_ours = match pending_clipboard_write.lock() {
-                                            Ok(mut queue) => {
-                                                let before = queue.len();
-                                                queue.retain(|(pending_seq, _)| {
-                                                    *pending_seq != *seq
-                                                });
-                                                queue.len() != before
-                                            }
-                                            Err(_) => true,
-                                        };
-                                        log_error(
-                                            "clipboard write request failed: stage=pipe_write",
-                                        );
-                                        if still_ours {
-                                            report_failure = true;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                log_error("clipboard write failed: stage=queue_lock_poisoned");
-                                report_failure = true;
-                            }
-                        }
-                    }
-                    if !dispatched && ime_write < 0 {
-                        // No self-pipe: write from this thread through an
-                        // attached JNI env (the PipeBrowserSeam fallback
-                        // shape). Still an explicit user action above.
-                        // SAFETY: vm/activity_global come from onCreate;
-                        // attach is balanced.
-                        unsafe {
-                            match jni_helpers::attach_current_thread(vm) {
-                                None => {
-                                    log_error(
-                                        "clipboard write failed: stage=attach_current_thread",
-                                    );
-                                    report_failure = true;
-                                }
-                                Some(env) => {
-                                    let ok = {
-                                        let mut clipboard = MainThreadClipboard {
-                                            env,
-                                            activity: activity_global,
-                                        };
-                                        crate::dispatch_clipboard_write(action, &mut clipboard)
-                                    };
-                                    jni_helpers::detach_current_thread(vm);
-                                    if ok {
-                                        let _ = app.handle_input(
-                                            InputEvent::ClipboardWriteSucceeded(*seq),
-                                        );
-                                    } else {
-                                        log_error("clipboard write failed: stage=set_primary_clip");
-                                        report_failure = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if report_failure {
-                        // The write definitely did not happen: tell the UI so
-                        // it restores the optimistic Copy/Cut instead of
-                        // losing the text silently.
-                        let _ = app.handle_input(InputEvent::ClipboardWriteFailed(*seq));
-                    }
-                }
-                PlatformAction::ReadClipboard => {
-                    if ime_write >= 0 {
-                        let byte = [IME_CMD_PASTE];
-                        // SAFETY: ime_write is our O_NONBLOCK pipe write end,
-                        // kept open until cb_on_destroy joins this thread.
-                        let written =
-                            unsafe { write(ime_write, byte.as_ptr() as *const c_void, 1) };
-                        if written != 1 {
-                            log_error("paste request write failed");
-                            read_dispatch_failed = true;
-                        }
-                    } else {
-                        // No self-pipe: run the read through the same
-                        // serialized event-thread path as the write fallback,
-                        // so Copy-before-Paste ordering still holds (R-AND-9).
-                        // SAFETY: vm/activity_global come from onCreate; attach
-                        // is balanced.
-                        unsafe {
-                            match jni_helpers::attach_current_thread(vm) {
-                                None => {
-                                    log_error("paste request failed: stage=attach_current_thread")
-                                }
-                                Some(env) => {
-                                    let input = {
-                                        let mut clipboard = MainThreadClipboard {
-                                            env,
-                                            activity: activity_global,
-                                        };
-                                        resolve_paste(&mut clipboard)
-                                    };
-                                    jni_helpers::detach_current_thread(vm);
-                                    if let Some(input) = input {
-                                        let _ = app.handle_input(input);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                PlatformAction::RequestExit => {
-                    // SAFETY: act is the framework activity recorded at onCreate.
-                    unsafe {
-                        if !act.is_null() {
-                            ANativeActivity_finish(act);
-                        }
+            if let PlatformAction::RequestExit = action {
+                // SAFETY: act is the framework activity recorded at onCreate.
+                unsafe {
+                    if !ctx.act.is_null() {
+                        ANativeActivity_finish(ctx.act);
                     }
                 }
             }
         }
-        read_dispatch_failed
     }
 
     /// Display density via JNI (`DisplayMetrics.density`), falling back to
@@ -2023,47 +2289,6 @@ mod platform {
             let uri = jni_helpers::get_activity_intent_data_uri(env, activity_global);
             jni_helpers::detach_current_thread(vm);
             uri
-        }
-    }
-
-    /// Reads window insets (px) plus density on the MAIN thread and
-    /// converts to dp. `env`/`activity` must belong to the calling main
-    /// thread (`ANativeActivity.env` is main-thread only). `None` (root
-    /// insets not laid out yet, or density unavailable) is a no-op: the
-    /// caller retries at the next lifecycle/geometry callback.
-    ///
-    /// # Safety
-    /// `act` must be framework-provided on the main thread.
-    unsafe fn read_insets_dp(
-        act: *mut ANativeActivity,
-        activity: JObject,
-    ) -> Option<PlatformInsets> {
-        // SAFETY: act/env validity is the framework main-thread contract.
-        unsafe {
-            if act.is_null() {
-                return None;
-            }
-            let env = (*act).env;
-            if env.is_null() {
-                return None;
-            }
-            let px = jni_helpers::get_window_insets(env, activity, (*act).sdk_version)?;
-            let density = jni_helpers::get_display_density(env, activity)?.clamp(0.5, 4.0);
-            crate::window_insets_to_dp(px, density)
-        }
-    }
-
-    /// Queries insets on the main thread and forwards them to the event
-    /// thread when available.
-    ///
-    /// # Safety
-    /// Same contract as [`read_insets_dp`].
-    unsafe fn send_insets_query(act: *mut ANativeActivity, state: &AppState) {
-        // SAFETY: see read_insets_dp.
-        unsafe {
-            if let Some(insets) = read_insets_dp(act, state.activity_global) {
-                state.send(Command::Insets(insets));
-            }
         }
     }
 
@@ -2219,19 +2444,22 @@ mod platform {
 
     /// Resizes the app to the bound surface's pixel size and current display
     /// density. Without a bound surface (window destroyed) this is a no-op.
+    /// Returns the density used, for the bridge px conversions.
     fn resize_app_to_surface(
         renderer: &Option<EglGlesRenderer>,
         app: &mut SpotifastApp,
         vm: *mut JavaVm,
         activity_global: JObject,
-    ) {
+    ) -> Option<f32> {
         if let Some(active) = renderer {
             // SAFETY: the event thread owns the renderer's GL context.
             if let Some((w, h)) = unsafe { active.query_size() } {
                 let dpi = query_density(vm, activity_global, w);
                 app.resize(w, h, dpi);
+                return Some(dpi);
             }
         }
+        None
     }
 
     /// Dedicated event/render thread body: owns the `SpotifastApp`, the
@@ -2247,13 +2475,15 @@ mod platform {
             wake_read,
             ime_write,
             pending_browser_urls,
-            pending_clipboard_write,
+            bridge_global,
+            shared_shown,
             rx,
             shared,
         } = args;
         let act = act as *mut ANativeActivity;
         let vm = vm as *mut JavaVm;
         let activity_global = activity_global as JObject;
+        let bridge_global = bridge_global as JObject;
 
         // SAFETY: all FFI calls in this thread follow the NDK contracts
         // documented at each call site.
@@ -2283,53 +2513,21 @@ mod platform {
             let mut context_lost = false;
             let mut last_tick = Instant::now();
             let mut deep_links = DeepLinkDedup::default();
-            // Delayed inset re-queries after an IME show/hide request: the
-            // inset values animate, so the immediate query can still observe
-            // the old height. The deadlines are served by this loop (which
-            // polls every `POLL_TIMEOUT_MS`) by poking the main-thread pipe.
-            let mut insets_retry: Vec<Instant> = Vec::new();
-            // Safety net for a system-initiated IME hide that delivers no
-            // callback: re-query once per second while the IME was visible.
-            let mut ime_watch = ImeInsetWatch::new();
-            // Long-press paste: timing of the current press (the app owns the
-            // pointer state, this loop owns the clock).
-            let mut press_since: Option<Instant> = None;
-            let mut press_handled = false;
-            // Input events that arrived after a paste request but before its
-            // asynchronous clipboard read resolved: they run in order after the
-            // paste result instead of overtaking it (e.g. Enter unfocusing the
-            // field before PasteText arrives).
-            let mut paste_gate = PasteInputGate::default();
+            // Display density for bridge px conversions, cached from the
+            // bridge insets callback and from resize queries.
+            let mut density_cache: Option<f32> = None;
+            // Native text-field state: last-sent geometry, shown field, and
+            // cached per-field text (seed for `showField`).
+            let mut native_state = NativeFieldHostState::default();
+            let mut native_bridge = JavaNativeTextBridge {
+                vm,
+                bridge: bridge_global,
+            };
+            // GLES suppression tracks actual overlay visibility (set after
+            // dispatch/sync below), never merely whether the bridge exists.
+            app.set_native_text_overlay(false);
 
             while !destroyed {
-                let now = Instant::now();
-                if ime_write >= 0 && !insets_retry.is_empty() {
-                    insets_retry.retain_mut(|deadline| {
-                        if *deadline > now {
-                            return true;
-                        }
-                        let byte = [IME_CMD_INSETS];
-                        // SAFETY: ime_write is our O_NONBLOCK pipe write end,
-                        // kept open until cb_on_destroy joins this thread.
-                        let written = write(ime_write, byte.as_ptr() as *const c_void, 1);
-                        if written != 1 {
-                            // A congested pipe must not silently drop the
-                            // post-animation re-query: retry shortly.
-                            log_error("IME inset retry write failed");
-                            *deadline = now + Duration::from_millis(120);
-                            return true;
-                        }
-                        false
-                    });
-                }
-                if !paused && ime_write >= 0 && ime_watch.poll_due(now) {
-                    let byte = [IME_CMD_INSETS];
-                    // SAFETY: see the retry write above.
-                    let written = write(ime_write, byte.as_ptr() as *const c_void, 1);
-                    if written != 1 {
-                        log_error("IME inset poll write failed");
-                    }
-                }
                 if let Err(e) = sink.reopen_if_disconnected() {
                     log_error(&format!("AAudio reopen failed: {e}"));
                 }
@@ -2338,16 +2536,6 @@ mod platform {
                 let mut commands: Vec<Command> = Vec::new();
                 while let Ok(command) = rx.try_recv() {
                     commands.push(command);
-                }
-                if !paste_gate.is_pending() && paste_gate.has_deferred() {
-                    // A read dispatch failure released the gate: replay the
-                    // deferred input in FIFO order before newer commands.
-                    let deferred: Vec<Command> = paste_gate
-                        .take_deferred()
-                        .into_iter()
-                        .map(Command::Input)
-                        .collect();
-                    commands.splice(0..0, deferred);
                 }
                 for command in commands {
                     match command {
@@ -2359,16 +2547,43 @@ mod platform {
                             // program and textures survive), then lay the
                             // app out for the freshly queried size.
                             bind_window(&shared, &mut renderer, &mut app, window);
-                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
+                            if let Some(density) =
+                                resize_app_to_surface(&renderer, &mut app, vm, activity_global)
+                            {
+                                density_cache = Some(density.clamp(0.5, 4.0));
+                            }
                         }
                         Command::RedrawNeeded => {
                             force_frame = true;
                         }
-                        Command::Insets(insets) => {
-                            app.set_insets(insets.stable);
-                            app.set_ime_inset(insets.ime_bottom);
-                            ime_watch.observe(insets.ime_bottom, Instant::now());
-                            force_frame = true;
+                        Command::NativeInsets {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                            ime_bottom,
+                            ime_visible,
+                            density,
+                        } => {
+                            // Bad density: ignore the event entirely. Otherwise
+                            // clamp to match SpotifastApp::resize (0.5..=4.0).
+                            if density.is_finite() && density > 0.0 {
+                                let clamped = density.clamp(0.5, 4.0);
+                                if let Some(insets) = crate::native_insets_to_platform(
+                                    left,
+                                    top,
+                                    right,
+                                    bottom,
+                                    ime_bottom,
+                                    ime_visible,
+                                    clamped,
+                                ) {
+                                    density_cache = Some(clamped);
+                                    app.set_insets(insets.stable);
+                                    app.set_ime_inset(insets.ime_bottom);
+                                    force_frame = true;
+                                }
+                            }
                         }
                         Command::ConfigChanged => {
                             force_frame = true;
@@ -2385,7 +2600,11 @@ mod platform {
                             if window_px.is_some() && window_px != surface {
                                 bind_window(&shared, &mut renderer, &mut app, window);
                             }
-                            resize_app_to_surface(&renderer, &mut app, vm, activity_global);
+                            if let Some(density) =
+                                resize_app_to_surface(&renderer, &mut app, vm, activity_global)
+                            {
+                                density_cache = Some(density.clamp(0.5, 4.0));
+                            }
                         }
                         Command::WindowDestroyed => {
                             // Keep the renderer (and its GL context, program,
@@ -2426,81 +2645,23 @@ mod platform {
                             // The activity underneath a callback instance must
                             // pick up the persisted login on return.
                             app.on_resume();
-                            // A session change invalidates input queued behind
-                            // an in-flight paste: never replay it into the
-                            // newly adopted session, and cancel any gesture
-                            // whose deferred release is being discarded.
                             let _ = app.handle_input(InputEvent::PointerCancel);
-                            press_since = None;
-                            press_handled = false;
-                            paste_gate.clear();
-                            actions
-                                .retain(|action| !matches!(action, PlatformAction::ReadClipboard));
                         }
                         Command::Destroy => {
                             destroyed = true;
                         }
                         Command::Input(event) => {
-                            if matches!(&event, InputEvent::PasteText(_))
-                                && paste_gate.consume_retired_text()
-                            {
-                                // Result of a read retired by a session change:
-                                // drop it instead of inserting into the new session.
-                                continue;
-                            }
-                            if paste_gate.should_defer(&event) {
-                                paste_gate.defer(event);
-                                continue;
-                            }
-                            let read_failed = deliver_input_command(
-                                &mut app,
-                                event,
-                                &mut actions,
-                                &mut press_since,
-                                &mut press_handled,
-                                now,
-                                &mut paste_gate,
-                                ime_write,
-                                |app, batch| {
-                                    dispatch_actions(
-                                        batch,
-                                        app,
-                                        act,
-                                        vm,
-                                        activity_global,
-                                        ime_write,
-                                        &pending_browser_urls,
-                                        &pending_clipboard_write,
-                                    )
-                                },
-                            );
-                            if read_failed {
-                                paste_gate.on_read_dispatch_failed();
-                            }
-                        }
-                        Command::PasteResolved => {
-                            if paste_gate.consume_retired_resolution() {
-                                // Completion of a retired read: must not
-                                // release a newer read's gate. Its deferred
-                                // input stays queued behind the newer read.
-                                continue;
-                            }
-                            paste_gate.on_paste_resolved();
-                            // Run only the events that arrived before/behind this
-                            // paste, stopping again at the next paste request.
-                            while let Some(event) = paste_gate.pop_deferred() {
-                                let read_requested = deliver_input_event(
-                                    &mut app,
-                                    event,
-                                    &mut actions,
-                                    &mut press_since,
-                                    &mut press_handled,
-                                    now,
-                                );
-                                if read_requested && ime_write >= 0 {
-                                    paste_gate.note_read_requested();
-                                    break;
-                                }
+                            let text_field = match &event {
+                                InputEvent::NativeTextChanged { field, .. }
+                                | InputEvent::NativeTextFocusLost { field, .. } => Some(*field),
+                                _ => None,
+                            };
+                            actions.extend(app.handle_input(event));
+                            // Keep the per-field text cache aligned with the
+                            // authoritative filtered UI text, never raw or
+                            // stale callback bytes.
+                            if let Some(field) = text_field {
+                                native_state.set_text(field, app.field_text(field));
                             }
                         }
                         Command::DeepLink(uri) => {
@@ -2508,92 +2669,31 @@ mod platform {
                                 discard_pending_browser_urls(&pending_browser_urls);
                                 retire_buffered_browser_actions(&mut actions);
                                 let _ = app.handle_input(InputEvent::PointerCancel);
-                                press_since = None;
-                                press_handled = false;
-                                paste_gate.clear();
-                                actions.retain(|action| {
-                                    !matches!(action, PlatformAction::ReadClipboard)
-                                });
                                 actions.extend(app.handle_input(InputEvent::DeepLink(uri)));
                             }
                         }
                         Command::CallbackRejected => {
                             if deep_links.accept_rejection() {
                                 let _ = app.handle_input(InputEvent::PointerCancel);
-                                press_since = None;
-                                press_handled = false;
-                                paste_gate.clear();
-                                actions.retain(|action| {
-                                    !matches!(action, PlatformAction::ReadClipboard)
-                                });
                                 actions.extend(app.handle_input(InputEvent::LoginCallbackRejected));
                             }
                         }
                     }
                 }
 
-                // Long-press gesture (R-AND-9): a still press on a text field
-                // held past the threshold pastes (empty/at-end) or selects
-                // the word under the press, exactly once.
-                if app.long_press_ready() {
-                    let start = *press_since.get_or_insert(now);
-                    // Skip while a clipboard read is in flight: selecting now
-                    // would let the pending paste replace the fresh selection.
-                    // `press_since` is kept, so a still-held press stays due and
-                    // the gesture runs once the paste resolves.
-                    if !paste_gate.is_pending()
-                        && !press_handled
-                        && now.duration_since(start) >= Duration::from_millis(LONG_PRESS_PASTE_MS)
-                    {
-                        press_handled = true;
-                        actions.extend(app.long_press_gesture());
-                    }
-                } else {
-                    press_since = None;
-                    press_handled = false;
-                }
-
-                if ime_write >= 0
-                    && actions
-                        .iter()
-                        .any(|action| matches!(action, PlatformAction::ReadClipboard))
-                {
-                    // A clipboard read is in flight: keep later input behind it.
-                    paste_gate.note_read_requested();
-                }
-
-                if !actions.is_empty() {
-                    let read_dispatch_failed = dispatch_actions(
-                        &actions,
-                        &mut app,
+                if !destroyed && !actions.is_empty() {
+                    let mut dispatch_ctx = ActionDispatch {
                         act,
                         vm,
                         activity_global,
                         ime_write,
-                        &pending_browser_urls,
-                        &pending_clipboard_write,
-                    );
-                    if read_dispatch_failed {
-                        // The read never reached the main thread, so no
-                        // PasteResolved will come: release deferred input now.
-                        paste_gate.on_read_dispatch_failed();
-                    }
-                    // An IME show/hide animates its inset: query once now
-                    // (the pipe callback does that) and once after the
-                    // animation would have settled.
-                    if ime_write >= 0
-                        && actions.iter().any(|action| {
-                            matches!(
-                                action,
-                                PlatformAction::ShowSoftKeyboard | PlatformAction::HideSoftKeyboard
-                            )
-                        })
-                    {
-                        insets_retry = IME_INSETS_RETRY_DELAYS_MS
-                            .iter()
-                            .map(|ms| Instant::now() + Duration::from_millis(*ms))
-                            .collect();
-                    }
+                        pending_browser_urls: &pending_browser_urls,
+                        native_bridge: &mut native_bridge,
+                        native_state: &mut native_state,
+                        shared_shown: &shared_shown,
+                        density: density_cache,
+                    };
+                    dispatch_actions(&actions, &mut app, &mut dispatch_ctx);
                 }
 
                 if !destroyed && !paused {
@@ -2624,32 +2724,48 @@ mod platform {
                         // resume focus resets) are dispatched like input ones.
                         let pending = app.take_platform_actions();
                         if !pending.is_empty() {
-                            let _ = dispatch_actions(
-                                &pending,
-                                &mut app,
+                            let mut dispatch_ctx = ActionDispatch {
                                 act,
                                 vm,
                                 activity_global,
                                 ime_write,
-                                &pending_browser_urls,
-                                &pending_clipboard_write,
-                            );
-                            if ime_write >= 0
-                                && pending.iter().any(|action| {
-                                    matches!(
-                                        action,
-                                        PlatformAction::ShowSoftKeyboard
-                                            | PlatformAction::HideSoftKeyboard
-                                    )
-                                })
-                            {
-                                insets_retry = IME_INSETS_RETRY_DELAYS_MS
-                                    .iter()
-                                    .map(|ms| Instant::now() + Duration::from_millis(*ms))
-                                    .collect();
-                            }
+                                pending_browser_urls: &pending_browser_urls,
+                                native_bridge: &mut native_bridge,
+                                native_state: &mut native_state,
+                                shared_shown: &shared_shown,
+                                density: density_cache,
+                            };
+                            dispatch_actions(&pending, &mut app, &mut dispatch_ctx);
                         }
                     }
+                }
+                // Per-frame native-field geometry sync: the only
+                // show/update/hide source besides explicit UI actions.
+                if !destroyed && !bridge_global.is_null() {
+                    let density = match density_cache {
+                        Some(density) => density,
+                        None if app.native_text_field_geometry().is_some() => {
+                            let queried = query_density(vm, activity_global, 0);
+                            if queried > 0.0 && queried.is_finite() {
+                                let clamped = queried.clamp(0.5, 4.0);
+                                density_cache = Some(clamped);
+                                clamped
+                            } else {
+                                1.0
+                            }
+                        }
+                        None => 1.0,
+                    };
+                    sync_native_field_geometry(
+                        &app,
+                        &mut native_bridge,
+                        &mut native_state,
+                        &shared_shown,
+                        density,
+                    );
+                    app.set_native_text_overlay(shared_shown.shown_field_id() != 0);
+                } else {
+                    app.set_native_text_overlay(false);
                 }
                 if context_lost {
                     context_lost = false;
@@ -2708,9 +2824,8 @@ mod platform {
 mod tests {
     use super::*;
     use crate::ffi::{
-        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_C, AKEYCODE_DEL, AKEYCODE_DPAD_LEFT,
-        AKEYCODE_DPAD_RIGHT, AKEYCODE_ENTER, AKEYCODE_FORWARD_DEL, AKEYCODE_MOVE_END,
-        AKEYCODE_MOVE_HOME, AKEYCODE_PASTE, AKEYCODE_SPACE, AKEYCODE_V, AKEYCODE_X,
+        AKEYCODE_A, AKEYCODE_BACK, AKEYCODE_DEL, AKEYCODE_DPAD_LEFT, AKEYCODE_ENTER,
+        AKEYCODE_FORWARD_DEL, AKEYCODE_MOVE_HOME, AKEYCODE_PASTE, AKEYCODE_SPACE, AKEYCODE_V,
         AKEY_EVENT_ACTION_DOWN, AKEY_EVENT_ACTION_MULTIPLE, AKEY_EVENT_ACTION_UP, AMETA_CTRL_ON,
         AMETA_SHIFT_ON, AMOTION_EVENT_ACTION_CANCEL, AMOTION_EVENT_ACTION_DOWN,
         AMOTION_EVENT_ACTION_MOVE, AMOTION_EVENT_ACTION_SCROLL, AMOTION_EVENT_ACTION_UP,
@@ -2764,23 +2879,49 @@ mod tests {
     }
 
     #[test]
-    fn paste_gestures_map_to_paste_request_only_with_ctrl_or_paste_key() {
-        // Ctrl+V (either ctrl side) is paste, not the letter 'v'.
+    fn back_is_forwarded_while_shown_but_other_keys_are_consumed() {
+        // Shown (non-zero field id): BACK escapes the IME-hidden limbo and
+        // reaches BackKey; every other key stays with the EditText.
+        assert!(host_forwards_key(1, AKEYCODE_BACK));
+        assert!(host_forwards_key(2, AKEYCODE_BACK));
+        for keycode in [AKEYCODE_A, AKEYCODE_DEL, AKEYCODE_ENTER, AKEYCODE_SPACE] {
+            assert!(
+                !host_forwards_key(1, keycode),
+                "keycode {keycode} must be consumed while shown"
+            );
+        }
+        // Nothing shown: the hardware path forwards as before.
+        assert!(host_forwards_key(0, AKEYCODE_BACK));
+        assert!(host_forwards_key(0, AKEYCODE_A));
+        // And the forwarded BACK maps to the UI's persist/unfocus/hide path.
+        assert_eq!(
+            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_BACK, 0),
+            Some(InputEvent::BackKey)
+        );
+    }
+
+    #[test]
+    fn key_event_hardware_path_is_minimal_and_clipboard_free() {
+        // No clipboard routing: Ctrl+letter types the letter (the native
+        // EditText owns clipboard shortcuts while a field is shown, and
+        // the host consumes its keys before they reach this function).
         assert_eq!(
             key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_V, AMETA_CTRL_ON),
-            Some(InputEvent::PasteRequest)
+            Some(InputEvent::TextInput('v'))
         );
-        // KEYCODE_PASTE from an IME or hardware keyboard.
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_PASTE, 0),
-            Some(InputEvent::PasteRequest)
-        );
-        // Plain V still types.
         assert_eq!(
             key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_V, 0),
             Some(InputEvent::TextInput('v'))
         );
-        // No paste on key-up.
+        // KEYCODE_PASTE and caret keys produce nothing on this path.
+        for keycode in [
+            AKEYCODE_PASTE,
+            AKEYCODE_DPAD_LEFT,
+            AKEYCODE_MOVE_HOME,
+            AKEYCODE_FORWARD_DEL,
+        ] {
+            assert_eq!(key_event_to_input(AKEY_EVENT_ACTION_DOWN, keycode, 0), None);
+        }
         assert_eq!(
             key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_V, AMETA_CTRL_ON),
             None
@@ -2795,256 +2936,428 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_paste_reads_the_clipboard_once_and_rejects_empty_text() {
-        struct FakeClipboard(Option<String>);
-        impl jni::ClipboardSeam for FakeClipboard {
-            fn read_clipboard(&mut self) -> Option<String> {
-                self.0.take()
-            }
+    #[derive(Default)]
+    struct RecordingNativeText {
+        events: Vec<String>,
+    }
+
+    impl jni::NativeTextSeam for RecordingNativeText {
+        fn show_field(&mut self, field: TextFieldId, show: &jni::NativeFieldShow<'_>) -> bool {
+            self.events.push(format!(
+                "show:{}:{},{},{},{}:{}:{}:{}:{:.1}:{:x}",
+                field.id(),
+                show.x_px,
+                show.y_px,
+                show.w_px,
+                show.h_px,
+                show.text,
+                show.input_type,
+                show.ime_options,
+                show.text_size_px,
+                show.text_color_argb,
+            ));
+            true
         }
-        assert_eq!(
-            resolve_paste(&mut FakeClipboard(Some("client-abc".to_string()))),
-            Some(InputEvent::PasteText(ClipboardText::new("client-abc")))
-        );
-        assert_eq!(resolve_paste(&mut FakeClipboard(Some(String::new()))), None);
-        assert_eq!(resolve_paste(&mut FakeClipboard(None)), None);
-        // Oversized clipboard text is capped at the platform boundary.
-        let long = "x".repeat(jni::MAX_CLIPBOARD_BYTES + 100);
-        match resolve_paste(&mut FakeClipboard(Some(long))) {
-            Some(InputEvent::PasteText(text)) => {
-                assert_eq!(text.as_str().len(), jni::MAX_CLIPBOARD_BYTES)
-            }
-            other => panic!("expected capped paste text, got {other:?}"),
+
+        fn update_field_rect(
+            &mut self,
+            field: TextFieldId,
+            x_px: i32,
+            y_px: i32,
+            w_px: i32,
+            h_px: i32,
+        ) -> bool {
+            self.events
+                .push(format!("rect:{}:{x_px},{y_px},{w_px},{h_px}", field.id()));
+            true
+        }
+
+        fn set_field_text(
+            &mut self,
+            field: TextFieldId,
+            text: &str,
+            expected_revision: i32,
+        ) -> bool {
+            self.events
+                .push(format!("set:{}:{text}:{expected_revision}", field.id()));
+            true
+        }
+
+        fn hide_field(&mut self, field: TextFieldId) -> bool {
+            self.events.push(format!("hide:{}", field.id()));
+            true
+        }
+    }
+
+    fn sample_geometry(field: TextFieldId) -> NativeGeometryPx {
+        NativeGeometryPx {
+            field,
+            x: 20,
+            y: 40,
+            w: 200,
+            h: 30,
+            text_size_px: 28.0,
+            text_color_argb: 0xff00_0000,
         }
     }
 
     #[test]
-    fn caret_and_selection_keys_map_with_ctrl_and_shift() {
-        // Ctrl+C/X/A are clipboard/selection requests, not letters.
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, AMETA_CTRL_ON),
-            Some(InputEvent::CopyRequest)
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_X, AMETA_CTRL_ON),
-            Some(InputEvent::CutRequest)
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_A, AMETA_CTRL_ON),
-            Some(InputEvent::SelectAllRequest)
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_C, 0),
-            Some(InputEvent::TextInput('c'))
-        );
-        // Arrows/Home/End move the caret; Shift extends the selection.
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_LEFT, 0),
-            Some(InputEvent::CursorLeft {
-                extend_selection: false
-            })
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_DPAD_RIGHT, AMETA_SHIFT_ON),
-            Some(InputEvent::CursorRight {
-                extend_selection: true
-            })
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_HOME, 0),
-            Some(InputEvent::CursorHome {
-                extend_selection: false
-            })
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_MOVE_END, AMETA_SHIFT_ON),
-            Some(InputEvent::CursorEnd {
-                extend_selection: true
-            })
-        );
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_DOWN, AKEYCODE_FORWARD_DEL, 0),
-            Some(InputEvent::DeleteForward)
-        );
-        // Key-up caret keys produce nothing.
-        assert_eq!(
-            key_event_to_input(AKEY_EVENT_ACTION_UP, AKEYCODE_DPAD_LEFT, 0),
-            None
-        );
-    }
-
-    #[test]
-    fn clipboard_write_routes_through_the_seam_once() {
-        struct RecordingClipboard {
-            written: Vec<String>,
-        }
-        impl jni::ClipboardSeam for RecordingClipboard {
-            fn read_clipboard(&mut self) -> Option<String> {
-                None
-            }
-            fn write_clipboard(&mut self, text: &str) -> bool {
-                self.written.push(text.to_string());
-                true
-            }
-        }
-        let mut clipboard = RecordingClipboard {
-            written: Vec::new(),
-        };
-        let action = PlatformAction::WriteClipboard {
-            text: ClipboardText::new("hello"),
-            seq: 7,
-        };
-        assert!(dispatch_clipboard_write(&action, &mut clipboard));
-        assert_eq!(clipboard.written, vec!["hello".to_string()]);
-        // Non-write actions never touch the clipboard.
-        assert!(!dispatch_clipboard_write(
-            &PlatformAction::ReadClipboard,
-            &mut clipboard
+    fn native_text_actions_route_through_seam_and_track_state() {
+        let mut seam = RecordingNativeText::default();
+        let mut state = NativeFieldHostState::default();
+        let shared = SharedShownNativeField::new();
+        // Set: forwarded and cached.
+        assert!(dispatch_native_text_action(
+            &PlatformAction::SetNativeTextFieldText {
+                field: TextFieldId::ClientId,
+                text: "id-1".to_string(),
+                expected_revision: 0,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
         ));
-        assert_eq!(clipboard.written.len(), 1);
-        // Debug redacts the copied text (R-SEC-3).
-        assert!(!format!("{action:?}").contains("hello"));
+        // Show at density 2: dp rect doubles, cached text seeds the field.
+        assert!(dispatch_native_text_action(
+            &PlatformAction::ShowNativeTextField {
+                field: TextFieldId::ClientId,
+                x: 10.0,
+                y: 20.0,
+                w: 100.0,
+                h: 15.0,
+                text_size_dp: 14.0,
+                text_color_argb: 0xff00_0000,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
+        ));
+        assert_eq!(shared.shown_field_id(), 1);
+        assert_eq!(shared.rect_px(), Some((20, 40, 220, 70)));
+        // Switching fields hides the previous one first.
+        assert!(dispatch_native_text_action(
+            &PlatformAction::ShowNativeTextField {
+                field: TextFieldId::Search,
+                x: 10.0,
+                y: 20.0,
+                w: 100.0,
+                h: 15.0,
+                text_size_dp: 14.0,
+                text_color_argb: 0xff00_0000,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
+        ));
+        assert_eq!(shared.shown_field_id(), 2);
+        // Hide clears the shared state; a second Hide (nothing tracked)
+        // hides both fields defensively.
+        assert!(dispatch_native_text_action(
+            &PlatformAction::HideNativeTextField,
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
+        ));
+        assert_eq!(shared.shown_field_id(), 0);
+        assert_eq!(shared.rect_px(), None);
+        assert!(dispatch_native_text_action(
+            &PlatformAction::HideNativeTextField,
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
+        ));
+        // Non-native actions are not handled here.
+        assert!(!dispatch_native_text_action(
+            &PlatformAction::RequestExit,
+            &mut seam,
+            &mut state,
+            &shared,
+            2.0,
+        ));
+        assert_eq!(
+            seam.events,
+            vec![
+                "set:1:id-1:0",
+                "show:1:20,40,200,30:id-1:524289:6:28.0:ff000000",
+                "hide:1",
+                "show:2:20,40,200,30::1:3:28.0:ff000000",
+                "hide:2",
+                "hide:1",
+                "hide:2",
+            ]
+        );
     }
 
     #[test]
-    fn paste_gate_defers_and_releases_in_order_on_resolve_and_dispatch_failure() {
-        let mut gate = PasteInputGate::default();
-        assert!(!gate.should_defer(&InputEvent::BackKey));
-        gate.note_read_requested();
-        assert!(gate.is_pending());
-        assert!(gate.should_defer(&InputEvent::TextInput('a')));
-        assert!(gate.should_defer(&InputEvent::BackKey));
-        assert!(!gate.should_defer(&InputEvent::PasteText(ClipboardText::new("x"))));
-        gate.defer(InputEvent::TextInput('a'));
-        gate.defer(InputEvent::BackKey);
-        assert!(gate.has_deferred());
-        // Paste result releases deferred input in original FIFO order.
-        gate.on_paste_resolved();
-        assert!(!gate.is_pending());
-        assert_eq!(gate.pop_deferred(), Some(InputEvent::TextInput('a')));
-        assert_eq!(gate.pop_deferred(), Some(InputEvent::BackKey));
-        assert_eq!(gate.pop_deferred(), None);
-        // A failed read dispatch also releases the gate (no PasteResolved
-        // will arrive) and keeps the deferred order.
-        gate.note_read_requested();
-        gate.defer(InputEvent::TextInput('b'));
-        gate.defer(InputEvent::BackKey);
-        gate.on_read_dispatch_failed();
-        assert!(!gate.is_pending());
+    fn plan_native_sync_diffs_field_rect_and_style() {
+        let client = sample_geometry(TextFieldId::ClientId);
+        let mut moved = client;
+        moved.x = 30;
+        let mut restyled = client;
+        restyled.text_size_px = 32.0;
+        let search = sample_geometry(TextFieldId::Search);
+        assert_eq!(plan_native_sync(None, None), NativeSyncPlan::None);
         assert_eq!(
-            gate.take_deferred(),
-            vec![InputEvent::TextInput('b'), InputEvent::BackKey]
+            plan_native_sync(None, Some(&client)),
+            NativeSyncPlan::Show { geometry: client }
         );
-        // A session change clears the gate: user input never replays into the
-        // new session, clipboard write outcomes survive for replay, and the
-        // in-flight read is retired so its late result/completion are dropped
-        // without releasing a newer read's gate.
-        assert!(!gate.should_defer(&InputEvent::ClipboardWriteSucceeded(9)));
-        gate.note_read_requested();
-        gate.defer(InputEvent::TextInput('c'));
-        gate.defer(InputEvent::ClipboardWriteSucceeded(9));
-        gate.clear();
-        assert!(!gate.is_pending());
         assert_eq!(
-            gate.take_deferred(),
-            vec![InputEvent::ClipboardWriteSucceeded(9)]
+            plan_native_sync(Some(&client), None),
+            NativeSyncPlan::Hide {
+                field: TextFieldId::ClientId
+            }
         );
-        assert!(!gate.should_defer(&InputEvent::TextInput('d')));
-        assert!(gate.consume_retired_text());
-        assert!(!gate.consume_retired_text());
-        assert!(gate.consume_retired_resolution());
-        assert!(!gate.consume_retired_resolution());
-        // A retired read that returned no text sends only its completion:
-        // consuming it must not leave a stale text retirement behind.
-        gate.note_read_requested();
-        gate.clear();
-        assert!(gate.consume_retired_resolution());
-        assert!(!gate.consume_retired_text());
-        assert!(!gate.consume_retired_resolution());
+        assert_eq!(
+            plan_native_sync(Some(&client), Some(&client)),
+            NativeSyncPlan::None
+        );
+        assert_eq!(
+            plan_native_sync(Some(&client), Some(&moved)),
+            NativeSyncPlan::UpdateRect { geometry: moved }
+        );
+        // Style change cannot be expressed as a rect update: re-show.
+        assert_eq!(
+            plan_native_sync(Some(&client), Some(&restyled)),
+            NativeSyncPlan::Show { geometry: restyled }
+        );
+        assert_eq!(
+            plan_native_sync(Some(&client), Some(&search)),
+            NativeSyncPlan::Show { geometry: search }
+        );
     }
 
     #[test]
-    fn no_pipe_input_batch_dispatches_copy_before_paste() {
+    fn apply_native_sync_plan_publishes_and_hides() {
+        let mut seam = RecordingNativeText::default();
+        let mut state = NativeFieldHostState::default();
+        let shared = SharedShownNativeField::new();
+        state.set_text(TextFieldId::Search, "query".to_string());
+        let geometry = sample_geometry(TextFieldId::Search);
+        apply_native_sync_plan(
+            NativeSyncPlan::Show { geometry },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(shared.shown_field_id(), 2);
+        assert_eq!(shared.rect_px(), Some((20, 40, 220, 70)));
+        let mut moved = geometry;
+        moved.y = 50;
+        apply_native_sync_plan(
+            NativeSyncPlan::UpdateRect { geometry: moved },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(shared.rect_px(), Some((20, 50, 220, 80)));
+        apply_native_sync_plan(
+            NativeSyncPlan::Hide {
+                field: TextFieldId::Search,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(shared.shown_field_id(), 0);
+        assert_eq!(shared.rect_px(), None);
+        assert_eq!(
+            seam.events,
+            vec![
+                "show:2:20,40,200,30:query:1:3:28.0:ff000000",
+                "rect:2:20,50,200,30",
+                "hide:2",
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_geometry_hides_when_the_ui_reports_no_focused_field() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "spotifast-android-nopipe-{}-{}",
+            "spotifast-android-sync-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut app = SpotifastApp::new(dir.clone());
-        app.set_screen(spotifast_ui::app::Screen::Search);
-        for ch in "abc".chars() {
-            let _ = app.handle_input(InputEvent::TextInput(ch));
-        }
-        app.handle_input(InputEvent::SelectAllRequest);
-        let mut actions = Vec::new();
-        let mut press_since = None;
-        let mut press_handled = false;
-        let mut paste_gate = PasteInputGate::default();
-        let now = Instant::now();
-        let mut clipboard = "old".to_string();
-        // One no-pipe command batch: Copy then Paste. Copy's WriteClipboard
-        // must dispatch before Paste's ReadClipboard runs.
-        for event in [InputEvent::CopyRequest, InputEvent::PasteRequest] {
-            let read_failed = deliver_input_command(
-                &mut app,
-                event,
-                &mut actions,
-                &mut press_since,
-                &mut press_handled,
-                now,
-                &mut paste_gate,
-                -1,
-                |app, batch| {
-                    for action in batch {
-                        match action {
-                            PlatformAction::WriteClipboard { text, .. } => {
-                                clipboard = text.as_str().to_string();
-                            }
-                            PlatformAction::ReadClipboard => {
-                                let _ = app.handle_input(InputEvent::PasteText(
-                                    ClipboardText::new(clipboard.clone()),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    false
-                },
-            );
-            assert!(!read_failed);
-        }
-        // If the paste read ran before the copy write dispatched, this is
-        // still "old" (the pre-fix stale-clipboard result).
-        assert_eq!(clipboard, "abc");
-        assert!(actions.is_empty(), "no-pipe actions dispatch inline");
-        // Copying the whole field afterwards proves the paste saw "abc",
-        // producing "abcabc" rather than pasting the stale "old" clip.
-        app.handle_input(InputEvent::SelectAllRequest);
-        let _ = deliver_input_command(
-            &mut app,
-            InputEvent::CopyRequest,
-            &mut actions,
-            &mut press_since,
-            &mut press_handled,
-            now,
-            &mut paste_gate,
-            -1,
-            |_app, batch| {
-                for action in batch {
-                    if let PlatformAction::WriteClipboard { text, .. } = action {
-                        clipboard = text.as_str().to_string();
-                    }
-                }
-                false
-            },
-        );
-        assert_eq!(clipboard, "abcabc");
+        // A fresh app has no focused field, so geometry is None (pinned):
+        // a previously shown field must be hidden.
+        let app = SpotifastApp::new(dir.clone());
+        let mut seam = RecordingNativeText::default();
+        let mut state = NativeFieldHostState::default();
+        let shared = SharedShownNativeField::new();
+        let geometry = sample_geometry(TextFieldId::Search);
+        state.last = Some(geometry);
+        state.shown = Some(TextFieldId::Search);
+        shared.publish(&geometry);
+        sync_native_field_geometry(&app, &mut seam, &mut state, &shared, 2.0);
+        assert_eq!(seam.events, vec!["hide:2"]);
+        assert_eq!(shared.shown_field_id(), 0);
+        assert_eq!(shared.rect_px(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_hide_stays_pending_until_accepted() {
+        struct RejectHide(usize);
+        impl jni::NativeTextSeam for RejectHide {
+            fn show_field(&mut self, _: TextFieldId, _: &jni::NativeFieldShow<'_>) -> bool {
+                true
+            }
+            fn update_field_rect(
+                &mut self,
+                _: TextFieldId,
+                _: i32,
+                _: i32,
+                _: i32,
+                _: i32,
+            ) -> bool {
+                true
+            }
+            fn set_field_text(&mut self, _: TextFieldId, _: &str, _: i32) -> bool {
+                true
+            }
+            fn hide_field(&mut self, _: TextFieldId) -> bool {
+                self.0 += 1;
+                self.0 > 1
+            }
+        }
+        let mut seam = RejectHide(0);
+        let mut state = NativeFieldHostState::default();
+        let shared = SharedShownNativeField::new();
+        let geometry = sample_geometry(TextFieldId::Search);
+        state.last = Some(geometry);
+        state.shown = Some(TextFieldId::Search);
+        shared.publish(&geometry);
+
+        apply_native_sync_plan(
+            NativeSyncPlan::Hide {
+                field: TextFieldId::Search,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(state.shown, Some(TextFieldId::Search));
+        assert_eq!(shared.shown_field_id(), TextFieldId::Search.id());
+
+        apply_native_sync_plan(
+            NativeSyncPlan::Hide {
+                field: TextFieldId::Search,
+            },
+            &mut seam,
+            &mut state,
+            &shared,
+        );
+        assert_eq!(state.shown, None);
+        assert_eq!(shared.shown_field_id(), 0);
+        assert_eq!(seam.0, 2);
+    }
+
+    #[test]
+    fn native_insets_convert_and_gate_the_ime_component() {
+        let visible =
+            native_insets_to_platform(50, 25, -3, 100, 250, true, 2.5).expect("valid density");
+        assert_eq!(visible.stable.left, 20.0);
+        assert_eq!(visible.stable.top, 10.0);
+        assert_eq!(visible.stable.right, 0.0);
+        assert_eq!(visible.stable.bottom, 40.0);
+        assert_eq!(visible.ime_bottom, 100.0);
+        // Hidden IME zeroes only its own component.
+        let hidden =
+            native_insets_to_platform(50, 25, -3, 100, 250, false, 2.5).expect("valid density");
+        assert_eq!(hidden.ime_bottom, 0.0);
+        assert_eq!(hidden.stable.bottom, 40.0);
+        assert_eq!(native_insets_to_platform(0, 0, 0, 0, 0, true, 0.0), None);
+        assert_eq!(
+            native_insets_to_platform(0, 0, 0, 0, 0, true, f32::NAN),
+            None
+        );
+    }
+
+    #[test]
+    fn dp_to_px_and_geometry_conversion_round_and_guard() {
+        assert_eq!(dp_to_px(10.0, 2.5), 25);
+        assert_eq!(dp_to_px(10.4, 1.0), 10);
+        assert_eq!(dp_to_px(10.6, 1.0), 11);
+        assert_eq!(dp_to_px(-3.0, 2.0), 0);
+        assert_eq!(dp_to_px(f32::NAN, 2.0), 0);
+        assert_eq!(dp_to_px(10.0, 0.0), 0);
+        assert_eq!(dp_to_px(10.0, f32::NAN), 0);
+        let geometry = to_native_geometry_px(
+            (
+                TextFieldId::Search,
+                10.0,
+                20.0,
+                100.0,
+                15.0,
+                14.0,
+                0xff00_0000,
+            ),
+            2.0,
+        );
+        assert_eq!(geometry, sample_geometry(TextFieldId::Search));
+        // Pinned field ids.
+        assert_eq!(TextFieldId::ClientId.id(), 1);
+        assert_eq!(TextFieldId::Search.id(), 2);
+        assert_eq!(TextFieldId::from_id(1), Some(TextFieldId::ClientId));
+        assert_eq!(TextFieldId::from_id(2), Some(TextFieldId::Search));
+        assert_eq!(TextFieldId::from_id(0), None);
+        assert_eq!(TextFieldId::from_id(3), None);
+    }
+
+    #[test]
+    fn native_field_input_params_match_android_constants() {
+        // TYPE_CLASS_TEXT=1, TYPE_TEXT_FLAG_NO_SUGGESTIONS=524288 (sum
+        // 524289), IME_ACTION_DONE=6, IME_ACTION_SEARCH=3 (javap-verified).
+        assert_eq!(native_text_field_input(TextFieldId::ClientId), (524_289, 6));
+        assert_eq!(native_text_field_input(TextFieldId::Search), (1, 3));
+    }
+
+    #[test]
+    fn native_field_consumption_covers_in_field_gestures_only() {
+        let rect = (20, 40, 220, 70);
+        assert!(point_in_rect(20.0, 40.0, rect));
+        assert!(point_in_rect(219.9, 69.9, rect));
+        assert!(!point_in_rect(220.0, 50.0, rect));
+        assert!(!point_in_rect(19.9, 50.0, rect));
+        assert!(!point_in_rect(100.0, 70.0, rect));
+        // Down inside starts a consumed gesture that runs to up/cancel.
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_DOWN, 100.0, 50.0, Some(rect), false),
+            (true, true)
+        );
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_MOVE, 500.0, 500.0, Some(rect), true),
+            (true, true)
+        );
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_UP, 500.0, 500.0, Some(rect), true),
+            (true, false)
+        );
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_CANCEL, 0.0, 0.0, Some(rect), true),
+            (true, false)
+        );
+        // Down outside (tap-away) and no-field gestures stay forwarded.
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_DOWN, 300.0, 50.0, Some(rect), false),
+            (false, false)
+        );
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_MOVE, 300.0, 50.0, Some(rect), false),
+            (false, false)
+        );
+        assert_eq!(
+            native_field_consumes_motion(AMOTION_EVENT_ACTION_DOWN, 100.0, 50.0, None, false),
+            (false, false)
+        );
     }
 
     #[test]
@@ -3092,92 +3405,6 @@ mod tests {
     }
 
     #[test]
-    fn ime_inset_watch_polls_while_visible_and_stops_after_hide() {
-        let start = Instant::now();
-        let mut watch = ImeInsetWatch::new();
-        assert!(!watch.poll_due(start));
-        watch.observe(300.0, start);
-        assert!(!watch.poll_due(start + Duration::from_millis(999)));
-        assert!(watch.poll_due(start + Duration::from_millis(1000)));
-        assert!(!watch.poll_due(start + Duration::from_millis(1500)));
-        // A hide observed by any re-query stops the polling...
-        watch.observe(0.0, start + Duration::from_millis(1600));
-        assert!(!watch.poll_due(start + Duration::from_millis(5000)));
-        // ...and a later show arms it again.
-        watch.observe(200.0, start + Duration::from_millis(6000));
-        assert!(watch.poll_due(start + Duration::from_millis(7000)));
-    }
-
-    #[test]
-    fn ime_bytes_coalesce_to_latest_command() {
-        assert_eq!(coalesce_ime_bytes(&[]), None);
-        assert_eq!(coalesce_ime_bytes(&[IME_CMD_SHOW]), Some(true));
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_SHOW, IME_CMD_HIDE]),
-            Some(false)
-        );
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_HIDE, b'?', IME_CMD_SHOW]),
-            Some(true)
-        );
-        // Browser-open bytes share the pipe without altering IME state.
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_SHOW, IME_CMD_OPEN_BROWSER]),
-            Some(true)
-        );
-        // Inset-retry bytes likewise only request a re-query.
-        assert_eq!(coalesce_ime_bytes(&[IME_CMD_INSETS]), None);
-        // A paste request never changes the show/hide coalescing.
-        assert_eq!(coalesce_ime_bytes(&[IME_CMD_PASTE]), None);
-        // A clipboard-write request likewise rides the pipe byte-only.
-        assert_eq!(coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD]), None);
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_WRITE_CLIPBOARD, IME_CMD_SHOW]),
-            Some(true)
-        );
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_PASTE, IME_CMD_SHOW, IME_CMD_PASTE]),
-            Some(true)
-        );
-        assert_eq!(
-            coalesce_ime_bytes(&[IME_CMD_HIDE, IME_CMD_INSETS]),
-            Some(false)
-        );
-        // A batch without a known command changes nothing.
-        assert_eq!(coalesce_ime_bytes(&[0, b'X']), None);
-    }
-
-    #[test]
-    fn ime_action_routes_show_and_hide_through_seam() {
-        #[derive(Default)]
-        struct RecordingSeam {
-            events: Vec<&'static str>,
-        }
-        impl jni::SoftKeyboardSeam for RecordingSeam {
-            fn show_soft_keyboard(&mut self) {
-                self.events.push("show");
-            }
-            fn hide_soft_keyboard(&mut self) {
-                self.events.push("hide");
-            }
-        }
-        let mut seam = RecordingSeam::default();
-        assert!(dispatch_ime_action(
-            &PlatformAction::ShowSoftKeyboard,
-            &mut seam
-        ));
-        assert!(dispatch_ime_action(
-            &PlatformAction::HideSoftKeyboard,
-            &mut seam
-        ));
-        assert!(!dispatch_ime_action(
-            &PlatformAction::RequestExit,
-            &mut seam
-        ));
-        assert_eq!(seam.events, vec!["show", "hide"]);
-    }
-
-    #[test]
     fn browser_action_routes_through_seam_and_reports_failure() {
         struct RecordingBrowser {
             urls: Vec<String>,
@@ -3195,7 +3422,7 @@ mod tests {
             ok: true,
         };
         assert_eq!(
-            dispatch_browser_action(&PlatformAction::ShowSoftKeyboard, &mut ok_seam),
+            dispatch_browser_action(&PlatformAction::RequestExit, &mut ok_seam),
             None
         );
         assert_eq!(

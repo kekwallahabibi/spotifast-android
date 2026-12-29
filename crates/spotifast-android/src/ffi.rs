@@ -72,6 +72,18 @@ pub union JValue {
     pub l: JObject,
 }
 
+/// `JNINativeMethod` (`jni.h`, sizeof = 24 on 64-bit): one method registered
+/// with `RegisterNatives`. The strings must outlive the registration call.
+#[repr(C)]
+pub struct JNINativeMethod {
+    /// Method name (e.g. `onTextChanged`).
+    pub name: *const c_char,
+    /// JNI signature (e.g. `(ILjava/lang/String;)V`).
+    pub signature: *const c_char,
+    /// Native function pointer (stored as `void*` per `jni.h`).
+    pub fn_ptr: *mut c_void,
+}
+
 // ---------------------------------------------------------------------------
 // ANativeActivity / callbacks / ARect / ANativeWindow_Buffer
 // ---------------------------------------------------------------------------
@@ -450,6 +462,11 @@ pub type JniNewGlobalRef = unsafe extern "C" fn(*mut JEnv, JObject) -> JObject;
 pub type JniDeleteGlobalRef = unsafe extern "C" fn(*mut JEnv, JObject);
 /// `DeleteLocalRef` slot (+0x0b8).
 pub type JniDeleteLocalRef = unsafe extern "C" fn(*mut JEnv, JObject);
+/// `IsSameObject` slot (+0x0c0, index 24).
+pub type JniIsSameObject = unsafe extern "C" fn(*mut JEnv, JObject, JObject) -> u8;
+/// `RegisterNatives` slot (+0x6b8, index 215).
+pub type JniRegisterNatives =
+    unsafe extern "C" fn(*mut JEnv, JClass, *const JNINativeMethod, c_int) -> c_int;
 /// `NewObjectA` slot (+0x0f0, index 30).
 pub type JniNewObjectA =
     unsafe extern "C" fn(*mut JEnv, JClass, JMethodId, *const JValue) -> JObject;
@@ -525,8 +542,10 @@ pub struct JNINativeInterface {
     pub delete_global_ref: Option<JniDeleteGlobalRef>,
     /// Slot 23, +0x0b8.
     pub delete_local_ref: Option<JniDeleteLocalRef>,
-    /// Slots 24..=29 (reserved: AllocObject/NewObject/NewObjectV live here).
-    pub reserved_24_29: [*mut c_void; 6],
+    /// Slot 24, +0x0c0.
+    pub is_same_object: Option<JniIsSameObject>,
+    /// Slots 25..=29 (reserved: AllocObject/NewObject/NewObjectV live here).
+    pub reserved_25_29: [*mut c_void; 5],
     /// Slot 30, +0x0f0.
     pub new_object_a: Option<JniNewObjectA>,
     /// Slot 31, +0x0f8.
@@ -595,8 +614,12 @@ pub struct JNINativeInterface {
     pub get_string_utf_chars: Option<JniGetStringUtfChars>,
     /// Slot 170, +0x550.
     pub release_string_utf_chars: Option<JniReleaseStringUtfChars>,
-    /// Slots 171..=227 (reserved).
-    pub reserved_171_227: [*mut c_void; 57],
+    /// Slots 171..=214 (reserved).
+    pub reserved_171_214: [*mut c_void; 44],
+    /// Slot 215, +0x6b8.
+    pub register_natives: Option<JniRegisterNatives>,
+    /// Slots 216..=227 (reserved).
+    pub reserved_216_227: [*mut c_void; 12],
     /// Slot 228, +0x720.
     pub exception_check: Option<JniExceptionCheck>,
     /// Slots 229..=232 (reserved).
@@ -1369,6 +1392,7 @@ const _: () = {
     assert!(std::mem::align_of::<JValue>() == 8);
     assert!(std::mem::size_of::<JEnv>() == 8);
     assert!(std::mem::size_of::<JavaVm>() == 8);
+    assert!(std::mem::size_of::<JNINativeMethod>() == 24);
     // ANativeActivity field offsets.
     assert!(std::mem::offset_of!(ANativeActivity, callbacks) == 0);
     assert!(std::mem::offset_of!(ANativeActivity, vm) == 8);
@@ -1417,6 +1441,7 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, new_global_ref) == 0x0a8);
     assert!(std::mem::offset_of!(JNINativeInterface, delete_global_ref) == 0x0b0);
     assert!(std::mem::offset_of!(JNINativeInterface, delete_local_ref) == 0x0b8);
+    assert!(std::mem::offset_of!(JNINativeInterface, is_same_object) == 0x0c0);
     assert!(std::mem::offset_of!(JNINativeInterface, new_object_a) == 0x0f0);
     assert!(std::mem::offset_of!(JNINativeInterface, get_object_class) == 0x0f8);
     assert!(std::mem::offset_of!(JNINativeInterface, get_method_id) == 0x108);
@@ -1437,6 +1462,7 @@ const _: () = {
     assert!(std::mem::offset_of!(JNINativeInterface, new_string_utf) == 0x538);
     assert!(std::mem::offset_of!(JNINativeInterface, get_string_utf_chars) == 0x548);
     assert!(std::mem::offset_of!(JNINativeInterface, release_string_utf_chars) == 0x550);
+    assert!(std::mem::offset_of!(JNINativeInterface, register_natives) == 0x6b8);
     assert!(std::mem::offset_of!(JNINativeInterface, exception_check) == 0x720);
     // JNIInvokeInterface slot offsets.
     assert!(std::mem::offset_of!(JNIInvokeInterface, destroy_java_vm) == 0x018);
@@ -1547,6 +1573,7 @@ mod tests {
         assert_eq!(offset_of!(JNINativeInterface, new_global_ref), 0x0a8);
         assert_eq!(offset_of!(JNINativeInterface, delete_global_ref), 0x0b0);
         assert_eq!(offset_of!(JNINativeInterface, delete_local_ref), 0x0b8);
+        assert_eq!(offset_of!(JNINativeInterface, is_same_object), 0x0c0);
         assert_eq!(offset_of!(JNINativeInterface, new_object_a), 0x0f0);
         assert_eq!(offset_of!(JNINativeInterface, get_object_class), 0x0f8);
         assert_eq!(offset_of!(JNINativeInterface, get_method_id), 0x108);
@@ -1571,7 +1598,9 @@ mod tests {
             offset_of!(JNINativeInterface, release_string_utf_chars),
             0x550
         );
+        assert_eq!(offset_of!(JNINativeInterface, register_natives), 0x6b8);
         assert_eq!(offset_of!(JNINativeInterface, exception_check), 0x720);
+        assert_eq!(size_of::<JNINativeMethod>(), 24);
 
         assert_eq!(size_of::<JNIInvokeInterface>(), 64);
         assert_eq!(offset_of!(JNIInvokeInterface, destroy_java_vm), 0x018);

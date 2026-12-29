@@ -41,7 +41,7 @@ pub fn run() -> Result<(), String> {
         print!("{}", purity::render_violations(&violations));
         return Err(format!("{} purity violation(s) found", violations.len()));
     }
-    println!("  zero third-party crates, zero Java/Kotlin/Gradle sources");
+    println!("  zero third-party crates, zero Kotlin/Gradle, allowlisted Java bridge only");
 
     step("Android cross-compilation");
     android_cross_check(&root)?;

@@ -1,16 +1,20 @@
 //! Zero-dependency and source-hygiene audits used by `cargo xtask verify`.
 //!
-//! Spotifast builds from 100% pure Rust: every package in `Cargo.lock` has to
-//! be a workspace member, every dependency in a `Cargo.toml` has to be a
-//! workspace-internal `spotifast-*` crate, and the repository must not contain
-//! any Java, Kotlin or Gradle sources.
+//! Every package in `Cargo.lock` must be a workspace member, every dependency
+//! in a `Cargo.toml` must be a workspace-internal `spotifast-*` crate, and no
+//! Kotlin, Gradle, or non-allowlisted Java sources may exist. Plain `.java`
+//! files are allowed only under `crates/spotifast-android/java/` (`AGENTS.md`
+//! Rules 6–7).
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// File extensions that must never appear in the repository.
-pub const FORBIDDEN_EXTENSIONS: &[&str] = &["java", "kt", "kts", "gradle"];
+pub const FORBIDDEN_EXTENSIONS: &[&str] = &["kt", "kts", "gradle"];
+
+/// Only repository-relative directory allowed to hold thin `.java` bridges.
+pub const ALLOWED_JAVA_DIR: &str = "crates/spotifast-android/java";
 
 /// Directories that hold build output or VCS metadata and are skipped.
 const SKIPPED_DIRS: &[&str] = &["target", ".git"];
@@ -129,18 +133,30 @@ fn check_dependency(label: &str, name: &str, value: &str, violations: &mut Vec<S
     }
 }
 
-/// True for paths ending in a forbidden source extension.
+/// True for paths ending in a forbidden extension (`.kt`, `.kts`, `.gradle`)
+/// or a `.java` file outside [`ALLOWED_JAVA_DIR`].
 pub fn is_forbidden_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            FORBIDDEN_EXTENSIONS
-                .iter()
-                .any(|forbidden| extension.eq_ignore_ascii_case(forbidden))
-        })
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    if FORBIDDEN_EXTENSIONS
+        .iter()
+        .any(|forbidden| extension.eq_ignore_ascii_case(forbidden))
+    {
+        return true;
+    }
+    extension.eq_ignore_ascii_case("java") && !is_allowed_java_path(path)
 }
 
-/// Flags forbidden source files (`.java`, `.kt`, `.kts`, `.gradle`).
+fn is_allowed_java_path(path: &Path) -> bool {
+    !path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+        && path.starts_with(ALLOWED_JAVA_DIR)
+}
+
+/// Flags forbidden source files (`.kt`, `.kts`, `.gradle`, and `.java` outside
+/// [`ALLOWED_JAVA_DIR`]).
 pub fn audit_source_files(files: &[PathBuf]) -> Vec<String> {
     files
         .iter()
@@ -194,7 +210,11 @@ pub fn audit_repository(root: &Path) -> Result<Vec<String>, String> {
             violations.extend(audit_manifest(&label.display().to_string(), &manifest));
         }
     }
-    violations.extend(audit_source_files(&files));
+    let relative_files: Vec<PathBuf> = files
+        .iter()
+        .map(|file| file.strip_prefix(root).unwrap_or(file).to_path_buf())
+        .collect();
+    violations.extend(audit_source_files(&relative_files));
 
     // Keep the report deterministic and free of duplicate findings.
     violations.sort();
@@ -329,6 +349,9 @@ version = "0.1.0"
     fn forbidden_extensions_are_detected() {
         let files = vec![
             PathBuf::from("app/MainActivity.java"),
+            PathBuf::from("crates/spotifast-android/java/TextBridge.java"),
+            PathBuf::from("crates/spotifast-android/java/../Escape.java"),
+            PathBuf::from("crates/spotifast-android/java/Bridge.kt"),
             PathBuf::from("app/MainActivity.kt"),
             PathBuf::from("build.gradle.kts"),
             PathBuf::from("settings.gradle"),
@@ -336,9 +359,11 @@ version = "0.1.0"
             PathBuf::from("android/AndroidManifest.xml"),
         ];
         let violations = audit_source_files(&files);
-        assert_eq!(violations.len(), 4);
+        assert_eq!(violations.len(), 6);
         for expected in [
             "MainActivity.java",
+            "Escape.java",
+            "Bridge.kt",
             "MainActivity.kt",
             "build.gradle.kts",
             "settings.gradle",
@@ -347,11 +372,18 @@ version = "0.1.0"
                 .iter()
                 .any(|violation| violation.contains(expected)));
         }
+        assert!(!violations
+            .iter()
+            .any(|violation| violation.contains("TextBridge.java")));
     }
 
     #[test]
     fn forbidden_extension_check_is_case_insensitive() {
         assert!(is_forbidden_source(Path::new("Build.Gradle")));
+        assert!(is_forbidden_source(Path::new("Outside.JAVA")));
+        assert!(!is_forbidden_source(Path::new(
+            "crates/spotifast-android/java/Bridge.java"
+        )));
         assert!(!is_forbidden_source(Path::new("README.md")));
         assert!(!is_forbidden_source(Path::new("libspotifast.so")));
     }
