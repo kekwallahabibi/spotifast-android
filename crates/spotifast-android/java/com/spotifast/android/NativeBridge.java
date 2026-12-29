@@ -331,6 +331,9 @@ public final class NativeBridge {
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         window.setGravity(Gravity.TOP | Gravity.LEFT);
         WindowManager.LayoutParams lp = window.getAttributes();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            InsetsCompat30.clearFitInsets(lp);
+        }
         lp.x = xPx;
         lp.y = yPx;
         lp.width = Math.max(wPx, 1);
@@ -567,6 +570,13 @@ public final class NativeBridge {
             controller.hide(WindowInsets.Type.ime());
             return true;
         }
+        static void clearFitInsets(WindowManager.LayoutParams lp) {
+            // Surface coordinates already include the UI's safe insets, so
+            // disable default Dialog navigation-bar/system-bar fitting.
+            lp.setFitInsetsTypes(0);
+            lp.setFitInsetsSides(0);
+        }
+
         static void registerAnimationCallback(final NativeBridge bridge, View decor) {
             decor.setWindowInsetsAnimationCallback(new WindowInsetsAnimation.Callback(
                     WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
